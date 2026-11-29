@@ -21,8 +21,15 @@ import {
   RefreshCw
 } from 'lucide-react';
 import type { Candidate, Client, DropdownOption, Opening, User as AuthUser, AuditLogEntry } from '../types';
-import { PIPELINE_STAGES, type PipelineStage } from '../config';
+import {
+  PIPELINE_STAGES,
+  type PipelineStage,
+  DEFAULT_CALLING_DISPOSITIONS,
+  DEFAULT_SUB_DISPOSITIONS,
+  DEFAULT_INTERVIEW_STATUSES
+} from '../config';
 import { api } from '../services/api';
+import { formatPhoneLinkTel } from '../utils/formatters';
 
 interface CandidateDrawerProps {
   candidateId: string | null;
@@ -149,15 +156,41 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         if (match && match['Call Status']) {
           next['Call Status'] = match['Call Status'];
         }
+
+        // Section 3f & 4a: Selecting Interview Schedule sets Lineup, stage, and defaults Interview Status to "Pending"
+        if (sanitizedValue === 'Interview Schedule') {
+          next['Call Status'] = 'Lineup';
+          next['Pipeline Stage'] = 'Interview Scheduled';
+          if (!next['Interview Status'] || next['Interview Status'] === 'Not Responding') {
+            next['Interview Status'] = 'Pending';
+          }
+        }
       }
 
       // If calling disposition changed and sub-disp no longer matches parent, clear sub-disp
       if (field === 'Calling Disposition') {
-        const subList = dropdowns['Sub-Disposition'] || [];
-        const validSubs = subList.filter((s) => s['Parent Disposition'] === sanitizedValue);
-        if (validSubs.length > 0 && !validSubs.some((s) => s.Option === prev['Sub-Disposition'])) {
-          next['Sub-Disposition'] = validSubs[0].Option;
-          if (validSubs[0]['Call Status']) next['Call Status'] = validSubs[0]['Call Status'];
+        if (sanitizedValue === 'Interested') {
+          if (prev['Sub-Disposition'] !== 'Interview Schedule') {
+            next['Sub-Disposition'] = 'Interested';
+            next['Call Status'] = 'Interested';
+          }
+        } else {
+          const subList = dropdowns['Sub-Disposition'] || [];
+          const validSubs = subList.filter((s) => s['Parent Disposition'] === sanitizedValue);
+          if (validSubs.length > 0 && !validSubs.some((s) => s.Option === prev['Sub-Disposition'])) {
+            next['Sub-Disposition'] = validSubs[0].Option;
+            if (validSubs[0]['Call Status']) next['Call Status'] = validSubs[0]['Call Status'];
+          }
+        }
+      }
+
+      // Section 4a: When an interview date is set, Interview Status defaults to "Pending" automatically
+      if (field === 'Interview Date' && sanitizedValue && sanitizedValue !== '-') {
+        if (!next['Interview Status'] || next['Interview Status'] === 'Not Responding') {
+          next['Interview Status'] = 'Pending';
+        }
+        if (!next['Pipeline Stage'] || next['Pipeline Stage'] === 'Unassigned' || next['Pipeline Stage'] === 'Assigned – Not Called') {
+          next['Pipeline Stage'] = 'Interview Scheduled';
         }
       }
 
@@ -218,15 +251,101 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     }
   };
 
+  // State for Call error message
+  const [callError, setCallError] = useState<string | null>(null);
+
+  // Section 2: Click-to-call via Microsoft Phone Link with full international format and audit log
+  const handleInitiateCall = async () => {
+    setCallError(null);
+    const rawNumber = candidate?.['Mobile Number'];
+    const telUri = formatPhoneLinkTel(rawNumber);
+
+    if (!telUri) {
+      setCallError('Missing or invalid 10-digit mobile number for calling.');
+      setTimeout(() => setCallError(null), 4000);
+      return;
+    }
+
+    // Switch to Calling & Status tab so HR can update disposition right after call
+    setActiveTab('calling');
+
+    // Automatically log call attempt in Audit Timeline
+    try {
+      const clean10 = telUri.replace('tel:+91', '');
+      const auditEntry: Partial<AuditLogEntry> = {
+        Timestamp: new Date().toLocaleString('en-GB'),
+        'Candidate ID': candidate?.['Candidate ID'] || '-',
+        'Candidate Name': candidate?.['Candidate Name'] || 'Candidate',
+        Action: 'CALL_ATTEMPT',
+        'Action Type': 'CALL',
+        'Previous Value': candidate?.['Calling Disposition'] || 'Not Called',
+        'New Value': `Call dialed to +91${clean10} via Microsoft Phone Link`,
+        'Updated By': currentUser.email,
+        'HR Name': currentUser.name,
+        'Source Spreadsheet': 'CANDIDATES'
+      };
+
+      await api.logAuditEntry(auditEntry);
+      setAudits((prev) => [auditEntry as AuditLogEntry, ...prev]);
+    } catch (e) {
+      console.warn('Failed to log call audit entry:', e);
+    }
+
+    // Open in same window without preventDefault so Windows launches Phone Link
+    window.location.href = telUri;
+  };
+
   // Quick Action Buttons
   const cleanMobile = String(candidate?.['Mobile Number'] || '').replace(/\D/g, '').slice(-10);
 
-  const callingDispositions = dropdowns?.['Calling Disposition'] || [];
-  const allSubDispositions = dropdowns?.['Sub-Disposition'] || [];
-  const filteredSubDispositions = (allSubDispositions || []).filter((s) =>
-    formData['Calling Disposition'] ? s['Parent Disposition'] === formData['Calling Disposition'] : true
-  );
-  const interviewStatuses = dropdowns?.['Interview Status'] || [];
+  // Section 3a: Remove "Interview Schedule" from main calling disposition dropdown
+  const callingDispositions: { Option: string }[] = useMemo(() => {
+    const fromApi = dropdowns?.['Calling Disposition'];
+    if (fromApi && fromApi.length > 0) {
+      return fromApi.filter((d) => d.Option !== 'Interview Schedule');
+    }
+    return DEFAULT_CALLING_DISPOSITIONS.map((opt) => ({ Option: opt }));
+  }, [dropdowns]);
+
+  // Section 3b & 3c: Under Interested: exactly Interested, Interview Schedule.
+  // Under Not Interested: add Working, Other alongside existing sub-dispositions.
+  const filteredSubDispositions: { Option: string }[] = useMemo(() => {
+    const parent = formData['Calling Disposition'];
+    if (!parent) return [];
+
+    if (parent === 'Interested') {
+      return [
+        { Option: 'Interested' },
+        { Option: 'Interview Schedule' }
+      ];
+    }
+
+    if (parent === 'Not Interested') {
+      const existing = (dropdowns?.['Sub-Disposition'] || [])
+        .filter((s) => s['Parent Disposition'] === 'Not Interested')
+        .map((s) => s.Option);
+      const combined = Array.from(new Set(['Salary Issue', 'Location Issue', 'Not Interested', 'Working', 'Other', ...existing]));
+      return combined.map((opt) => ({ Option: opt }));
+    }
+
+    const fromApi = (dropdowns?.['Sub-Disposition'] || []).filter((s) => s['Parent Disposition'] === parent);
+    if (fromApi.length > 0) return fromApi;
+
+    return DEFAULT_SUB_DISPOSITIONS
+      .filter((s) => s.parentDisposition === parent)
+      .map((s) => ({ Option: s.option }));
+  }, [dropdowns, formData['Calling Disposition']]);
+
+  // Section 4b & 4c: Interview Status: Pending | Attended | Rescheduled | Drop After Lineup | Other
+  const interviewStatuses: { Option: string }[] = useMemo(() => {
+    const fromApi = dropdowns?.['Interview Status'];
+    if (fromApi && fromApi.length > 0) {
+      const filtered = fromApi.filter((i) => i.Option !== 'Not Responding').map((i) => i.Option);
+      if (!filtered.includes('Other')) filtered.push('Other');
+      return filtered.map((opt) => ({ Option: opt }));
+    }
+    return DEFAULT_INTERVIEW_STATUSES.map((opt) => ({ Option: opt }));
+  }, [dropdowns]);
   const selectionStatuses = dropdowns?.['Selection Status'] || [];
   const joiningStatuses = dropdowns?.['Joining Status'] || [];
 
@@ -308,13 +427,22 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
       {candidate && (
         <div className="px-6 py-2.5 bg-muted/40 border-b border-border flex items-center justify-between gap-2 overflow-x-auto">
           <div className="flex items-center gap-2">
-            {/* Click-to-call */}
-            <a
-              href={`tel:${cleanMobile}`}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition-colors"
-            >
-              <Phone className="h-3.5 w-3.5" /> Call
-            </a>
+            {/* Click-to-call via Microsoft Phone Link */}
+            <div className="relative inline-block">
+              <button
+                type="button"
+                onClick={handleInitiateCall}
+                title="Calls via Phone Link – set Phone Link as default app for TEL in Windows Settings"
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
+              >
+                <Phone className="h-3.5 w-3.5" /> Call
+              </button>
+              {callError && (
+                <div className="absolute left-0 top-full mt-1.5 z-20 whitespace-nowrap px-2.5 py-1 rounded bg-rose-600 text-white text-[11px] shadow-lg animate-in fade-in">
+                  {callError}
+                </div>
+              )}
+            </div>
 
             {/* WhatsApp */}
             <a
@@ -463,6 +591,51 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none resize-none disabled:bg-muted"
                   />
                 </div>
+
+                {/* Section 3f: When Interested -> Interview Schedule is selected, automatically open Interview Details section */}
+                {(formData['Sub-Disposition'] === 'Interview Schedule' || formData['Calling Disposition'] === 'Interview Schedule') && (
+                  <div className="p-4 rounded-xl border-2 border-primary/30 bg-primary/5 space-y-3 animate-in fade-in">
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-xs font-bold text-primary flex items-center gap-1.5">
+                        <Calendar className="h-4 w-4" /> Interview Lineup Details
+                      </h4>
+                      <span className="text-[10px] font-semibold text-primary/80 bg-primary/10 px-2 py-0.5 rounded-full">
+                        Required for Scheduled Lineup
+                      </span>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                      <div>
+                        <label className="block text-xs font-semibold text-foreground mb-1">
+                          Interview Date *
+                        </label>
+                        <input
+                          type="date"
+                          value={formData['Interview Date'] ? formData['Interview Date'].split('T')[0] : ''}
+                          onChange={(e) => handleFieldChange('Interview Date', e.target.value)}
+                          disabled={!isFieldEditable('Interview Date')}
+                          className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-semibold text-foreground mb-1">
+                          Interview Status (Default: Pending)
+                        </label>
+                        <select
+                          value={formData['Interview Status'] || 'Pending'}
+                          onChange={(e) => handleFieldChange('Interview Status', e.target.value)}
+                          disabled={!isFieldEditable('Interview Status')}
+                          className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
+                        >
+                          {interviewStatuses.map((i) => (
+                            <option key={i.Option} value={i.Option}>
+                              {i.Option}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 

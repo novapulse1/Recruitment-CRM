@@ -51,6 +51,34 @@ function requireDb() {
 
 // ==================== CANDIDATES ====================
 
+export function normalizeCandidateRecord(cand: Candidate): Candidate {
+  if (!cand) return cand;
+  const updated = { ...cand };
+
+  // Section 3d: Disposition = "Interview Schedule" -> "Interested" + Sub = "Interview Schedule"
+  if (updated['Calling Disposition'] === 'Interview Schedule') {
+    updated['Calling Disposition'] = 'Interested';
+    if (!updated['Sub-Disposition'] || updated['Sub-Disposition'] === 'Interview Schedule') {
+      updated['Sub-Disposition'] = 'Interview Schedule';
+    }
+  }
+
+  // Section 4d: Interview Status = "Not Responding" -> "Other"
+  if (updated['Interview Status'] === 'Not Responding') {
+    updated['Interview Status'] = 'Other';
+  }
+
+  // Section 4a: When an interview is scheduled (Sub-Disposition = Interview Schedule or Interview Date set), default Interview Status to "Pending"
+  if (
+    (updated['Sub-Disposition'] === 'Interview Schedule' || (updated['Interview Date'] && updated['Interview Date'] !== '-')) &&
+    (!updated['Interview Status'] || updated['Interview Status'].trim() === '')
+  ) {
+    updated['Interview Status'] = 'Pending';
+  }
+
+  return updated;
+}
+
 export async function getCandidatesFromFirestore(user: User): Promise<Candidate[]> {
   const firestore = requireDb();
   const candidatesRef = collection(firestore, 'candidates');
@@ -65,7 +93,7 @@ export async function getCandidatesFromFirestore(user: User): Promise<Candidate[
   const candidates: Candidate[] = [];
   snapshot.forEach((docSnap) => {
     const data = docSnap.data() as Candidate;
-    candidates.push(data);
+    candidates.push(normalizeCandidateRecord(data));
   });
 
   // For managers: filter team recruiters in memory or query
@@ -702,17 +730,40 @@ export async function getDropdownsFromFirestore(): Promise<Record<string, Dropdo
   // Default dropdown seed
   const defaultDropdowns: Record<string, DropdownOption[]> = {
     'Calling Disposition': [
-      { List: 'Calling Disposition', Option: 'Connected', Active: 'TRUE', System: 'TRUE' },
-      { List: 'Calling Disposition', Option: 'Not Connected', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Calling Disposition', Option: 'Interested', Active: 'TRUE', System: 'TRUE' },
       { List: 'Calling Disposition', Option: 'Not Interested', Active: 'TRUE', System: 'TRUE' },
-      { List: 'Calling Disposition', Option: 'Callback Requested', Active: 'TRUE', System: 'TRUE' },
-      { List: 'Calling Disposition', Option: 'Interview Scheduled', Active: 'TRUE', System: 'TRUE' }
+      { List: 'Calling Disposition', Option: 'Call Back', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Calling Disposition', Option: 'Not Prospect', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Calling Disposition', Option: 'Not Connected', Active: 'TRUE', System: 'TRUE' }
+    ],
+    'Sub-Disposition': [
+      // Under Interested
+      { List: 'Sub-Disposition', Option: 'Interested', 'Parent Disposition': 'Interested', 'Call Status': 'Interested', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Sub-Disposition', Option: 'Interview Schedule', 'Parent Disposition': 'Interested', 'Call Status': 'Lineup', Active: 'TRUE', System: 'TRUE' },
+      // Under Not Interested
+      { List: 'Sub-Disposition', Option: 'Salary Issue', 'Parent Disposition': 'Not Interested', 'Call Status': 'Not Interested', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Sub-Disposition', Option: 'Location Issue', 'Parent Disposition': 'Not Interested', 'Call Status': 'Not Interested', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Sub-Disposition', Option: 'Not Interested', 'Parent Disposition': 'Not Interested', 'Call Status': 'Not Interested', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Sub-Disposition', Option: 'Working', 'Parent Disposition': 'Not Interested', 'Call Status': 'Not Interested', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Sub-Disposition', Option: 'Other', 'Parent Disposition': 'Not Interested', 'Call Status': 'Not Interested', Active: 'TRUE', System: 'TRUE' },
+      // Under Call Back
+      { List: 'Sub-Disposition', Option: 'Call Back', 'Parent Disposition': 'Call Back', 'Call Status': 'Call Back', Active: 'TRUE', System: 'TRUE' },
+      // Under Not Prospect
+      { List: 'Sub-Disposition', Option: 'Not Eligible', 'Parent Disposition': 'Not Prospect', 'Call Status': 'Not Prospect', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Sub-Disposition', Option: 'Irrelevant Profile', 'Parent Disposition': 'Not Prospect', 'Call Status': 'Not Prospect', Active: 'TRUE', System: 'TRUE' },
+      // Under Not Connected
+      { List: 'Sub-Disposition', Option: 'Ringing', 'Parent Disposition': 'Not Connected', 'Call Status': 'Ringing', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Sub-Disposition', Option: 'Switched Off', 'Parent Disposition': 'Not Connected', 'Call Status': 'Switched Off', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Sub-Disposition', Option: 'Not Reachable', 'Parent Disposition': 'Not Connected', 'Call Status': 'Not Reachable', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Sub-Disposition', Option: 'Call Disconnected', 'Parent Disposition': 'Not Connected', 'Call Status': 'Call Disconnected', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Sub-Disposition', Option: 'Busy', 'Parent Disposition': 'Not Connected', 'Call Status': 'Busy', Active: 'TRUE', System: 'TRUE' }
     ],
     'Interview Status': [
       { List: 'Interview Status', Option: 'Pending', Active: 'TRUE', System: 'TRUE' },
       { List: 'Interview Status', Option: 'Attended', Active: 'TRUE', System: 'TRUE' },
+      { List: 'Interview Status', Option: 'Rescheduled', Active: 'TRUE', System: 'TRUE' },
       { List: 'Interview Status', Option: 'Drop After Lineup', Active: 'TRUE', System: 'TRUE' },
-      { List: 'Interview Status', Option: 'Rescheduled', Active: 'TRUE', System: 'TRUE' }
+      { List: 'Interview Status', Option: 'Other', Active: 'TRUE', System: 'TRUE' }
     ],
     'Selection Status': [
       { List: 'Selection Status', Option: 'Pending', Active: 'TRUE', System: 'TRUE' },
@@ -756,7 +807,11 @@ export async function computeDashboardFromFirestore(user: User): Promise<Dashboa
     (c) => c && (c['Calling Disposition'] === 'Interested' || c['Calling Disposition'] === 'Interview Schedule' || Boolean(c['Interview Date']))
   ).length;
   const interviewScheduled = candidates.filter(
-    (c) => c && Boolean(c['Interview Date']) && c['Interview Date'] !== '-'
+    (c) =>
+      c &&
+      (c['Sub-Disposition'] === 'Interview Schedule' ||
+        c['Calling Disposition'] === 'Interview Schedule' ||
+        (Boolean(c['Interview Date']) && c['Interview Date'] !== '-'))
   ).length;
   const interviewAttended = interviews.filter((i) => i && i.interviewStatus === 'Attended').length;
   const selected = candidates.filter((c) => c && c['Selection Status'] === 'Selected').length;

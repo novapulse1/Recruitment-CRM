@@ -180,6 +180,20 @@ export function normalizePhoneNumber(phone: string | null | undefined): string {
 }
 
 /**
+ * Formats a phone number for click-to-call via Microsoft Phone Link in full international format.
+ * Strips spaces, dashes, leading 0, duplicate +91/91, producing `tel:+91XXXXXXXXXX`.
+ * Returns null if missing or not a valid 10-digit mobile number.
+ */
+export function formatPhoneLinkTel(phone: string | number | null | undefined): string | null {
+  if (!phone) return null;
+  const digits = normalizePhoneNumber(String(phone));
+  if (!digits || digits.length !== 10) {
+    return null;
+  }
+  return `tel:+91${digits}`;
+}
+
+/**
  * Calculates interview time bucket using Asia/Kolkata (IST).
  */
 export function calculateInterviewTimeBucket(

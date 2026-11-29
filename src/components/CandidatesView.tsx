@@ -20,12 +20,14 @@ import {
   MoreHorizontal,
   Archive,
   RefreshCw,
-  UploadCloud
+  UploadCloud,
+  X
 } from 'lucide-react';
 import type { Candidate, Client, DropdownOption, Opening, User } from '../types';
-import { PIPELINE_STAGES, STAGE_DEFINITIONS, type PipelineStage } from '../config';
+import { PIPELINE_STAGES, STAGE_DEFINITIONS, DEFAULT_CALLING_DISPOSITIONS, DEFAULT_INTERVIEW_STATUSES, type PipelineStage } from '../config';
 import { api } from '../services/api';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
+import { formatPhoneLinkTel } from '../utils/formatters';
 import { CsvImportModal } from './CsvImportModal';
 
 const CANDIDATE_CSV_COLUMNS: CSVColumn<Candidate>[] = [
@@ -85,7 +87,17 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
   const [filterClient, setFilterClient] = useState('');
   const [filterHR, setFilterHR] = useState('');
   const [filterDisposition, setFilterDisposition] = useState('');
+  const [filterSubDisposition, setFilterSubDisposition] = useState('');
   const [filterStage, setFilterStage] = useState('');
+  const [filterConnectStatus, setFilterConnectStatus] = useState('');
+  const [filterInterviewStatus, setFilterInterviewStatus] = useState('');
+  const [filterSelectionStatus, setFilterSelectionStatus] = useState('');
+  const [filterJoiningStatus, setFilterJoiningStatus] = useState('');
+  const [filterIndustry, setFilterIndustry] = useState('');
+  const [filterMonth, setFilterMonth] = useState('');
+  const [filterInterviewScheduled, setFilterInterviewScheduled] = useState(false);
+  const [filterInterviewDropped, setFilterInterviewDropped] = useState(false);
+  const [filterDropReason, setFilterDropReason] = useState('');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [bulkActionOpen, setBulkActionOpen] = useState(false);
   const [bulkTargetHR, setBulkTargetHR] = useState('');
@@ -108,6 +120,45 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
   const [columnMenuOpen, setColumnMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [csvImportOpen, setCsvImportOpen] = useState(false);
+
+  // Helper to synchronize URL query parameters
+  const updateUrlParams = (newParams: Record<string, string | boolean | undefined>) => {
+    const url = new URL(window.location.href);
+    Object.entries(newParams).forEach(([k, v]) => {
+      if (v === undefined || v === null || v === '' || v === false) {
+        url.searchParams.delete(k);
+      } else {
+        url.searchParams.set(k, String(v));
+      }
+    });
+    window.history.replaceState(null, '', url.pathname + url.search);
+  };
+
+  const syncFiltersFromUrl = () => {
+    const params = new URLSearchParams(window.location.search);
+    setSearchQuery(params.get('search') || '');
+    setFilterClient(params.get('client') || '');
+    setFilterHR(params.get('hr') || '');
+    setFilterDisposition(params.get('disposition') || '');
+    setFilterSubDisposition(params.get('subDisposition') || '');
+    setFilterStage(params.get('stage') || '');
+    setFilterConnectStatus(params.get('connectStatus') || '');
+    setFilterInterviewStatus(params.get('interviewStatus') || '');
+    setFilterSelectionStatus(params.get('selectionStatus') || '');
+    setFilterJoiningStatus(params.get('joiningStatus') || '');
+    setFilterIndustry(params.get('industry') || '');
+    setFilterMonth(params.get('month') || '');
+    setFilterInterviewScheduled(params.get('interviewScheduled') === 'true');
+    setFilterInterviewDropped(params.get('interviewDropped') === 'true');
+    setFilterDropReason(params.get('dropReason') || '');
+  };
+
+  useEffect(() => {
+    syncFiltersFromUrl();
+    const handlePopState = () => syncFiltersFromUrl();
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
 
   // Filtered dataset
   const filteredCandidates = useMemo(() => {
@@ -145,11 +196,107 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
       if (filterClient && c['Client Name'] !== filterClient) return false;
       if (filterHR && c['Assigned HR'] !== filterHR) return false;
       if (filterDisposition && c['Calling Disposition'] !== filterDisposition) return false;
+      if (filterSubDisposition && c['Sub-Disposition'] !== filterSubDisposition) return false;
       if (filterStage && c['Pipeline Stage'] !== filterStage) return false;
+      if (filterConnectStatus && c['Connect Status'] !== filterConnectStatus) return false;
+      if (filterInterviewStatus && c['Interview Status'] !== filterInterviewStatus) return false;
+      if (filterSelectionStatus && c['Selection Status'] !== filterSelectionStatus) return false;
+      if (filterJoiningStatus && c['Joining Status'] !== filterJoiningStatus) return false;
+      if (filterIndustry && (c['Industry'] || 'Other') !== filterIndustry) return false;
+
+      // Month filter: matches Last Updated or Interview Date or Created By
+      if (filterMonth && filterMonth !== 'All') {
+        const lastUpdated = c['Last Updated'] || '';
+        const interviewDate = c['Interview Date'] || '';
+        const joiningDate = c['Joining Date'] || '';
+        const targetNorm = filterMonth.toLowerCase().replace('-', '');
+        const dateStr = `${lastUpdated} ${interviewDate} ${joiningDate}`.toLowerCase().replace('-', '');
+        if (!dateStr.includes(targetNorm) && !dateStr.includes(filterMonth.toLowerCase())) {
+          return false;
+        }
+      }
+
+      // Interview Scheduled filter (from Dashboard Scheduled Lineups card or Funnel)
+      if (filterInterviewScheduled) {
+        const isScheduled = Boolean(c['Interview Date'] && c['Interview Date'] !== '-') ||
+          c['Pipeline Stage'] === 'Interview Scheduled' ||
+          c['Sub-Disposition'] === 'Interview Schedule';
+        if (!isScheduled) return false;
+      }
+
+      // Interview Dropped filter (from Interview Attendance Dropped card)
+      if (filterInterviewDropped) {
+        const isDropped = c['Pipeline Stage'] === 'Interview No Show' ||
+          c['Pipeline Stage'] === 'Dropped / Not Joined' ||
+          c['Interview Status'] === 'Drop After Lineup';
+        if (!isDropped) return false;
+      }
+
+      // Drop Reason filter (from Drop Reasons Breakdown)
+      if (filterDropReason) {
+        const stage = c['Pipeline Stage'] || '';
+        const disp = c['Calling Disposition'] || '';
+        const status = c['Interview Status'] || '';
+        const subDisp = (c['Sub-Disposition'] || '').trim();
+
+        const POSITIVE_STATUSES = new Set([
+          'interview schedule',
+          'interview scheduled',
+          'interview attended',
+          'interested',
+          'call back',
+          'callback',
+          'connected',
+          'shortlisted',
+          'selected',
+          'joined',
+          'none',
+          '-'
+        ]);
+
+        let reason = 'Other';
+        if (subDisp && !POSITIVE_STATUSES.has(subDisp.toLowerCase())) {
+          reason = subDisp;
+        } else if (stage === 'Interview No Show' || status === 'No Show') {
+          reason = 'Interview No Show';
+        } else if (status === 'Drop After Lineup') {
+          reason = 'Drop After Lineup';
+        } else if (c['Selection Status'] === 'Rejected') {
+          reason = 'Rejected by Client';
+        } else if (disp === 'Not Reachable') {
+          reason = 'Not Reachable';
+        } else if (disp === 'Not Interested') {
+          reason = 'Not Interested';
+        } else if (stage === 'Dropped / Not Joined') {
+          reason = 'Dropped Before Joining';
+        }
+
+        if (reason.toLowerCase() !== filterDropReason.toLowerCase() && subDisp.toLowerCase() !== filterDropReason.toLowerCase()) {
+          return false;
+        }
+      }
 
       return true;
     });
-  }, [candidates, currentUser, searchQuery, filterClient, filterHR, filterDisposition, filterStage]);
+  }, [
+    candidates,
+    currentUser,
+    searchQuery,
+    filterClient,
+    filterHR,
+    filterDisposition,
+    filterSubDisposition,
+    filterStage,
+    filterConnectStatus,
+    filterInterviewStatus,
+    filterSelectionStatus,
+    filterJoiningStatus,
+    filterIndustry,
+    filterMonth,
+    filterInterviewScheduled,
+    filterInterviewDropped,
+    filterDropReason
+  ]);
 
   // Pagination State
   const [currentPage, setCurrentPage] = useState(1);
@@ -157,7 +304,23 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
 
   useEffect(() => {
     setCurrentPage(1);
-  }, [searchQuery, filterClient, filterHR, filterDisposition, filterStage]);
+  }, [
+    searchQuery,
+    filterClient,
+    filterHR,
+    filterDisposition,
+    filterSubDisposition,
+    filterStage,
+    filterConnectStatus,
+    filterInterviewStatus,
+    filterSelectionStatus,
+    filterJoiningStatus,
+    filterIndustry,
+    filterMonth,
+    filterInterviewScheduled,
+    filterInterviewDropped,
+    filterDropReason
+  ]);
 
   const totalCandidates = filteredCandidates.length;
   const totalPages = Math.max(1, Math.ceil(totalCandidates / pageSize));
@@ -169,6 +332,42 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
   }, [filteredCandidates, validCurrentPage, pageSize]);
 
   const isAdmin = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN';
+
+  // Direct Phone Link Call Handler (Windows Microsoft Phone Link handoff)
+  const handleInitiateCall = async (candidate: Candidate, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const phone = candidate['Mobile Number'] || '';
+    const formattedTel = formatPhoneLinkTel(phone);
+    if (!formattedTel) {
+      alert('Invalid or missing phone number. Phone must contain at least 10 digits.');
+      return;
+    }
+
+    // Automatically log call attempt in Audit Timeline
+    try {
+      const clean10 = formattedTel.replace('tel:+91', '');
+      await api.logAuditEntry({
+        Timestamp: new Date().toLocaleString('en-GB'),
+        'Candidate ID': candidate['Candidate ID'],
+        'Candidate Name': candidate['Candidate Name'],
+        Action: 'CALL_ATTEMPT',
+        'Action Type': 'CALL',
+        'Previous Value': candidate['Calling Disposition'] || 'Not Called',
+        'New Value': `Call dialed to +91${clean10} via Microsoft Phone Link`,
+        'Updated By': currentUser.email,
+        'HR Name': currentUser.name,
+        'Source Spreadsheet': 'CANDIDATES'
+      });
+    } catch (err) {
+      console.warn('Failed to log call audit:', err);
+    }
+
+    // Open candidate drawer (opens in Calling & Status tab)
+    onSelectCandidate(candidate['Candidate ID']);
+
+    // Direct navigation in same window without preventDefault so Windows delegates to Microsoft Phone Link
+    window.location.href = formattedTel;
+  };
 
   // Clients & HRs lists for filter dropdowns
   const uniqueClients = useMemo(() => {
@@ -190,6 +389,187 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
     });
     return Array.from(set).sort();
   }, [candidates]);
+
+  const uniqueSubDispositions = useMemo(() => {
+    const set = new Set<string>();
+    (candidates || []).forEach((c) => {
+      if (c['Sub-Disposition']) set.add(c['Sub-Disposition']);
+    });
+    return Array.from(set).sort();
+  }, [candidates]);
+
+  const uniqueIndustries = useMemo(() => {
+    const set = new Set<string>();
+    (candidates || []).forEach((c) => {
+      if (c['Industry']) set.add(c['Industry']);
+    });
+    return Array.from(set).sort();
+  }, [candidates]);
+
+  // Active filter list for chip removal
+  const activeFilterList = useMemo(() => {
+    const list: { key: string; label: string; onRemove: () => void }[] = [];
+    if (searchQuery) {
+      list.push({
+        key: 'search',
+        label: `Search: "${searchQuery}"`,
+        onRemove: () => { setSearchQuery(''); updateUrlParams({ search: '' }); }
+      });
+    }
+    if (filterClient) {
+      list.push({
+        key: 'client',
+        label: `Client: ${filterClient}`,
+        onRemove: () => { setFilterClient(''); updateUrlParams({ client: '' }); }
+      });
+    }
+    if (filterHR) {
+      list.push({
+        key: 'hr',
+        label: `HR: ${filterHR}`,
+        onRemove: () => { setFilterHR(''); updateUrlParams({ hr: '' }); }
+      });
+    }
+    if (filterStage) {
+      list.push({
+        key: 'stage',
+        label: `Stage: ${filterStage}`,
+        onRemove: () => { setFilterStage(''); updateUrlParams({ stage: '' }); }
+      });
+    }
+    if (filterDisposition) {
+      list.push({
+        key: 'disposition',
+        label: `Disp: ${filterDisposition}`,
+        onRemove: () => { setFilterDisposition(''); updateUrlParams({ disposition: '' }); }
+      });
+    }
+    if (filterSubDisposition) {
+      list.push({
+        key: 'subDisposition',
+        label: `Sub-Disp: ${filterSubDisposition}`,
+        onRemove: () => { setFilterSubDisposition(''); updateUrlParams({ subDisposition: '' }); }
+      });
+    }
+    if (filterConnectStatus) {
+      list.push({
+        key: 'connectStatus',
+        label: `Connect: ${filterConnectStatus}`,
+        onRemove: () => { setFilterConnectStatus(''); updateUrlParams({ connectStatus: '' }); }
+      });
+    }
+    if (filterInterviewStatus) {
+      list.push({
+        key: 'interviewStatus',
+        label: `Interview: ${filterInterviewStatus}`,
+        onRemove: () => { setFilterInterviewStatus(''); updateUrlParams({ interviewStatus: '' }); }
+      });
+    }
+    if (filterSelectionStatus) {
+      list.push({
+        key: 'selectionStatus',
+        label: `Selection: ${filterSelectionStatus}`,
+        onRemove: () => { setFilterSelectionStatus(''); updateUrlParams({ selectionStatus: '' }); }
+      });
+    }
+    if (filterJoiningStatus) {
+      list.push({
+        key: 'joiningStatus',
+        label: `Joining: ${filterJoiningStatus}`,
+        onRemove: () => { setFilterJoiningStatus(''); updateUrlParams({ joiningStatus: '' }); }
+      });
+    }
+    if (filterIndustry) {
+      list.push({
+        key: 'industry',
+        label: `Industry: ${filterIndustry}`,
+        onRemove: () => { setFilterIndustry(''); updateUrlParams({ industry: '' }); }
+      });
+    }
+    if (filterMonth && filterMonth !== 'All') {
+      list.push({
+        key: 'month',
+        label: `Month: ${filterMonth}`,
+        onRemove: () => { setFilterMonth(''); updateUrlParams({ month: '' }); }
+      });
+    }
+    if (filterInterviewScheduled) {
+      list.push({
+        key: 'interviewScheduled',
+        label: 'Scheduled Lineups',
+        onRemove: () => { setFilterInterviewScheduled(false); updateUrlParams({ interviewScheduled: false }); }
+      });
+    }
+    if (filterInterviewDropped) {
+      list.push({
+        key: 'interviewDropped',
+        label: 'Dropped Interviews',
+        onRemove: () => { setFilterInterviewDropped(false); updateUrlParams({ interviewDropped: false }); }
+      });
+    }
+    if (filterDropReason) {
+      list.push({
+        key: 'dropReason',
+        label: `Drop Reason: ${filterDropReason}`,
+        onRemove: () => { setFilterDropReason(''); updateUrlParams({ dropReason: '' }); }
+      });
+    }
+    return list;
+  }, [
+    searchQuery,
+    filterClient,
+    filterHR,
+    filterStage,
+    filterDisposition,
+    filterSubDisposition,
+    filterConnectStatus,
+    filterInterviewStatus,
+    filterSelectionStatus,
+    filterJoiningStatus,
+    filterIndustry,
+    filterMonth,
+    filterInterviewScheduled,
+    filterInterviewDropped,
+    filterDropReason
+  ]);
+
+  const handleClearAllFilters = () => {
+    setSearchQuery('');
+    setFilterClient('');
+    setFilterHR('');
+    setFilterDisposition('');
+    setFilterSubDisposition('');
+    setFilterStage('');
+    setFilterConnectStatus('');
+    setFilterInterviewStatus('');
+    setFilterSelectionStatus('');
+    setFilterJoiningStatus('');
+    setFilterIndustry('');
+    setFilterMonth('');
+    setFilterInterviewScheduled(false);
+    setFilterInterviewDropped(false);
+    setFilterDropReason('');
+
+    const url = new URL(window.location.href);
+    [
+      'search',
+      'client',
+      'hr',
+      'disposition',
+      'subDisposition',
+      'stage',
+      'connectStatus',
+      'interviewStatus',
+      'selectionStatus',
+      'joiningStatus',
+      'industry',
+      'month',
+      'interviewScheduled',
+      'interviewDropped',
+      'dropReason'
+    ].forEach((k) => url.searchParams.delete(k));
+    window.history.replaceState(null, '', url.pathname + url.search);
+  };
 
   // Bulk selection handlers
   const handleSelectAll = () => {
@@ -404,7 +784,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
       </div>
 
       {/* Filter Toolbar */}
-      <div className="p-3 rounded-xl border border-border bg-card shadow-sm flex flex-wrap items-center gap-3">
+      <div className="p-3 rounded-xl border border-border bg-card shadow-sm flex flex-wrap items-center gap-2.5">
         {/* Search Input */}
         <div className="relative flex-1 min-w-[200px]">
           <Search className="h-4 w-4 text-muted-foreground absolute left-3 top-1/2 -translate-y-1/2" />
@@ -412,7 +792,10 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
             type="text"
             placeholder="Search by ID, Name, Phone, Email, Client..."
             value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              updateUrlParams({ search: e.target.value });
+            }}
             className="w-full pl-9 pr-3 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground placeholder:text-muted-foreground outline-none focus:ring-2 focus:ring-primary/20"
           />
         </div>
@@ -420,7 +803,10 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
         {/* Client Filter */}
         <select
           value={filterClient}
-          onChange={(e) => setFilterClient(e.target.value)}
+          onChange={(e) => {
+            setFilterClient(e.target.value);
+            updateUrlParams({ client: e.target.value });
+          }}
           className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
         >
           <option value="">All Clients</option>
@@ -435,7 +821,10 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
         {isAdmin && (
           <select
             value={filterHR}
-            onChange={(e) => setFilterHR(e.target.value)}
+            onChange={(e) => {
+              setFilterHR(e.target.value);
+              updateUrlParams({ hr: e.target.value });
+            }}
             className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
           >
             <option value="">All HRs</option>
@@ -450,10 +839,13 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
         {/* Pipeline Stage Filter */}
         <select
           value={filterStage}
-          onChange={(e) => setFilterStage(e.target.value)}
+          onChange={(e) => {
+            setFilterStage(e.target.value);
+            updateUrlParams({ stage: e.target.value });
+          }}
           className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
         >
-          <option value="">All Pipeline Stages</option>
+          <option value="">All Stages</option>
           {PIPELINE_STAGES.map((st) => (
             <option key={st} value={st}>
               {st}
@@ -461,21 +853,176 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
           ))}
         </select>
 
-        {/* Clear Filters */}
-        {(searchQuery || filterClient || filterHR || filterStage) && (
-          <button
-            onClick={() => {
-              setSearchQuery('');
-              setFilterClient('');
-              setFilterHR('');
-              setFilterStage('');
+        {/* Calling Disposition Filter */}
+        <select
+          value={filterDisposition}
+          onChange={(e) => {
+            setFilterDisposition(e.target.value);
+            updateUrlParams({ disposition: e.target.value });
+          }}
+          className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+        >
+          <option value="">All Dispositions</option>
+          {DEFAULT_CALLING_DISPOSITIONS.map((disp) => (
+            <option key={disp} value={disp}>
+              {disp}
+            </option>
+          ))}
+        </select>
+
+        {/* Sub-Disposition Filter */}
+        <select
+          value={filterSubDisposition}
+          onChange={(e) => {
+            setFilterSubDisposition(e.target.value);
+            updateUrlParams({ subDisposition: e.target.value });
+          }}
+          className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+        >
+          <option value="">All Sub-Dispositions</option>
+          {uniqueSubDispositions.map((sd) => (
+            <option key={sd} value={sd}>
+              {sd}
+            </option>
+          ))}
+        </select>
+
+        {/* Connect Status Filter */}
+        <select
+          value={filterConnectStatus}
+          onChange={(e) => {
+            setFilterConnectStatus(e.target.value);
+            updateUrlParams({ connectStatus: e.target.value });
+          }}
+          className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+        >
+          <option value="">Connect Status</option>
+          <option value="Connect">Connect</option>
+          <option value="Not Connect">Not Connect</option>
+          <option value="Pending">Pending</option>
+        </select>
+
+        {/* Interview Status Filter */}
+        <select
+          value={filterInterviewStatus}
+          onChange={(e) => {
+            setFilterInterviewStatus(e.target.value);
+            updateUrlParams({ interviewStatus: e.target.value });
+          }}
+          className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+        >
+          <option value="">Interview Status</option>
+          {DEFAULT_INTERVIEW_STATUSES.map((is) => (
+            <option key={is} value={is}>
+              {is}
+            </option>
+          ))}
+        </select>
+
+        {/* Selection Status Filter */}
+        <select
+          value={filterSelectionStatus}
+          onChange={(e) => {
+            setFilterSelectionStatus(e.target.value);
+            updateUrlParams({ selectionStatus: e.target.value });
+          }}
+          className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+        >
+          <option value="">Selection Status</option>
+          <option value="Selected">Selected</option>
+          <option value="Rejected">Rejected</option>
+          <option value="Hold">Hold</option>
+          <option value="Pending">Pending</option>
+        </select>
+
+        {/* Joining Status Filter */}
+        <select
+          value={filterJoiningStatus}
+          onChange={(e) => {
+            setFilterJoiningStatus(e.target.value);
+            updateUrlParams({ joiningStatus: e.target.value });
+          }}
+          className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+        >
+          <option value="">Joining Status</option>
+          <option value="Joined">Joined</option>
+          <option value="Pending">Pending</option>
+          <option value="Dropped / Not Joined">Dropped / Not Joined</option>
+        </select>
+
+        {/* Industry Filter */}
+        {uniqueIndustries.length > 0 && (
+          <select
+            value={filterIndustry}
+            onChange={(e) => {
+              setFilterIndustry(e.target.value);
+              updateUrlParams({ industry: e.target.value });
             }}
-            className="text-xs text-primary hover:underline px-2"
+            className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+          >
+            <option value="">All Sectors</option>
+            {uniqueIndustries.map((ind) => (
+              <option key={ind} value={ind}>
+                {ind}
+              </option>
+            ))}
+          </select>
+        )}
+
+        {/* Month Filter */}
+        <select
+          value={filterMonth}
+          onChange={(e) => {
+            setFilterMonth(e.target.value);
+            updateUrlParams({ month: e.target.value });
+          }}
+          className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+        >
+          <option value="">All Months</option>
+          <option value="Nov-2026">November 2026</option>
+          <option value="Oct-2026">October 2026</option>
+        </select>
+
+        {/* Clear Filters (Quick button) */}
+        {activeFilterList.length > 0 && (
+          <button
+            onClick={handleClearAllFilters}
+            className="text-xs text-primary hover:underline px-2 font-medium"
           >
             Clear filters
           </button>
         )}
       </div>
+
+      {/* Active Filter Chips Bar */}
+      {activeFilterList.length > 0 && (
+        <div className="flex flex-wrap items-center gap-2 p-2.5 rounded-xl bg-card border border-border shadow-sm">
+          <span className="text-[11px] font-semibold text-muted-foreground flex items-center gap-1">
+            <Filter className="h-3.5 w-3.5 text-primary" /> Active Filters ({activeFilterList.length}):
+          </span>
+          {activeFilterList.map((f) => (
+            <span
+              key={f.key}
+              className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-medium bg-primary/10 text-primary border border-primary/20"
+            >
+              <span>{f.label}</span>
+              <button
+                onClick={f.onRemove}
+                className="hover:bg-primary/20 rounded-full p-0.5 text-primary transition-colors"
+                title={`Remove ${f.label}`}
+              >
+                <X className="h-3 w-3" />
+              </button>
+            </span>
+          ))}
+          <button
+            onClick={handleClearAllFilters}
+            className="ml-auto text-xs font-semibold text-red-600 hover:text-red-700 dark:text-red-400 hover:underline px-2 py-0.5"
+          >
+            Clear all
+          </button>
+        </div>
+      )}
 
       {/* Bulk Action Bar (Admin only) */}
       {isAdmin && selectedIds.length > 0 && (
@@ -586,7 +1133,19 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                         )}
                         {visibleColumns['Mobile Number'] && (
                           <td className="p-3 font-mono text-muted-foreground whitespace-nowrap">
-                            {c['Mobile Number']}
+                            <div className="flex items-center gap-1.5">
+                              <span>{c['Mobile Number'] || '-'}</span>
+                              {c['Mobile Number'] && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleInitiateCall(c, e)}
+                                  title="Calls via Phone Link – set Phone Link as default app for TEL in Windows Settings"
+                                  className="p-1 rounded-md bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900 border border-emerald-200 dark:border-emerald-800 transition-colors shadow-sm"
+                                >
+                                  <Phone className="h-3 w-3" />
+                                </button>
+                              )}
+                            </div>
                           </td>
                         )}
                         {visibleColumns['Designation Applied'] && (
@@ -751,6 +1310,20 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                           <div className="truncate">{c['Designation Applied'] || 'General'}</div>
                           {c['Client Name'] && (
                             <div className="font-medium text-foreground truncate">{c['Client Name']}</div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-1">
+                          <span className="font-mono text-[10px]">{c['Mobile Number'] || '-'}</span>
+                          {c['Mobile Number'] && (
+                            <button
+                              type="button"
+                              onClick={(e) => handleInitiateCall(c, e)}
+                              title="Calls via Phone Link – set Phone Link as default app for TEL in Windows Settings"
+                              className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900 border border-emerald-200 dark:border-emerald-800 transition-colors flex items-center gap-1 text-[9px] font-semibold"
+                            >
+                              <Phone className="h-2.5 w-2.5" /> Call
+                            </button>
                           )}
                         </div>
 

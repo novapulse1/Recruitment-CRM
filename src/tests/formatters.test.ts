@@ -8,6 +8,7 @@ import {
   getTodayIST,
   getDaysDifference,
   normalizePhoneNumber,
+  formatPhoneLinkTel,
   calculateInterviewTimeBucket
 } from '../utils/formatters.ts';
 
@@ -60,6 +61,25 @@ describe('Formatters & Normalizers', () => {
       assert.strictEqual(normalizePhoneNumber(''), '');
       assert.strictEqual(normalizePhoneNumber(null as any), '');
       assert.strictEqual(normalizePhoneNumber(undefined as any), '');
+    });
+  });
+
+  describe('formatPhoneLinkTel (Microsoft Phone Link TEL protocol)', () => {
+    it('formats valid 10-digit Indian numbers into tel:+91XXXXXXXXXX', () => {
+      assert.strictEqual(formatPhoneLinkTel('9876543210'), 'tel:+919876543210');
+      assert.strictEqual(formatPhoneLinkTel('+91 9876543210'), 'tel:+919876543210');
+      assert.strictEqual(formatPhoneLinkTel('+91-98765-43210'), 'tel:+919876543210');
+      assert.strictEqual(formatPhoneLinkTel('09876543210'), 'tel:+919876543210');
+      assert.strictEqual(formatPhoneLinkTel('919876543210'), 'tel:+919876543210');
+      assert.strictEqual(formatPhoneLinkTel('  98765 43210  '), 'tel:+919876543210');
+    });
+
+    it('returns null for missing or invalid phone numbers (< 10 digits)', () => {
+      assert.strictEqual(formatPhoneLinkTel(''), null);
+      assert.strictEqual(formatPhoneLinkTel('12345'), null);
+      assert.strictEqual(formatPhoneLinkTel('abcdefghij'), null);
+      assert.strictEqual(formatPhoneLinkTel(null as any), null);
+      assert.strictEqual(formatPhoneLinkTel(undefined as any), null);
     });
   });
 

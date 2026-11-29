@@ -45,6 +45,7 @@ interface DashboardViewProps {
   clients: Client[];
   onRefresh: () => void;
   onSelectCandidate: (candidateId: string) => void;
+  onNavigate?: (tab: string, queryParams?: Record<string, string>) => void;
 }
 
 export const DashboardView: React.FC<DashboardViewProps> = ({
@@ -55,7 +56,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   joinings = [],
   clients = [],
   onRefresh,
-  onSelectCandidate
+  onSelectCandidate,
+  onNavigate
 }) => {
   const safeCandidates = candidates || [];
   const safeInterviews = interviews || [];
@@ -67,6 +69,16 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [selectedMonth, setSelectedMonth] = useState('Nov-2026');
   const [filterHR, setFilterHR] = useState('');
   const [filterClient, setFilterClient] = useState('');
+
+  // Drill-down navigation helper carrying active dashboard filters (HR, Client, Month)
+  const drillDown = (tab: string, specificFilters: Record<string, string> = {}) => {
+    if (!onNavigate) return;
+    const baseFilters: Record<string, string> = {};
+    if (filterHR) baseFilters.hr = filterHR;
+    if (filterClient) baseFilters.client = filterClient;
+    if (selectedMonth && selectedMonth !== 'All') baseFilters.month = selectedMonth;
+    onNavigate(tab, { ...baseFilters, ...specificFilters });
+  };
 
   // Extract unique recruiters and clients for dashboard filtering
   const hrNames = useMemo(() => {
@@ -90,18 +102,31 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
       }
       if (filterHR && c['Assigned HR'] !== filterHR) return false;
       if (filterClient && c['Client Name'] !== filterClient) return false;
+
+      // Month filter
+      if (selectedMonth && selectedMonth !== 'All') {
+        const lastUpdated = c['Last Updated'] || '';
+        const interviewDate = c['Interview Date'] || '';
+        const joiningDate = c['Joining Date'] || '';
+        const targetNorm = selectedMonth.toLowerCase().replace('-', '');
+        const dateStr = `${lastUpdated} ${interviewDate} ${joiningDate}`.toLowerCase().replace('-', '');
+        if (!dateStr.includes(targetNorm) && !dateStr.includes(selectedMonth.toLowerCase())) {
+          return false;
+        }
+      }
+
       return true;
     });
-  }, [safeCandidates, currentUser, filterHR, filterClient]);
+  }, [safeCandidates, currentUser, filterHR, filterClient, selectedMonth]);
 
-  // Dynamic funnel calculation based on active filter
+  // Dynamic funnel calculation matching Candidate Master filter logic exactly
   const funnel = useMemo(() => {
     const sourced = filteredCandidates.length;
-    const connected = filteredCandidates.filter((c) => c['Connect Status'] === 'Connect' || c['Calling Disposition'] || c['Interview Date']).length;
-    const interested = filteredCandidates.filter((c) => c['Calling Disposition'] === 'Interested' || c['Calling Disposition'] === 'Interview Schedule' || c['Interview Date']).length;
-    const interviewScheduled = filteredCandidates.filter((c) => c['Interview Date'] && c['Interview Date'] !== '-').length;
-    const interviewAttended = filteredCandidates.filter((c) => c['Interview Status'] === 'Attended' || c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined').length;
-    const selected = filteredCandidates.filter((c) => c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined').length;
+    const connected = filteredCandidates.filter((c) => c['Connect Status'] === 'Connect').length;
+    const interested = filteredCandidates.filter((c) => c['Calling Disposition'] === 'Interested' || c['Sub-Disposition'] === 'Interview Schedule').length;
+    const interviewScheduled = filteredCandidates.filter((c) => (c['Interview Date'] && c['Interview Date'] !== '-') || c['Pipeline Stage'] === 'Interview Scheduled' || c['Sub-Disposition'] === 'Interview Schedule').length;
+    const interviewAttended = filteredCandidates.filter((c) => c['Interview Status'] === 'Attended' || c['Pipeline Stage'] === 'Interview Attended').length;
+    const selected = filteredCandidates.filter((c) => c['Selection Status'] === 'Selected').length;
     const joined = filteredCandidates.filter((c) => c['Joining Status'] === 'Joined').length;
 
     return { sourced, connected, interested, interviewScheduled, interviewAttended, selected, joined };
@@ -116,6 +141,34 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     { name: 'Selected', count: funnel.selected, fill: '#8b5cf6' },
     { name: 'Joined', count: funnel.joined, fill: '#059669' }
   ];
+
+  const handleFunnelClick = (stageName: string) => {
+    switch (stageName) {
+      case 'Sourced':
+        drillDown('candidates', {});
+        break;
+      case 'Connected':
+        drillDown('candidates', { connectStatus: 'Connect' });
+        break;
+      case 'Interested':
+        drillDown('candidates', { disposition: 'Interested' });
+        break;
+      case 'Scheduled':
+        drillDown('candidates', { interviewScheduled: 'true' });
+        break;
+      case 'Attended':
+        drillDown('candidates', { interviewStatus: 'Attended' });
+        break;
+      case 'Selected':
+        drillDown('candidates', { selectionStatus: 'Selected' });
+        break;
+      case 'Joined':
+        drillDown('candidates', { joiningStatus: 'Joined' });
+        break;
+      default:
+        drillDown('candidates', {});
+    }
+  };
 
   // Pipeline Stage Distribution (Pie / Donut Chart)
   const stageDistribution = useMemo(() => {
@@ -152,21 +205,26 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   // Interview Attendance & Reschedule Health
   const interviewMetrics = useMemo(() => {
     // Total lineups: candidates who reached interview stage or have interview dates
-    const linedUpCandidates = filteredCandidates.filter(
+    const totalLineups = filteredCandidates.filter(
       (c) =>
+        (c['Interview Date'] && c['Interview Date'] !== '-') ||
         c['Pipeline Stage'] === 'Interview Scheduled' ||
-        c['Pipeline Stage'] === 'Interview Attended' ||
-        Boolean(c['Interview Date'] && c['Interview Date'] !== '-')
-    );
-    const totalLineups = Math.max(safeInterviews.length, linedUpCandidates.length);
+        c['Sub-Disposition'] === 'Interview Schedule'
+    ).length;
     const attended = filteredCandidates.filter(
-      (c) => c['Pipeline Stage'] === 'Interview Attended' || c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined'
+      (c) => c['Interview Status'] === 'Attended' || c['Pipeline Stage'] === 'Interview Attended'
     ).length;
     const pending = filteredCandidates.filter(
-      (c) => c['Pipeline Stage'] === 'Interview Scheduled' && (!c['Selection Status'] || c['Selection Status'] === 'Pending')
+      (c) =>
+        ((c['Interview Date'] && c['Interview Date'] !== '-') || c['Pipeline Stage'] === 'Interview Scheduled') &&
+        (!c['Selection Status'] || c['Selection Status'] === 'Pending') &&
+        c['Interview Status'] !== 'Attended'
     ).length;
     const dropped = filteredCandidates.filter(
-      (c) => c['Pipeline Stage'] === 'Interview No Show' || c['Pipeline Stage'] === 'Dropped / Not Joined'
+      (c) =>
+        c['Pipeline Stage'] === 'Interview No Show' ||
+        c['Pipeline Stage'] === 'Dropped / Not Joined' ||
+        c['Interview Status'] === 'Drop After Lineup'
     ).length;
     const highRescheduled = safeInterviews.filter((i) => (i?.rescheduleCount || 0) >= 2);
     const attendanceRate = totalLineups ? Math.round((attended / totalLineups) * 100) : 0;
@@ -298,6 +356,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             onChange={(e) => setSelectedMonth(e.target.value)}
             className="px-3 py-1.5 rounded-xl border border-border bg-card text-xs font-semibold text-foreground outline-none shadow-sm"
           >
+            <option value="All">All Months</option>
             <option value="Nov-2026">November 2026</option>
             <option value="Oct-2026">October 2026</option>
           </select>
@@ -314,58 +373,82 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
       {/* Primary KPI Header Cards */}
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <div className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:shadow-md transition-all">
+        <div
+          onClick={() => drillDown('candidates', {})}
+          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-primary/60 hover:shadow-md cursor-pointer transition-all group"
+          title="Click to view all matching candidates in Candidate Master"
+        >
           <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold">Candidates</span>
+            <span className="text-xs font-semibold group-hover:text-primary transition-colors">Candidates</span>
             <Users className="h-4 w-4 text-blue-500" />
           </div>
           <div className="text-2xl font-bold text-foreground mt-2">{funnel.sourced}</div>
-          <div className="text-[10px] text-muted-foreground mt-0.5">Active in portfolio</div>
+          <div className="text-[10px] text-muted-foreground mt-0.5">Active in portfolio →</div>
         </div>
 
-        <div className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:shadow-md transition-all">
+        <div
+          onClick={() => drillDown('candidates', { connectStatus: 'Connect' })}
+          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-emerald-500/60 hover:shadow-md cursor-pointer transition-all group"
+          title="Click to view connected candidates (Connect Status = Connect)"
+        >
           <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold">Connected</span>
+            <span className="text-xs font-semibold group-hover:text-emerald-600 transition-colors">Connected</span>
             <PhoneCall className="h-4 w-4 text-emerald-500" />
           </div>
           <div className="text-2xl font-bold text-foreground mt-2">{funnel.connected}</div>
           <div className="text-[10px] text-emerald-600 font-semibold mt-0.5">
-            {funnel.sourced ? Math.round((funnel.connected / funnel.sourced) * 100) : 0}% outreach rate
+            {funnel.sourced ? Math.round((funnel.connected / funnel.sourced) * 100) : 0}% outreach rate →
           </div>
         </div>
 
-        <div className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:shadow-md transition-all">
+        <div
+          onClick={() => drillDown('candidates', { interviewScheduled: 'true' })}
+          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-purple-500/60 hover:shadow-md cursor-pointer transition-all group"
+          title="Click to view scheduled interview lineups in Candidate Master"
+        >
           <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold">Scheduled Lineups</span>
+            <span className="text-xs font-semibold group-hover:text-purple-600 transition-colors">Scheduled Lineups</span>
             <Calendar className="h-4 w-4 text-purple-500" />
           </div>
           <div className="text-2xl font-bold text-foreground mt-2">{funnel.interviewScheduled}</div>
           <div className="text-[10px] text-purple-600 font-semibold mt-0.5">
-            {funnel.interviewAttended} attended
+            {funnel.interviewAttended} attended →
           </div>
         </div>
 
-        <div className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:shadow-md transition-all">
+        <div
+          onClick={() => drillDown('candidates', { selectionStatus: 'Selected' })}
+          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-amber-500/60 hover:shadow-md cursor-pointer transition-all group"
+          title="Click to view selected candidates (Selection Status = Selected)"
+        >
           <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold">Selections</span>
+            <span className="text-xs font-semibold group-hover:text-amber-600 transition-colors">Selections</span>
             <Award className="h-4 w-4 text-amber-500" />
           </div>
           <div className="text-2xl font-bold text-foreground mt-2">{funnel.selected}</div>
-          <div className="text-[10px] text-muted-foreground mt-0.5">Client offers extended</div>
+          <div className="text-[10px] text-muted-foreground mt-0.5">Client offers extended →</div>
         </div>
 
-        <div className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:shadow-md transition-all">
+        <div
+          onClick={() => drillDown('candidates', { joiningStatus: 'Joined' })}
+          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-green-500/60 hover:shadow-md cursor-pointer transition-all group"
+          title="Click to view joined candidates (Joining Status = Joined)"
+        >
           <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold">Joined Placements</span>
+            <span className="text-xs font-semibold group-hover:text-green-600 transition-colors">Joined Placements</span>
             <CheckCircle2 className="h-4 w-4 text-green-500" />
           </div>
           <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 mt-2">{funnel.joined}</div>
-          <div className="text-[10px] text-muted-foreground mt-0.5">Under guarantee window</div>
+          <div className="text-[10px] text-muted-foreground mt-0.5">Under guarantee window →</div>
         </div>
 
-        <div className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:shadow-md transition-all">
+        <div
+          onClick={() => drillDown(isAdmin ? 'joinings' : 'candidates', isAdmin ? {} : { joiningStatus: 'Joined' })}
+          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-indigo-500/60 hover:shadow-md cursor-pointer transition-all group"
+          title={isAdmin ? "Click to view commercial invoices in Joinings & Billing" : "Click to view joined placements"}
+        >
           <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold">
+            <span className="text-xs font-semibold group-hover:text-indigo-600 transition-colors">
               {isAdmin ? 'Invoiced Revenue' : 'Sourced → Joined'}
             </span>
             <IndianRupee className="h-4 w-4 text-indigo-500" />
@@ -376,7 +459,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               : `${funnel.sourced ? Math.round((funnel.joined / funnel.sourced) * 100) : 0}%`}
           </div>
           <div className="text-[10px] text-muted-foreground mt-0.5">
-            {isAdmin ? 'Total billed placements' : 'Full conversion yield'}
+            {isAdmin ? 'Total billed placements →' : 'Full conversion yield →'}
           </div>
         </div>
       </div>
@@ -397,44 +480,60 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 </span>
               </div>
               <p className="text-xs text-muted-foreground mt-1">
-                Realized collections vs pending client invoices & pipeline pipeline
+                Realized collections vs pending client invoices & pipeline
               </p>
 
               <div className="mt-4 space-y-3">
-                <div className="p-3 rounded-xl bg-muted/30 border border-border flex items-center justify-between">
+                <div
+                  onClick={() => drillDown('joinings', { status: 'Paid' })}
+                  className="p-3 rounded-xl bg-muted/30 border border-border flex items-center justify-between cursor-pointer hover:border-emerald-500/60 hover:bg-muted/50 transition-all group"
+                  title="Click to view paid invoices in Joinings & Billing"
+                >
                   <div>
-                    <div className="text-[11px] text-muted-foreground">Realized Cash (Paid)</div>
+                    <div className="text-[11px] text-muted-foreground group-hover:text-foreground">Realized Cash (Paid) →</div>
                     <div className="text-lg font-bold text-emerald-600 dark:text-emerald-400">
                       ₹ {commercialHealth.paidRevenue.toLocaleString('en-IN')}
                     </div>
                   </div>
-                  <CheckCircle2 className="h-6 w-6 text-emerald-500/40" />
+                  <CheckCircle2 className="h-6 w-6 text-emerald-500/40 group-hover:text-emerald-500 transition-colors" />
                 </div>
 
-                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 flex items-center justify-between">
+                <div
+                  onClick={() => drillDown('joinings', { status: 'Pending' })}
+                  className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 flex items-center justify-between cursor-pointer hover:border-amber-500/60 hover:bg-amber-100/50 transition-all group"
+                  title="Click to view pending invoices in Joinings & Billing"
+                >
                   <div>
-                    <div className="text-[11px] text-amber-900 dark:text-amber-300 font-medium">Invoiced & Pending Collection</div>
+                    <div className="text-[11px] text-amber-900 dark:text-amber-300 font-medium">Invoiced & Pending Collection →</div>
                     <div className="text-lg font-bold text-amber-700 dark:text-amber-200">
                       ₹ {commercialHealth.pendingDue.toLocaleString('en-IN')}
                     </div>
                   </div>
-                  <Clock className="h-6 w-6 text-amber-500/40" />
+                  <Clock className="h-6 w-6 text-amber-500/40 group-hover:text-amber-500 transition-colors" />
                 </div>
 
-                <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900 flex items-center justify-between">
+                <div
+                  onClick={() => drillDown('candidates', { selectionStatus: 'Selected', joiningStatus: 'Pending' })}
+                  className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-900 flex items-center justify-between cursor-pointer hover:border-indigo-500/60 hover:bg-indigo-100/50 transition-all group"
+                  title="Click to view candidates with offers pending joining"
+                >
                   <div>
-                    <div className="text-[11px] text-indigo-900 dark:text-indigo-300 font-medium">Projected Pipeline (Selected)</div>
+                    <div className="text-[11px] text-indigo-900 dark:text-indigo-300 font-medium">Projected Pipeline (Selected) →</div>
                     <div className="text-lg font-bold text-indigo-700 dark:text-indigo-200">
                       ₹ {commercialHealth.projectedSelected.toLocaleString('en-IN')}
                     </div>
                   </div>
-                  <TrendingUp className="h-6 w-6 text-indigo-500/40" />
+                  <TrendingUp className="h-6 w-6 text-indigo-500/40 group-hover:text-indigo-500 transition-colors" />
                 </div>
               </div>
             </div>
 
             {commercialHealth.dueSoonCount > 0 && (
-              <div className="text-xs p-2.5 rounded-xl bg-amber-100/70 text-amber-900 dark:bg-amber-950 dark:text-amber-200 font-medium flex items-center gap-1.5">
+              <div
+                onClick={() => drillDown('joinings', { status: 'Pending' })}
+                className="text-xs p-2.5 rounded-xl bg-amber-100/70 text-amber-900 dark:bg-amber-950 dark:text-amber-200 font-medium flex items-center gap-1.5 cursor-pointer hover:bg-amber-200 transition-colors"
+                title="Click to view due invoices"
+              >
                 <AlertOctagon className="h-3.5 w-3.5 text-amber-600" />
                 <span>{commercialHealth.dueSoonCount} client invoice(s) due within 7 days.</span>
               </div>
@@ -449,7 +548,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               <PieIcon className="h-4 w-4 text-primary" />
               Pipeline Stage Distribution
             </h3>
-            <span className="text-xs text-muted-foreground">{filteredCandidates.length} Candidates</span>
+            <span
+              onClick={() => drillDown('candidates', {})}
+              className="text-xs text-muted-foreground cursor-pointer hover:text-primary transition-colors"
+              title="View all candidates in pipeline"
+            >
+              {filteredCandidates.length} Candidates →
+            </span>
           </div>
 
           {stageDistribution.length === 0 ? (
@@ -469,9 +574,15 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       outerRadius={75}
                       paddingAngle={4}
                       dataKey="value"
+                      onClick={(entry: any) => entry?.name && drillDown('candidates', { stage: entry.name })}
+                      className="cursor-pointer"
                     >
                       {stageDistribution.map((entry, index) => (
-                        <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
+                        <Cell
+                          key={`cell-${index}`}
+                          fill={COLORS[index % COLORS.length]}
+                          className="cursor-pointer hover:opacity-80 transition-opacity"
+                        />
                       ))}
                     </Pie>
                     <Tooltip />
@@ -481,7 +592,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
               <div className="flex flex-wrap gap-2 text-[10px] justify-center">
                 {stageDistribution.map((item, index) => (
-                  <div key={item.name} className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-muted">
+                  <div
+                    key={item.name}
+                    onClick={() => drillDown('candidates', { stage: item.name })}
+                    className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-muted cursor-pointer hover:bg-muted/80 hover:scale-105 transition-all"
+                    title={`Click to view ${item.name} candidates`}
+                  >
                     <div className="h-2 w-2 rounded-full" style={{ backgroundColor: COLORS[index % COLORS.length] }} />
                     <span className="text-foreground font-semibold">{item.name}:</span>
                     <span className="text-muted-foreground font-bold">{item.value}</span>
@@ -509,16 +625,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             </p>
 
             <div className="grid grid-cols-3 gap-2 mt-4 text-center text-xs">
-              <div className="p-2.5 rounded-xl bg-muted/40 border border-border">
-                <div className="text-[10px] text-muted-foreground">Lineups</div>
+              <div
+                onClick={() => drillDown('candidates', { interviewScheduled: 'true' })}
+                className="p-2.5 rounded-xl bg-muted/40 border border-border cursor-pointer hover:border-primary/60 hover:bg-muted/70 transition-all group"
+                title="Click to view all scheduled lineup candidates"
+              >
+                <div className="text-[10px] text-muted-foreground group-hover:text-foreground">Lineups</div>
                 <div className="font-bold text-foreground text-sm">{interviewMetrics.totalLineups}</div>
               </div>
-              <div className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900">
-                <div className="text-[10px] text-emerald-700 dark:text-emerald-300">Attended</div>
+              <div
+                onClick={() => drillDown('candidates', { interviewStatus: 'Attended' })}
+                className="p-2.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900 cursor-pointer hover:border-emerald-500 hover:bg-emerald-100/50 transition-all group"
+                title="Click to view attended lineup candidates"
+              >
+                <div className="text-[10px] text-emerald-700 dark:text-emerald-300 font-medium">Attended</div>
                 <div className="font-bold text-emerald-600 dark:text-emerald-400 text-sm">{interviewMetrics.attended}</div>
               </div>
-              <div className="p-2.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900">
-                <div className="text-[10px] text-red-700 dark:text-red-300">Dropped</div>
+              <div
+                onClick={() => drillDown('candidates', { interviewDropped: 'true' })}
+                className="p-2.5 rounded-xl bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 cursor-pointer hover:border-red-500 hover:bg-red-100/50 transition-all group"
+                title="Click to view dropped lineup candidates"
+              >
+                <div className="text-[10px] text-red-700 dark:text-red-300 font-medium">Dropped</div>
                 <div className="font-bold text-red-600 dark:text-red-400 text-sm">{interviewMetrics.dropped}</div>
               </div>
             </div>
@@ -576,15 +704,37 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                         <div className="p-2.5 bg-card border border-border shadow-xl rounded-xl text-xs">
                           <div className="font-bold text-foreground">{data.name}</div>
                           <div className="text-primary font-semibold">{data.count} candidates</div>
+                          <div className="text-[10px] text-muted-foreground mt-1">Click to view candidates →</div>
                         </div>
                       );
                     }
                     return null;
                   }}
                 />
-                <Bar dataKey="count" radius={[0, 8, 8, 0]} label={{ position: 'right', fill: '#64748b', fontSize: 11 }} />
+                <Bar
+                  dataKey="count"
+                  radius={[0, 8, 8, 0]}
+                  label={{ position: 'right', fill: '#64748b', fontSize: 11 }}
+                  onClick={(entry: any) => entry?.name && handleFunnelClick(entry.name)}
+                  className="cursor-pointer hover:opacity-80 transition-opacity"
+                />
               </BarChart>
             </ResponsiveContainer>
+          </div>
+
+          {/* Quick Funnel Stage Click Chips */}
+          <div className="flex flex-wrap gap-2 text-[10px] justify-center pt-1 border-t border-border">
+            {funnelData.map((f) => (
+              <button
+                key={f.name}
+                onClick={() => handleFunnelClick(f.name)}
+                className="flex items-center gap-1.5 px-2.5 py-1 rounded-full border border-border bg-card hover:bg-muted hover:border-primary/50 text-foreground transition-all cursor-pointer"
+                title={`Click to view ${f.name} candidates (${f.count})`}
+              >
+                <span className="font-semibold">{f.name}:</span>
+                <span className="font-mono font-bold text-primary">{f.count}</span>
+              </button>
+            ))}
           </div>
         </div>
 
@@ -602,8 +752,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div className="py-8 text-center text-muted-foreground text-xs">No drop reasons logged yet.</div>
               ) : (
                 activeDropReasons.slice(0, 8).map((dr, idx) => (
-                  <div key={idx} className="flex items-center justify-between text-xs">
-                    <span className="text-foreground truncate max-w-[170px]">{dr.reason}</span>
+                  <div
+                    key={idx}
+                    onClick={() => drillDown('candidates', { dropReason: dr.reason })}
+                    className="flex items-center justify-between text-xs p-1.5 rounded-lg hover:bg-muted/60 cursor-pointer transition-colors group"
+                    title={`Click to view candidates with drop reason: ${dr.reason}`}
+                  >
+                    <span className="text-foreground truncate max-w-[170px] group-hover:text-red-600 transition-colors">{dr.reason}</span>
                     <div className="flex items-center gap-2">
                       <div className="w-16 bg-muted rounded-full h-1.5 overflow-hidden">
                         <div
@@ -611,7 +766,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           style={{ width: `${Math.min(100, Math.max(15, (dr.count / (activeDropReasons[0]?.count || 1)) * 100))}%` }}
                         />
                       </div>
-                      <span className="font-bold text-foreground">{dr.count}</span>
+                      <span className="font-bold text-foreground group-hover:text-red-600">{dr.count}</span>
                     </div>
                   </div>
                 ))
@@ -656,17 +811,49 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   ) : (
                     (metrics?.leaderboard || []).map((hr, idx) => (
                       <tr key={hr?.hrName || idx} className="hover:bg-muted/40">
-                        <td className="py-2.5 font-semibold text-foreground flex items-center gap-2">
+                        <td
+                          onClick={() => drillDown('candidates', { hr: hr?.hrName || '' })}
+                          className="py-2.5 font-semibold text-foreground flex items-center gap-2 cursor-pointer hover:text-primary transition-colors"
+                          title={`View all candidates assigned to ${hr?.hrName || 'Recruiter'}`}
+                        >
                           <span className="h-5 w-5 rounded-full bg-primary/10 text-primary flex items-center justify-center text-[10px] font-bold">
                             {idx + 1}
                           </span>
                           {hr?.hrName || 'Recruiter'}
                         </td>
-                        <td className="py-2.5 text-center text-muted-foreground">{hr?.sourced || 0}</td>
-                        <td className="py-2.5 text-center text-muted-foreground">{hr?.connected || 0}</td>
-                        <td className="py-2.5 text-center text-muted-foreground">{hr?.interviews || 0}</td>
-                        <td className="py-2.5 text-center font-semibold text-foreground">{hr?.selected || 0}</td>
-                        <td className="py-2.5 text-right font-bold text-emerald-600 dark:text-emerald-400">
+                        <td
+                          onClick={() => drillDown('candidates', { hr: hr?.hrName || '' })}
+                          className="py-2.5 text-center text-muted-foreground hover:text-foreground hover:font-bold cursor-pointer transition-colors"
+                          title="View sourced candidates"
+                        >
+                          {hr?.sourced || 0}
+                        </td>
+                        <td
+                          onClick={() => drillDown('candidates', { hr: hr?.hrName || '', connectStatus: 'Connect' })}
+                          className="py-2.5 text-center text-muted-foreground hover:text-emerald-600 hover:font-bold cursor-pointer transition-colors"
+                          title="View connected candidates"
+                        >
+                          {hr?.connected || 0}
+                        </td>
+                        <td
+                          onClick={() => drillDown('candidates', { hr: hr?.hrName || '', interviewScheduled: 'true' })}
+                          className="py-2.5 text-center text-muted-foreground hover:text-purple-600 hover:font-bold cursor-pointer transition-colors"
+                          title="View scheduled interview candidates"
+                        >
+                          {hr?.interviews || 0}
+                        </td>
+                        <td
+                          onClick={() => drillDown('candidates', { hr: hr?.hrName || '', selectionStatus: 'Selected' })}
+                          className="py-2.5 text-center font-semibold text-foreground hover:text-amber-600 cursor-pointer transition-colors"
+                          title="View selected candidates"
+                        >
+                          {hr?.selected || 0}
+                        </td>
+                        <td
+                          onClick={() => drillDown('candidates', { hr: hr?.hrName || '', joiningStatus: 'Joined' })}
+                          className="py-2.5 text-right font-bold text-emerald-600 dark:text-emerald-400 hover:underline cursor-pointer transition-colors"
+                          title="View joined candidates"
+                        >
                           {hr?.joined || 0}
                         </td>
                       </tr>
@@ -692,8 +879,13 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <div className="py-8 text-center text-muted-foreground text-xs">No candidate industry data yet.</div>
               ) : (
                 industryBreakdown.map((ib) => (
-                  <div key={ib.industry} className="flex items-center justify-between text-xs">
-                    <span className="font-semibold text-foreground truncate max-w-[200px]">{ib.industry}</span>
+                  <div
+                    key={ib.industry}
+                    onClick={() => drillDown('candidates', { industry: ib.industry })}
+                    className="flex items-center justify-between text-xs p-1.5 rounded-lg hover:bg-muted/60 cursor-pointer transition-colors group"
+                    title={`Click to view candidates in ${ib.industry}`}
+                  >
+                    <span className="font-semibold text-foreground truncate max-w-[200px] group-hover:text-primary transition-colors">{ib.industry}</span>
                     <div className="flex items-center gap-3">
                       <div className="w-32 bg-muted rounded-full h-2 overflow-hidden">
                         <div
@@ -701,7 +893,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           style={{ width: `${filteredCandidates.length ? Math.min(100, (ib.count / filteredCandidates.length) * 100) : 0}%` }}
                         />
                       </div>
-                      <span className="font-bold text-foreground w-6 text-right">{ib.count}</span>
+                      <span className="font-bold text-foreground w-6 text-right group-hover:text-primary">{ib.count}</span>
                     </div>
                   </div>
                 ))

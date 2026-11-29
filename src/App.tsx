@@ -41,8 +41,55 @@ export const App: React.FC = () => {
   const [currentUser, setCurrentUser] = useState<User>(api.getCurrentUser());
   const [activeTab, setActiveTab] = useState<string>(() => {
     const user = api.getCurrentUser();
-    return user.role === 'FINANCE' ? 'joinings' : 'dashboard';
+    if (user.role === 'FINANCE') return 'joinings';
+    const path = window.location.pathname.replace(/^\/+/, '').split('/')[0];
+    const validTabs = ['dashboard', 'candidates', 'openings', 'clients', 'interviews', 'reports', 'leads', 'joinings', 'admin', 'rbac'];
+    if (validTabs.includes(path)) return path;
+    const sp = new URLSearchParams(window.location.search);
+    const tabParam = sp.get('tab');
+    if (tabParam && validTabs.includes(tabParam)) return tabParam;
+    return 'dashboard';
   });
+
+  const handleNavigate = (tab: string, queryParams?: Record<string, string>) => {
+    let url = `/${tab}`;
+    if (queryParams && Object.keys(queryParams).length > 0) {
+      const sp = new URLSearchParams();
+      for (const [k, v] of Object.entries(queryParams)) {
+        if (v !== undefined && v !== null && v !== '') {
+          sp.set(k, v);
+        }
+      }
+      const qs = sp.toString();
+      if (qs) {
+        url += `?${qs}`;
+      }
+    }
+    window.history.pushState(null, '', url);
+    setActiveTab(tab);
+  };
+
+  const handleTabChange = (newTab: string) => {
+    handleNavigate(newTab);
+  };
+
+  useEffect(() => {
+    const handlePopState = () => {
+      const path = window.location.pathname.replace(/^\/+/, '').split('/')[0];
+      const validTabs = ['dashboard', 'candidates', 'openings', 'clients', 'interviews', 'reports', 'leads', 'joinings', 'admin', 'rbac'];
+      if (validTabs.includes(path)) {
+        setActiveTab(path);
+      } else {
+        const sp = new URLSearchParams(window.location.search);
+        const tabParam = sp.get('tab');
+        if (tabParam && validTabs.includes(tabParam)) {
+          setActiveTab(tabParam);
+        }
+      }
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
   const [mobileOpen, setMobileOpen] = useState(false);
   const [darkMode, setDarkMode] = useState(() => {
     return localStorage.getItem('novapulse_theme') === 'dark' ||
@@ -226,7 +273,7 @@ export const App: React.FC = () => {
       {/* Left Sidebar */}
       <Sidebar
         activeTab={activeTab}
-        setActiveTab={setActiveTab}
+        setActiveTab={handleTabChange}
         currentUser={currentUser}
         onSwitchUser={handleSwitchUser}
         onOpenSearch={() => setIsSearchModalOpen(true)}
@@ -267,7 +314,7 @@ export const App: React.FC = () => {
               <AccessDenied
                 user={currentUser}
                 moduleName={activeTab.toUpperCase()}
-                onGoToAllowed={() => setActiveTab(currentUser.role === 'FINANCE' ? 'joinings' : 'dashboard')}
+                onGoToAllowed={() => handleNavigate(currentUser.role === 'FINANCE' ? 'joinings' : 'dashboard')}
                 onSwitchPersona={handleSwitchUser}
               />
             ) : (
@@ -287,6 +334,7 @@ export const App: React.FC = () => {
                     clients={clients}
                     onRefresh={loadAllData}
                     onSelectCandidate={(id) => setSelectedCandidateId(id)}
+                    onNavigate={handleNavigate}
                   />
                 )}
 

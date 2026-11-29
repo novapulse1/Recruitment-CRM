@@ -408,3 +408,56 @@ export const STAGE_DEFINITIONS: Record<PipelineStage, StageDefinition> = {
     badgeClass: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900/40 dark:text-yellow-300 border-yellow-300 dark:border-yellow-800'
   }
 };
+
+export const DEFAULT_CALLING_DISPOSITIONS = [
+  'Interested',
+  'Not Interested',
+  'Call Back',
+  'Not Prospect',
+  'Not Connected'
+] as const;
+
+export type CallingDisposition = typeof DEFAULT_CALLING_DISPOSITIONS[number];
+
+export interface SubDispositionDef {
+  option: string;
+  parentDisposition: CallingDisposition;
+  callStatus: string;
+}
+
+export const DEFAULT_SUB_DISPOSITIONS: SubDispositionDef[] = [
+  // Under Interested (exactly 2)
+  { option: 'Interested', parentDisposition: 'Interested', callStatus: 'Interested' },
+  { option: 'Interview Schedule', parentDisposition: 'Interested', callStatus: 'Lineup' },
+
+  // Under Not Interested (added Working and Other)
+  { option: 'Salary Issue', parentDisposition: 'Not Interested', callStatus: 'Not Interested' },
+  { option: 'Location Issue', parentDisposition: 'Not Interested', callStatus: 'Not Interested' },
+  { option: 'Not Interested', parentDisposition: 'Not Interested', callStatus: 'Not Interested' },
+  { option: 'Working', parentDisposition: 'Not Interested', callStatus: 'Not Interested' },
+  { option: 'Other', parentDisposition: 'Not Interested', callStatus: 'Not Interested' },
+
+  // Under Call Back
+  { option: 'Call Back', parentDisposition: 'Call Back', callStatus: 'Call Back' },
+
+  // Under Not Prospect
+  { option: 'Not Eligible', parentDisposition: 'Not Prospect', callStatus: 'Not Prospect' },
+  { option: 'Irrelevant Profile', parentDisposition: 'Not Prospect', callStatus: 'Not Prospect' },
+
+  // Under Not Connected
+  { option: 'Ringing', parentDisposition: 'Not Connected', callStatus: 'Ringing' },
+  { option: 'Switched Off', parentDisposition: 'Not Connected', callStatus: 'Switched Off' },
+  { option: 'Not Reachable', parentDisposition: 'Not Connected', callStatus: 'Not Reachable' },
+  { option: 'Call Disconnected', parentDisposition: 'Not Connected', callStatus: 'Call Disconnected' },
+  { option: 'Busy', parentDisposition: 'Not Connected', callStatus: 'Busy' }
+];
+
+export const DEFAULT_INTERVIEW_STATUSES = [
+  'Pending',
+  'Attended',
+  'Rescheduled',
+  'Drop After Lineup',
+  'Other'
+] as const;
+
+export type InterviewStatus = typeof DEFAULT_INTERVIEW_STATUSES[number];

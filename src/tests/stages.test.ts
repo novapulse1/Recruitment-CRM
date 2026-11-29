@@ -1,6 +1,13 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import { PIPELINE_STAGES, STAGE_DEFINITIONS, type PipelineStage } from '../config.ts';
+import {
+  PIPELINE_STAGES,
+  STAGE_DEFINITIONS,
+  DEFAULT_CALLING_DISPOSITIONS,
+  DEFAULT_SUB_DISPOSITIONS,
+  DEFAULT_INTERVIEW_STATUSES,
+  type PipelineStage
+} from '../config.ts';
 
 describe('Pipeline Stages Configuration', () => {
   it('contains exactly the 15 verified operational recruitment stages', () => {
@@ -44,5 +51,41 @@ describe('Pipeline Stages Configuration', () => {
         `Category '${def.category}' for stage '${stage}' must be valid`
       );
     });
+  });
+
+  it('verifies Calling Disposition options (removes Interview Schedule)', () => {
+    assert.strictEqual(DEFAULT_CALLING_DISPOSITIONS.length, 5);
+    assert.ok(DEFAULT_CALLING_DISPOSITIONS.includes('Interested'));
+    assert.ok(DEFAULT_CALLING_DISPOSITIONS.includes('Not Interested'));
+    assert.ok(DEFAULT_CALLING_DISPOSITIONS.includes('Call Back'));
+    assert.ok(DEFAULT_CALLING_DISPOSITIONS.includes('Not Prospect'));
+    assert.ok(DEFAULT_CALLING_DISPOSITIONS.includes('Not Connected'));
+    assert.ok(!DEFAULT_CALLING_DISPOSITIONS.includes('Interview Schedule'), 'Interview Schedule must be removed from Calling Disposition');
+  });
+
+  it('verifies Sub-Disposition options for Interested and Not Interested', () => {
+    const interestedSubs = DEFAULT_SUB_DISPOSITIONS
+      .filter((s) => s.parentDisposition === 'Interested')
+      .map((s) => s.option);
+    assert.deepStrictEqual(interestedSubs.sort(), ['Interested', 'Interview Schedule'].sort());
+
+    const notInterestedSubs = DEFAULT_SUB_DISPOSITIONS
+      .filter((s) => s.parentDisposition === 'Not Interested')
+      .map((s) => s.option);
+    assert.ok(notInterestedSubs.includes('Working'), 'Not Interested must include Working');
+    assert.ok(notInterestedSubs.includes('Other'), 'Not Interested must include Other');
+    assert.ok(notInterestedSubs.includes('Salary Issue'));
+    assert.ok(notInterestedSubs.includes('Location Issue'));
+    assert.ok(notInterestedSubs.includes('Not Interested'));
+  });
+
+  it('verifies Interview Status options (removes Not Responding, adds Other)', () => {
+    assert.strictEqual(DEFAULT_INTERVIEW_STATUSES.length, 5);
+    assert.ok(DEFAULT_INTERVIEW_STATUSES.includes('Pending'));
+    assert.ok(DEFAULT_INTERVIEW_STATUSES.includes('Attended'));
+    assert.ok(DEFAULT_INTERVIEW_STATUSES.includes('Rescheduled'));
+    assert.ok(DEFAULT_INTERVIEW_STATUSES.includes('Drop After Lineup'));
+    assert.ok(DEFAULT_INTERVIEW_STATUSES.includes('Other'));
+    assert.ok(!DEFAULT_INTERVIEW_STATUSES.includes('Not Responding'), 'Not Responding must be removed from Interview Status');
   });
 });
