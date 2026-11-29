@@ -10,7 +10,7 @@ describe('Candidate ID Generator & Reservation Logic', () => {
     }
 
     // Always start at or after HISTORICAL_MAX_ID_NUM (1158), never record count or random timestamp
-    let currentMax = Math.max(HISTORICAL_MAX_ID_NUM, isNaN(lastStoredMax) ? HISTORICAL_MAX_ID_NUM : lastStoredMax);
+    const currentMax = Math.max(HISTORICAL_MAX_ID_NUM, isNaN(lastStoredMax) ? HISTORICAL_MAX_ID_NUM : lastStoredMax);
 
     const ids: string[] = [];
     for (let i = 1; i <= count; i++) {

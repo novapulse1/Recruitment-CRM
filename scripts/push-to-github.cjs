@@ -94,6 +94,7 @@ async function syncAndPush(commitMessage = 'chore: sync and update recruitment c
   const scriptsSrc = path.join(WORKSPACE_DIR, 'scripts');
   const targetScripts = path.join(REPO_DIR, 'scripts');
   if (fs.existsSync(scriptsSrc)) {
+    pruneSync(scriptsSrc, targetScripts);
     copyRecursiveSync(scriptsSrc, targetScripts);
   }
 
@@ -117,6 +118,10 @@ async function syncAndPush(commitMessage = 'chore: sync and update recruitment c
   const lockSrc = path.join(WORKSPACE_DIR, 'frontend', 'package-lock.json');
   if (fs.existsSync(lockSrc)) {
     fs.copyFileSync(lockSrc, path.join(REPO_DIR, 'package-lock.json'));
+  }
+  const eslintSrc = path.join(WORKSPACE_DIR, 'frontend', '.eslintrc.cjs');
+  if (fs.existsSync(eslintSrc)) {
+    fs.copyFileSync(eslintSrc, path.join(REPO_DIR, '.eslintrc.cjs'));
   }
 
   // 5. Stage files in git

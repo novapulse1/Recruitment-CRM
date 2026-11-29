@@ -243,7 +243,7 @@ class ApiClient {
   private async fetchUserProfile(uid: string, email: string) {
     if (!db) return null;
     const userDocRef = doc(db, 'users', uid);
-    let snap = await getDoc(userDocRef);
+    const snap = await getDoc(userDocRef);
 
     if (snap.exists()) {
       return snap.data();

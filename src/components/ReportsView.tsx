@@ -100,7 +100,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const exportToCSV = () => {
     let headers: string[] = [];
     let rows: string[][] = [];
-    let filename = `NovaPulse_${activeReport}_report.csv`;
+    const filename = `NovaPulse_${activeReport}_report.csv`;
 
     if (activeReport === 'interviews') {
       headers = ['Candidate ID', 'Candidate Name', 'Phone', 'Role', 'Client', 'Assigned HR', 'Interview Date', 'Status', 'Timeframe', 'Reschedule Count'];

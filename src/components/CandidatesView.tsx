@@ -336,37 +336,60 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
   // Direct Phone Link Call Handler (Windows Microsoft Phone Link handoff)
   const handleInitiateCall = async (candidate: Candidate, e: React.MouseEvent) => {
     e.stopPropagation();
-    const phone = candidate['Mobile Number'] || '';
-    const formattedTel = formatPhoneLinkTel(phone);
-    if (!formattedTel) {
-      alert('Invalid or missing phone number. Phone must contain at least 10 digits.');
-      return;
-    }
-
-    // Automatically log call attempt in Audit Timeline
+    e.preventDefault();
     try {
-      const clean10 = formattedTel.replace('tel:+91', '');
-      await api.logAuditEntry({
-        Timestamp: new Date().toLocaleString('en-GB'),
-        'Candidate ID': candidate['Candidate ID'],
-        'Candidate Name': candidate['Candidate Name'],
-        Action: 'CALL_ATTEMPT',
-        'Action Type': 'CALL',
-        'Previous Value': candidate['Calling Disposition'] || 'Not Called',
-        'New Value': `Call dialed to +91${clean10} via Microsoft Phone Link`,
-        'Updated By': currentUser.email,
-        'HR Name': currentUser.name,
-        'Source Spreadsheet': 'CANDIDATES'
-      });
-    } catch (err) {
-      console.warn('Failed to log call audit:', err);
+      const rawNumber = candidate['Mobile Number'] || '';
+      // Clean to 10-digit number: strip spaces, dashes, leading 0, duplicate 91/+91
+      let digits = String(rawNumber).replace(/\D/g, '');
+      if (digits.length === 12 && digits.startsWith('91')) {
+        digits = digits.slice(2);
+      } else if (digits.length === 11 && digits.startsWith('0')) {
+        digits = digits.slice(1);
+      } else if (digits.length > 10) {
+        digits = digits.slice(-10);
+      }
+
+      if (!digits || digits.length !== 10) {
+        alert('Invalid or missing phone number: Phone must contain a valid 10-digit Indian mobile number.');
+        return;
+      }
+
+      const formattedTel = `tel:+91${digits}`;
+
+      // Open candidate drawer (opens in Calling & Status tab)
+      try {
+        onSelectCandidate(candidate['Candidate ID']);
+      } catch (selErr) {
+        console.warn('Could not select candidate after call:', selErr);
+      }
+
+      // Automatically log call attempt in Audit Timeline (non-blocking)
+      try {
+        api.logAuditEntry({
+          Timestamp: new Date().toLocaleString('en-GB'),
+          'Candidate ID': candidate['Candidate ID'],
+          'Candidate Name': candidate['Candidate Name'],
+          Action: 'CALL_ATTEMPT',
+          'Action Type': 'CALL',
+          'Previous Value': candidate['Calling Disposition'] || 'Not Called',
+          'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
+          'Updated By': currentUser.email,
+          'HR Name': currentUser.name,
+          'Source Spreadsheet': 'CANDIDATES'
+        }).catch((err) => console.warn('Failed to log call audit:', err));
+      } catch (logErr) {
+        console.warn('Failed to dispatch call audit:', logErr);
+      }
+
+      // Safe navigation to tel: URI for Microsoft Phone Link
+      const link = document.createElement('a');
+      link.href = formattedTel;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (dialErr) {
+      console.error('Error during dialing initiation:', dialErr);
     }
-
-    // Open candidate drawer (opens in Calling & Status tab)
-    onSelectCandidate(candidate['Candidate ID']);
-
-    // Direct navigation in same window without preventDefault so Windows delegates to Microsoft Phone Link
-    window.location.href = formattedTel;
   };
 
   // Clients & HRs lists for filter dropdowns

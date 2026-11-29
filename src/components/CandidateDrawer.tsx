@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import {
   X,
   Phone,
@@ -50,6 +50,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   openings = [],
   onCandidateUpdated
 }) => {
+  // All hooks MUST be declared at the top level unconditionally (Rules of Hooks)
   const [candidate, setCandidate] = useState<Candidate | null>(null);
   const [formData, setFormData] = useState<Partial<Candidate>>({});
   const [audits, setAudits] = useState<AuditLogEntry[]>([]);
@@ -60,6 +61,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'details' | 'calling' | 'interview' | 'timeline'>('calling');
+  const [callError, setCallError] = useState<string | null>(null);
 
   useEffect(() => {
     if (!candidateId) {
@@ -87,6 +89,55 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     };
   }, [candidateId, onClose]);
 
+  // Section 3a: Remove "Interview Schedule" from main calling disposition dropdown
+  const callingDispositions: { Option: string }[] = useMemo(() => {
+    const fromApi = dropdowns?.['Calling Disposition'];
+    if (fromApi && fromApi.length > 0) {
+      return fromApi.filter((d) => d.Option !== 'Interview Schedule');
+    }
+    return DEFAULT_CALLING_DISPOSITIONS.map((opt) => ({ Option: opt }));
+  }, [dropdowns]);
+
+  // Section 3b & 3c: Under Interested: exactly Interested, Interview Schedule.
+  // Under Not Interested: add Working, Other alongside existing sub-dispositions.
+  const activeCallingDisp = formData['Calling Disposition'];
+  const filteredSubDispositions: { Option: string }[] = useMemo(() => {
+    if (!activeCallingDisp) return [];
+
+    if (activeCallingDisp === 'Interested') {
+      return [
+        { Option: 'Interested' },
+        { Option: 'Interview Schedule' }
+      ];
+    }
+
+    if (activeCallingDisp === 'Not Interested') {
+      const existing = (dropdowns?.['Sub-Disposition'] || [])
+        .filter((s) => s['Parent Disposition'] === 'Not Interested')
+        .map((s) => s.Option);
+      const combined = Array.from(new Set(['Salary Issue', 'Location Issue', 'Not Interested', 'Working', 'Other', ...existing]));
+      return combined.map((opt) => ({ Option: opt }));
+    }
+
+    const fromApi = (dropdowns?.['Sub-Disposition'] || []).filter((s) => s['Parent Disposition'] === activeCallingDisp);
+    if (fromApi.length > 0) return fromApi;
+
+    return DEFAULT_SUB_DISPOSITIONS
+      .filter((s) => s.parentDisposition === activeCallingDisp)
+      .map((s) => ({ Option: s.option }));
+  }, [dropdowns, activeCallingDisp]);
+
+  // Section 4b & 4c: Interview Status: Pending | Attended | Rescheduled | Drop After Lineup | Other
+  const interviewStatuses: { Option: string }[] = useMemo(() => {
+    const fromApi = dropdowns?.['Interview Status'];
+    if (fromApi && fromApi.length > 0) {
+      const filtered = fromApi.filter((i) => i.Option !== 'Not Responding').map((i) => i.Option);
+      if (!filtered.includes('Other')) filtered.push('Other');
+      return filtered.map((opt) => ({ Option: opt }));
+    }
+    return DEFAULT_INTERVIEW_STATUSES.map((opt) => ({ Option: opt }));
+  }, [dropdowns]);
+
   const loadCandidateData = async (id: string) => {
     try {
       setLoading(true);
@@ -103,8 +154,6 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
       setLoading(false);
     }
   };
-
-  if (!candidateId) return null;
 
   const isHR = currentUser.role === 'HR_RECRUITER' || currentUser.role === 'HR';
   const isManager = currentUser.role === 'RECRUITMENT_MANAGER';
@@ -251,103 +300,75 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     }
   };
 
-  // State for Call error message
-  const [callError, setCallError] = useState<string | null>(null);
-
   // Section 2: Click-to-call via Microsoft Phone Link with full international format and audit log
   const handleInitiateCall = async () => {
-    setCallError(null);
-    const rawNumber = candidate?.['Mobile Number'];
-    const telUri = formatPhoneLinkTel(rawNumber);
-
-    if (!telUri) {
-      setCallError('Missing or invalid 10-digit mobile number for calling.');
-      setTimeout(() => setCallError(null), 4000);
-      return;
-    }
-
-    // Switch to Calling & Status tab so HR can update disposition right after call
-    setActiveTab('calling');
-
-    // Automatically log call attempt in Audit Timeline
     try {
-      const clean10 = telUri.replace('tel:+91', '');
-      const auditEntry: Partial<AuditLogEntry> = {
-        Timestamp: new Date().toLocaleString('en-GB'),
-        'Candidate ID': candidate?.['Candidate ID'] || '-',
-        'Candidate Name': candidate?.['Candidate Name'] || 'Candidate',
-        Action: 'CALL_ATTEMPT',
-        'Action Type': 'CALL',
-        'Previous Value': candidate?.['Calling Disposition'] || 'Not Called',
-        'New Value': `Call dialed to +91${clean10} via Microsoft Phone Link`,
-        'Updated By': currentUser.email,
-        'HR Name': currentUser.name,
-        'Source Spreadsheet': 'CANDIDATES'
-      };
+      setCallError(null);
+      const rawNumber = candidate?.['Mobile Number'];
+      let digits = String(rawNumber || '').replace(/\D/g, '');
+      if (digits.length === 12 && digits.startsWith('91')) {
+        digits = digits.slice(2);
+      } else if (digits.length === 11 && digits.startsWith('0')) {
+        digits = digits.slice(1);
+      } else if (digits.length > 10) {
+        digits = digits.slice(-10);
+      }
 
-      await api.logAuditEntry(auditEntry);
-      setAudits((prev) => [auditEntry as AuditLogEntry, ...prev]);
-    } catch (e) {
-      console.warn('Failed to log call audit entry:', e);
+      if (!digits || digits.length !== 10) {
+        setCallError('Missing or invalid 10-digit mobile number for calling.');
+        setTimeout(() => setCallError(null), 4000);
+        return;
+      }
+
+      const telUri = `tel:+91${digits}`;
+
+      // Switch to Calling & Status tab so HR can update disposition right after call
+      try {
+        setActiveTab('calling');
+      } catch (tabErr) {
+        console.warn('Could not switch to calling tab:', tabErr);
+      }
+
+      // Automatically log call attempt in Audit Timeline (non-blocking)
+      try {
+        const auditEntry: Partial<AuditLogEntry> = {
+          Timestamp: new Date().toLocaleString('en-GB'),
+          'Candidate ID': candidate?.['Candidate ID'] || '-',
+          'Candidate Name': candidate?.['Candidate Name'] || 'Candidate',
+          Action: 'CALL_ATTEMPT',
+          'Action Type': 'CALL',
+          'Previous Value': candidate?.['Calling Disposition'] || 'Not Called',
+          'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
+          'Updated By': currentUser.email,
+          'HR Name': currentUser.name,
+          'Source Spreadsheet': 'CANDIDATES'
+        };
+
+        api.logAuditEntry(auditEntry).then(() => {
+          setAudits((prev) => [auditEntry as AuditLogEntry, ...prev]);
+        }).catch((e) => console.warn('Failed to log call audit entry:', e));
+      } catch (auditErr) {
+        console.warn('Failed to dispatch call audit:', auditErr);
+      }
+
+      // Launch tel: URI safely
+      const link = document.createElement('a');
+      link.href = telUri;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (e: any) {
+      console.error('Call initiation error:', e);
+      setCallError('Call could not be initiated: ' + (e?.message || 'Unknown error'));
     }
-
-    // Open in same window without preventDefault so Windows launches Phone Link
-    window.location.href = telUri;
   };
 
   // Quick Action Buttons
   const cleanMobile = String(candidate?.['Mobile Number'] || '').replace(/\D/g, '').slice(-10);
-
-  // Section 3a: Remove "Interview Schedule" from main calling disposition dropdown
-  const callingDispositions: { Option: string }[] = useMemo(() => {
-    const fromApi = dropdowns?.['Calling Disposition'];
-    if (fromApi && fromApi.length > 0) {
-      return fromApi.filter((d) => d.Option !== 'Interview Schedule');
-    }
-    return DEFAULT_CALLING_DISPOSITIONS.map((opt) => ({ Option: opt }));
-  }, [dropdowns]);
-
-  // Section 3b & 3c: Under Interested: exactly Interested, Interview Schedule.
-  // Under Not Interested: add Working, Other alongside existing sub-dispositions.
-  const filteredSubDispositions: { Option: string }[] = useMemo(() => {
-    const parent = formData['Calling Disposition'];
-    if (!parent) return [];
-
-    if (parent === 'Interested') {
-      return [
-        { Option: 'Interested' },
-        { Option: 'Interview Schedule' }
-      ];
-    }
-
-    if (parent === 'Not Interested') {
-      const existing = (dropdowns?.['Sub-Disposition'] || [])
-        .filter((s) => s['Parent Disposition'] === 'Not Interested')
-        .map((s) => s.Option);
-      const combined = Array.from(new Set(['Salary Issue', 'Location Issue', 'Not Interested', 'Working', 'Other', ...existing]));
-      return combined.map((opt) => ({ Option: opt }));
-    }
-
-    const fromApi = (dropdowns?.['Sub-Disposition'] || []).filter((s) => s['Parent Disposition'] === parent);
-    if (fromApi.length > 0) return fromApi;
-
-    return DEFAULT_SUB_DISPOSITIONS
-      .filter((s) => s.parentDisposition === parent)
-      .map((s) => ({ Option: s.option }));
-  }, [dropdowns, formData['Calling Disposition']]);
-
-  // Section 4b & 4c: Interview Status: Pending | Attended | Rescheduled | Drop After Lineup | Other
-  const interviewStatuses: { Option: string }[] = useMemo(() => {
-    const fromApi = dropdowns?.['Interview Status'];
-    if (fromApi && fromApi.length > 0) {
-      const filtered = fromApi.filter((i) => i.Option !== 'Not Responding').map((i) => i.Option);
-      if (!filtered.includes('Other')) filtered.push('Other');
-      return filtered.map((opt) => ({ Option: opt }));
-    }
-    return DEFAULT_INTERVIEW_STATUSES.map((opt) => ({ Option: opt }));
-  }, [dropdowns]);
   const selectionStatuses = dropdowns?.['Selection Status'] || [];
   const joiningStatuses = dropdowns?.['Joining Status'] || [];
+
+  if (!candidateId) return null;
 
   return (
     <>
