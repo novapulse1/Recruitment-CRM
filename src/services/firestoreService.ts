@@ -25,6 +25,8 @@ import {
 } from 'firebase/firestore';
 import { db } from './firebase';
 import { ROLE_PERMISSIONS, PERMISSIONS } from './permissions';
+import { parseAnyTimestamp, formatDateTimeIST } from '../utils/formatters';
+import { computeDashboardMetricsFromCollections, deduplicateHRRecords } from '../utils/crmMetrics';
 import type {
   Candidate,
   Client,
@@ -69,9 +71,11 @@ export function normalizeCandidateRecord(cand: Candidate): Candidate {
   }
 
   // Section 4a: When an interview is scheduled (Sub-Disposition = Interview Schedule or Interview Date set), default Interview Status to "Pending"
+  const intStatusStr = String(updated['Interview Status'] ?? '').trim();
+  const intDateStr = String(updated['Interview Date'] ?? '').trim();
   if (
-    (updated['Sub-Disposition'] === 'Interview Schedule' || (updated['Interview Date'] && updated['Interview Date'] !== '-')) &&
-    (!updated['Interview Status'] || updated['Interview Status'].trim() === '')
+    (updated['Sub-Disposition'] === 'Interview Schedule' || (intDateStr && intDateStr !== '-')) &&
+    !intStatusStr
   ) {
     updated['Interview Status'] = 'Pending';
   }
@@ -84,7 +88,7 @@ export async function getCandidatesFromFirestore(user: User): Promise<Candidate[
   const candidatesRef = collection(firestore, 'candidates');
   let q = query(candidatesRef);
 
-  // Apply RBAC record scoping
+  // Apply RBAC record scoping: SUPER_ADMIN, ADMIN, RECRUITMENT_MANAGER, FINANCE read full set (manager scoped in memory)
   if (user.role === 'HR_RECRUITER' || user.role === 'HR') {
     q = query(candidatesRef, where('HR Email', '==', user.email.toLowerCase()));
   }
@@ -92,15 +96,16 @@ export async function getCandidatesFromFirestore(user: User): Promise<Candidate[
   const snapshot = await getDocs(q);
   const candidates: Candidate[] = [];
   snapshot.forEach((docSnap) => {
-    const data = docSnap.data() as Candidate;
-    candidates.push(normalizeCandidateRecord(data));
+    const raw = docSnap.data() as Candidate;
+    const withId = raw && !raw['Candidate ID'] ? { ...raw, 'Candidate ID': docSnap.id } : raw;
+    candidates.push(normalizeCandidateRecord(withId));
   });
 
-  // For managers: filter team recruiters in memory or query
+  // For managers: filter team recruiters in memory
   if (user.role === 'RECRUITMENT_MANAGER') {
     const team = (user.teamRecruiterEmails || ['hr@novapulse.co.in', 'gjigyasa11@gmail.com']).map((e) => e.toLowerCase());
     return candidates.filter((c) => {
-      const cEmail = (c['HR Email'] || '').toLowerCase();
+      const cEmail = String(c['HR Email'] || '').toLowerCase();
       return team.includes(cEmail) || cEmail === user.email.toLowerCase();
     });
   }
@@ -647,34 +652,79 @@ export async function getHRsFromFirestore(): Promise<HRRecord[]> {
   const snapshot = await getDocs(collection(firestore, 'hrs'));
   const hrs: HRRecord[] = [];
   snapshot.forEach((docSnap) => {
-    hrs.push(docSnap.data() as HRRecord);
+    const data = docSnap.data() as HRRecord;
+    hrs.push({
+      ...data,
+      'HR ID': data['HR ID'] || (data as any).hrId || docSnap.id,
+      'HR Name': data['HR Name'] || (data as any).name || '',
+      'HR Email': data['HR Email'] || (data as any).email || '',
+      'Active Status': data['Active Status'] || (data as any).status || 'Active'
+    });
   });
-  return hrs;
+  return deduplicateHRRecords(hrs);
 }
 
 export async function addHRToFirestore(hr: Partial<HRRecord>, user: User): Promise<HRRecord> {
   const firestore = requireDb();
-  const hrId = hr.hrId || `HR-${String(Date.now()).slice(-4)}`;
+  const rawEmail = String((hr as any).email || hr['HR Email'] || '').trim().toLowerCase();
+  const rawName = String((hr as any).name || hr['HR Name'] || '').trim();
+
+  // Prevent duplicate HR Registry records for the same email
+  if (rawEmail) {
+    const existingSnap = await getDocs(collection(firestore, 'hrs'));
+    const existingDoc = existingSnap.docs.find((d) => {
+      const data = d.data();
+      const e = String(data['HR Email'] || data.email || '').trim().toLowerCase();
+      return e === rawEmail;
+    });
+    if (existingDoc) {
+      const existingData = existingDoc.data() as HRRecord;
+      const merged: HRRecord = {
+        ...existingData,
+        'HR ID': existingData['HR ID'] || existingDoc.id,
+        'HR Name': rawName || existingData['HR Name'] || (existingData as any).name || '',
+        'HR Email': rawEmail,
+        'Active Status': 'Active'
+      };
+      await setDoc(doc(firestore, 'hrs', existingDoc.id), merged, { merge: true });
+      return merged;
+    }
+  }
+
+  const existingAll = await getDocs(collection(firestore, 'hrs'));
+  const nextNum = existingAll.size + 1;
+  const hrId = (hr as any).hrId || hr['HR ID'] || `NP-HR-${String(nextNum).padStart(3, '0')}`;
+  const nowStr = formatDateTimeIST(new Date());
   const newHR: HRRecord = {
-    ...hr,
-    hrId,
-    status: hr.status || 'Active'
-  } as HRRecord;
+    'HR ID': hrId,
+    'HR Name': rawName,
+    'HR Email': rawEmail,
+    'HR Spreadsheet ID': '',
+    'HR Spreadsheet URL': '',
+    'Active Status': (hr as any).status || hr['Active Status'] || 'Active',
+    'Registration Date': nowStr,
+    'Last Sync': nowStr,
+    'Assigned Candidate Count': '0',
+    'Sharing Status': `SHARED – EDITOR (${rawEmail})`,
+    'Sync Mode': 'FIRESTORE LIVE'
+  };
 
   await setDoc(doc(firestore, 'hrs', hrId), newHR);
   return newHR;
 }
 
-export async function updateHRInFirestore(hrId: string, updates: Partial<HRRecord>, user: User): Promise<HRRecord> {
+export async function updateHRInFirestore(hrId: string, updates: Partial<HRRecord> & { status?: string }, user: User): Promise<HRRecord> {
   const firestore = requireDb();
   const docRef = doc(firestore, 'hrs', hrId);
   const snap = await getDoc(docRef);
   const existing = (snap.exists() ? snap.data() : {}) as HRRecord;
 
+  const activeStatus = updates['Active Status'] || updates.status || existing['Active Status'] || 'Active';
   const merged: HRRecord = {
     ...existing,
     ...updates,
-    hrId
+    'HR ID': hrId,
+    'Active Status': activeStatus
   };
 
   await setDoc(docRef, merged, { merge: true });
@@ -688,7 +738,7 @@ export async function logAuditEntry(entry: Partial<AuditLogEntry>): Promise<void
     const firestore = requireDb();
     await addDoc(collection(firestore, 'audits'), {
       ...entry,
-      Timestamp: entry.Timestamp || new Date().toLocaleString('en-GB'),
+      Timestamp: entry.Timestamp || formatDateTimeIST(new Date()),
       createdAt: serverTimestamp()
     });
   } catch (err) {
@@ -699,13 +749,27 @@ export async function logAuditEntry(entry: Partial<AuditLogEntry>): Promise<void
 export async function getAuditsFromFirestore(): Promise<AuditLogEntry[]> {
   const firestore = requireDb();
   const auditsRef = collection(firestore, 'audits');
-  const q = query(auditsRef, limit(100));
-  const snapshot = await getDocs(q);
-  const audits: AuditLogEntry[] = [];
+  let snapshot;
+  try {
+    snapshot = await getDocs(query(auditsRef, orderBy('createdAt', 'desc'), limit(200)));
+  } catch {
+    snapshot = await getDocs(query(auditsRef, limit(200)));
+  }
+
+  const audits: (AuditLogEntry & { _sortMs?: number })[] = [];
   snapshot.forEach((docSnap) => {
-    audits.push(docSnap.data() as AuditLogEntry);
+    const data = docSnap.data() as any;
+    const parsedTime = parseAnyTimestamp(data.createdAt) || parseAnyTimestamp(data.Timestamp);
+    const formattedTs = parsedTime ? formatDateTimeIST(parsedTime) : String(data.Timestamp || '-');
+    audits.push({
+      ...data,
+      Timestamp: formattedTs,
+      _sortMs: parsedTime ? parsedTime.getTime() : 0
+    });
   });
-  return audits;
+
+  audits.sort((a, b) => (b._sortMs || 0) - (a._sortMs || 0));
+  return audits.map(({ _sortMs, ...rest }) => rest as AuditLogEntry);
 }
 
 export async function getDuplicatesFromFirestore(): Promise<DuplicateLogEntry[]> {
@@ -791,214 +855,91 @@ export async function getDropdownsFromFirestore(): Promise<Record<string, Dropdo
   return defaultDropdowns;
 }
 
+export async function addDropdownOptionInFirestore(
+  list: string,
+  option: string,
+  parentDisposition?: string,
+  callStatus?: string
+): Promise<Record<string, DropdownOption[]>> {
+  const firestore = requireDb();
+  const current = await getDropdownsFromFirestore();
+  const listItems = [...(current[list] || [])];
+  if (!listItems.some((item) => item.Option.toLowerCase() === option.trim().toLowerCase())) {
+    listItems.push({
+      List: list,
+      Option: option.trim(),
+      ...(parentDisposition ? { 'Parent Disposition': parentDisposition.trim() } : {}),
+      ...(callStatus ? { 'Call Status': callStatus.trim() } : {}),
+      Active: 'TRUE',
+      System: 'FALSE'
+    });
+  }
+  const updated = { ...current, [list]: listItems };
+  await setDoc(doc(firestore, 'dropdowns', 'categories'), updated, { merge: true });
+  return updated;
+}
+
+export async function toggleDropdownOptionInFirestore(
+  list: string,
+  option: string,
+  active: boolean
+): Promise<Record<string, DropdownOption[]>> {
+  const firestore = requireDb();
+  const current = await getDropdownsFromFirestore();
+  const listItems = (current[list] || []).map((item) =>
+    item.Option === option ? { ...item, Active: active ? 'TRUE' : 'FALSE' } : item
+  );
+  const updated = { ...current, [list]: listItems };
+  await setDoc(doc(firestore, 'dropdowns', 'categories'), updated, { merge: true });
+  return updated;
+}
+
 // ==================== DASHBOARD METRICS ====================
 
 export async function computeDashboardFromFirestore(user: User): Promise<DashboardMetrics> {
-  const candidates = (await getCandidatesFromFirestore(user)) || [];
-  const interviews = (await getInterviewsFromFirestore()) || [];
-  const joinings = (await getJoiningsFromFirestore()) || [];
-  const clients = (await getClientsFromFirestore()) || [];
-
-  const totalSourced = candidates.length;
-  const connected = candidates.filter(
-    (c) => c && (c['Connect Status'] === 'Connect' || c['Calling Disposition'] === 'Connected' || c['Calling Disposition'] === 'Interview Scheduled')
-  ).length;
-  const interested = candidates.filter(
-    (c) => c && (c['Calling Disposition'] === 'Interested' || c['Calling Disposition'] === 'Interview Schedule' || Boolean(c['Interview Date']))
-  ).length;
-  const interviewScheduled = candidates.filter(
-    (c) =>
-      c &&
-      (c['Sub-Disposition'] === 'Interview Schedule' ||
-        c['Calling Disposition'] === 'Interview Schedule' ||
-        (Boolean(c['Interview Date']) && c['Interview Date'] !== '-'))
-  ).length;
-  const interviewAttended = interviews.filter((i) => i && i.interviewStatus === 'Attended').length;
-  const selected = candidates.filter((c) => c && c['Selection Status'] === 'Selected').length;
-  const joined = joinings.filter((j) => j && (j.billingStatus === 'Invoiced' || j.billingStatus === 'Paid')).length;
-
-  const totalRevenue = joinings.reduce((sum, j) => sum + (Number(j?.invoiceAmount) || 0), 0);
-  const pendingRevenue = joinings.filter((j) => j?.invoiceStatus !== 'Paid').reduce((sum, j) => sum + (Number(j?.invoiceAmount) || 0), 0);
-  const receivedRevenue = joinings.filter((j) => j?.invoiceStatus === 'Paid').reduce((sum, j) => sum + (Number(j?.invoiceAmount) || 0), 0);
-  const activeGuarantees = joinings.filter((j) => (j?.replacementRemainingDays || 0) > 0).length;
-
-  // Drop Reasons Breakdown (Strictly true negative drop/rejection sub-dispositions)
-  const POSITIVE_STATUSES = new Set([
-    'interview schedule',
-    'interview scheduled',
-    'interview attended',
-    'interested',
-    'call back',
-    'callback',
-    'connected',
-    'shortlisted',
-    'selected',
-    'joined',
-    'none',
-    '-'
+  const [candidates, interviews, joinings, clients, hrs] = await Promise.all([
+    getCandidatesFromFirestore(user),
+    getInterviewsFromFirestore(),
+    getJoiningsFromFirestore(),
+    getClientsFromFirestore(),
+    getHRsFromFirestore()
   ]);
-
-  const dropReasonsMap: Record<string, number> = {};
-  candidates.forEach((c) => {
-    if (!c) return;
-    const stage = c['Pipeline Stage'] || '';
-    const disp = c['Calling Disposition'] || '';
-    const status = c['Interview Status'] || '';
-    const subDisp = (c['Sub-Disposition'] || '').trim();
-
-    const isDropStage =
-      stage === 'Rejected' ||
-      stage === 'Dropped / Not Joined' ||
-      stage === 'Not Interested / Closed' ||
-      stage === 'Interview No Show';
-
-    const isDropDisp =
-      disp === 'Not Interested' ||
-      disp === 'Not Reachable' ||
-      status === 'Drop After Lineup' ||
-      c['Selection Status'] === 'Rejected' ||
-      c['Joining Status'] === 'Dropped';
-
-    if (isDropStage || isDropDisp) {
-      let reason = 'Other';
-      if (subDisp && !POSITIVE_STATUSES.has(subDisp.toLowerCase())) {
-        reason = subDisp;
-      } else if (stage === 'Interview No Show' || status === 'No Show') {
-        reason = 'Interview No Show';
-      } else if (status === 'Drop After Lineup') {
-        reason = 'Drop After Lineup';
-      } else if (c['Selection Status'] === 'Rejected') {
-        reason = 'Rejected by Client';
-      } else if (disp === 'Not Reachable') {
-        reason = 'Not Reachable';
-      } else if (disp === 'Not Interested') {
-        reason = 'Not Interested';
-      } else if (stage === 'Dropped / Not Joined') {
-        reason = 'Dropped Before Joining';
-      }
-      dropReasonsMap[reason] = (dropReasonsMap[reason] || 0) + 1;
-    }
-  });
-
-  const dropReasons = Object.keys(dropReasonsMap)
-    .map((reason) => ({ reason, count: dropReasonsMap[reason] }))
-    .sort((a, b) => b.count - a.count);
-
-  // Recruiter Leaderboard
-  const hrMap: Record<string, { sourced: number; connected: number; interviews: number; selected: number; joined: number }> = {};
-  candidates.forEach((c) => {
-    if (!c) return;
-    const hr = c['Assigned HR'] || 'Unassigned';
-    if (!hrMap[hr]) {
-      hrMap[hr] = { sourced: 0, connected: 0, interviews: 0, selected: 0, joined: 0 };
-    }
-    hrMap[hr].sourced += 1;
-    if (c['Connect Status'] === 'Connect' || c['Calling Disposition'] === 'Connected' || c['Interview Date']) {
-      hrMap[hr].connected += 1;
-    }
-    if (c['Interview Date'] && c['Interview Date'] !== '-') {
-      hrMap[hr].interviews += 1;
-    }
-    if (c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined') {
-      hrMap[hr].selected += 1;
-    }
-    if (c['Joining Status'] === 'Joined') {
-      hrMap[hr].joined += 1;
-    }
-  });
-
-  const leaderboard = Object.keys(hrMap)
-    .map((hrName) => ({
-      hrName,
-      ...hrMap[hrName]
-    }))
-    .sort((a, b) => b.joined - a.joined || b.selected - a.selected);
-
-  // Client Breakdown
-  const clientMap: Record<string, number> = {};
-  candidates.forEach((c) => {
-    if (!c) return;
-    const cl = c['Client Name'] || 'Unassigned';
-    clientMap[cl] = (clientMap[cl] || 0) + 1;
-  });
-  const clientBreakdown = Object.keys(clientMap)
-    .map((client) => ({ client, count: clientMap[client] }))
-    .sort((a, b) => b.count - a.count);
-
-  // Source Breakdown
-  const sourceMap: Record<string, number> = {};
-  candidates.forEach((c) => {
-    if (!c) return;
-    const src = c['Source'] || 'Direct';
-    sourceMap[src] = (sourceMap[src] || 0) + 1;
-  });
-  const sourceBreakdown = Object.keys(sourceMap)
-    .map((source) => ({ source, count: sourceMap[source] }))
-    .sort((a, b) => b.count - a.count);
-
-  return {
-    funnel: {
-      sourced: totalSourced,
-      connected,
-      interested,
-      interviewScheduled,
-      interviewAttended,
-      selected,
-      joined
-    },
-    conversionRates: {
-      sourcedToConnected: totalSourced ? Math.round((connected / totalSourced) * 100) : 0,
-      connectedToInterested: connected ? Math.round((interested / connected) * 100) : 0,
-      interestedToInterview: interested ? Math.round((interviewScheduled / interested) * 100) : 0,
-      interviewToAttended: interviewScheduled ? Math.round((interviewAttended / interviewScheduled) * 100) : 0,
-      attendedToSelected: interviewAttended ? Math.round((selected / interviewAttended) * 100) : 0,
-      selectedToJoined: selected ? Math.round((joined / selected) * 100) : 0,
-      overallConversion: totalSourced ? Math.round((joined / totalSourced) * 100) : 0
-    },
-    quickStats: {
-      totalCandidates: totalSourced,
-      callsToday: connected,
-      interviewsToday: interviews.filter((i) => i?.timeBucket === 'Today').length,
-      interviewsThisWeek: interviews.filter((i) => i?.timeBucket === 'This Week').length,
-      selectionsThisMonth: selected,
-      joiningsThisMonth: joined,
-      totalRevenue,
-      pendingInvoiceAmount: pendingRevenue,
-      receivedRevenue
-    },
-    leaderboard,
-    dropReasons,
-    clientBreakdown,
-    sourceBreakdown,
-
-    // Backward-compatible properties
-    totalSourced,
-    connected,
-    linedUp: interviewScheduled,
-    attended: interviewAttended,
-    selected,
-    joined,
-    interviewsToday: interviews.filter((i) => i?.timeBucket === 'Today').length,
-    interviewsTomorrow: interviews.filter((i) => i?.timeBucket === 'Tomorrow').length,
-    interviewsThisWeek: interviews.filter((i) => i?.timeBucket === 'This Week').length,
-    overdueFollowups: interviews.filter((i) => i?.timeBucket === 'Overdue').length,
-    pendingLeads: 0,
-    totalRevenue,
-    pendingRevenue,
-    activeGuarantees
-  };
+  return computeDashboardMetricsFromCollections(candidates, interviews, joinings, clients, hrs);
 }
 
 // ==================== RBAC & USERS ====================
 
 export async function getRBACOverviewFromFirestore(user: User): Promise<RBACOverview> {
   const firestore = requireDb();
-  const snapshot = await getDocs(collection(firestore, 'users'));
-  const users: RBACUser[] = [];
+  const [snapshot, teamMapSnap] = await Promise.all([
+    getDocs(collection(firestore, 'users')),
+    getDoc(doc(firestore, 'config', 'team_mappings')).catch(() => null)
+  ]);
+
+  const rawTeamMapping: Record<string, string[]> =
+    teamMapSnap && teamMapSnap.exists()
+      ? (teamMapSnap.data() as Record<string, string[]>)
+      : { 'manager@novapulse.co.in': ['hr@novapulse.co.in', 'gjigyasa11@gmail.com'] };
+
+  const teamMapping: Record<string, string[]> = {};
+  Object.entries(rawTeamMapping).forEach(([mgr, list]) => {
+    if (Array.isArray(list)) {
+      teamMapping[mgr.toLowerCase()] = list.map((e) => String(e).toLowerCase());
+    }
+  });
+
+  // Deduplicate users by email, preferring documents with UID / last_login
+  const userByEmail = new Map<string, RBACUser & { _hasLogin?: boolean; _isUidDoc?: boolean }>();
 
   snapshot.forEach((docSnap) => {
     const data = docSnap.data();
-    users.push({
+    const email = String(data.email || '').trim().toLowerCase();
+    const key = email || docSnap.id;
+    const isUidDoc = Boolean(data.uid && docSnap.id === data.uid);
+    const hasLogin = Boolean(data.last_login);
+    const mappedTeam = email && teamMapping[email] ? teamMapping[email] : data.teamRecruiterEmails || [];
+
+    const candidateUser: RBACUser & { _hasLogin?: boolean; _isUidDoc?: boolean } = {
       user_id: data.user_id || docSnap.id,
       email: data.email || '',
       name: data.name || '',
@@ -1009,16 +950,41 @@ export async function getRBACOverviewFromFirestore(user: User): Promise<RBACOver
       locked_until: data.locked_until || '',
       last_login: data.last_login || '',
       password_updated_at: data.password_updated_at || '',
-      password_updated_by: data.password_updated_by || ''
-    });
+      password_updated_by: data.password_updated_by || '',
+      teamRecruiterEmails: mappedTeam,
+      _hasLogin: hasLogin,
+      _isUidDoc: isUidDoc
+    };
+
+    const existing = userByEmail.get(key);
+    if (!existing) {
+      userByEmail.set(key, candidateUser);
+    } else {
+      const preferCandidate =
+        (candidateUser._isUidDoc && !existing._isUidDoc) ||
+        (candidateUser._hasLogin && !existing._hasLogin);
+      const base = preferCandidate ? candidateUser : existing;
+      const other = preferCandidate ? existing : candidateUser;
+      userByEmail.set(key, {
+        ...other,
+        ...base,
+        last_login: base.last_login || other.last_login || '',
+        teamRecruiterEmails:
+          base.teamRecruiterEmails && base.teamRecruiterEmails.length > 0
+            ? base.teamRecruiterEmails
+            : other.teamRecruiterEmails || []
+      });
+    }
   });
+
+  const users: RBACUser[] = Array.from(userByEmail.values()).map(({ _hasLogin, _isUidDoc, ...u }) => u);
 
   // Fallback seed team users if Firestore users collection is currently empty
   if (users.length === 0) {
     const defaultTeamUsers: RBACUser[] = [
       { user_id: 'superadmin', email: 'novapulse739@gmail.com', name: 'Super Administrator', role: 'SUPER_ADMIN', status: 'Active' },
       { user_id: 'admin', email: 'admin@novapulse.co.in', name: 'Recruitment Admin', role: 'ADMIN', status: 'Active' },
-      { user_id: 'manager', email: 'manager@novapulse.co.in', name: 'Recruitment Manager', role: 'RECRUITMENT_MANAGER', status: 'Active' },
+      { user_id: 'manager', email: 'manager@novapulse.co.in', name: 'Recruitment Manager', role: 'RECRUITMENT_MANAGER', status: 'Active', teamRecruiterEmails: teamMapping['manager@novapulse.co.in'] || ['hr@novapulse.co.in', 'gjigyasa11@gmail.com'] },
       { user_id: 'anshu', email: 'hr@novapulse.co.in', name: 'Anshu', role: 'HR_RECRUITER', status: 'Active' },
       { user_id: 'jigyasa', email: 'gjigyasa11@gmail.com', name: 'Jigyasha', role: 'HR_RECRUITER', status: 'Active' },
       { user_id: 'finance', email: 'finance@novapulse.co.in', name: 'Finance Officer', role: 'FINANCE', status: 'Active' }
@@ -1026,16 +992,11 @@ export async function getRBACOverviewFromFirestore(user: User): Promise<RBACOver
     users.push(...defaultTeamUsers);
   }
 
-  const audits = await getAuditsFromFirestore();
-  const securityAudits = audits.filter((a) => a['Action Type'] === 'SECURITY' || a['Candidate ID'] === 'AUTH');
-
   return {
     users,
     rolePermissions: ROLE_PERMISSIONS,
     allPermissions: PERMISSIONS as unknown as Record<string, string>,
-    teamMapping: {
-      'manager@novapulse.co.in': ['hr@novapulse.co.in', 'gjigyasa11@gmail.com']
-    },
+    teamMapping,
     rbacEnabled: true
   };
 }

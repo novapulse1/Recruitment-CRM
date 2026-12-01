@@ -1,8 +1,8 @@
 /**
  * NovaPulse CRM - Central Formatters and Calculations
  *
- * Provides robust currency and IST date calculations across Billing,
- * Candidates, Dashboard, and Reports modules.
+ * Provides robust currency, percentage, and IST date calculations across Billing,
+ * Candidates, Dashboard, Interviews, Admin Logs, and Reports modules.
  */
 
 const MONTH_MAP: Record<string, number> = {
@@ -10,19 +10,21 @@ const MONTH_MAP: Record<string, number> = {
   jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11
 };
 
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
 /**
- * Safely parse currency values with symbols, commas, or strings.
- * Returns valid number or null.
+ * Safely parse numeric/currency values with symbols, commas, or strings.
+ * Returns valid finite number or null. Never returns NaN.
  */
 export function parseCurrency(val: any): number | null {
-  if (val === null || val === undefined) return null;
+  if (val === null || val === undefined || typeof val === 'boolean') return null;
   if (typeof val === 'number') {
-    return isNaN(val) ? null : val;
+    return Number.isFinite(val) ? val : null;
   }
-  const str = String(val).replace(/₹|,|\s/g, '').trim();
-  if (!str) return null;
+  const str = String(val).replace(/[^\d.-]/g, '').trim();
+  if (!str || str === '-' || str === '.') return null;
   const num = Number(str);
-  return isNaN(num) ? null : num;
+  return Number.isFinite(num) ? num : null;
 }
 
 /**
@@ -36,7 +38,97 @@ export function formatINR(val: any, fallback: string = 'Fee not set'): string {
 }
 
 /**
- * Parses dates into a Date object supporting dd-MMM-yyyy, YYYY-MM-DD, dd/mm/yyyy.
+ * Extracts a Date from Firestore Timestamp, serialized { seconds, nanoseconds }, Date, or string.
+ */
+export function parseAnyTimestamp(val: any): Date | null {
+  if (!val) return null;
+  if (val instanceof Date) {
+    return isNaN(val.getTime()) ? null : val;
+  }
+  if (typeof val === 'object') {
+    if (typeof val.toDate === 'function') {
+      const d = val.toDate();
+      return d instanceof Date && !isNaN(d.getTime()) ? d : null;
+    }
+    if (typeof val.seconds === 'number') {
+      return new Date(val.seconds * 1000);
+    }
+  }
+  if (typeof val === 'number') {
+    const d = new Date(val);
+    return isNaN(d.getTime()) ? null : d;
+  }
+  if (typeof val === 'string') {
+    return parseDateWithTimeIST(val);
+  }
+  return null;
+}
+
+/**
+ * Parses a date+time string (e.g. "29/11/2026, 15:54:01", "11/9/2026 1:06:37", "24-Nov-2026 17:52", ISO).
+ */
+export function parseDateWithTimeIST(raw: string | null | undefined): Date | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const cleaned = raw.trim();
+  if (!cleaned || cleaned === '-' || cleaned.toLowerCase() === 'null') return null;
+
+  // Timestamp(seconds=123, nanoseconds=456) string form
+  const tsMatch = /^Timestamp\(seconds=(\d+)/i.exec(cleaned);
+  if (tsMatch) {
+    return new Date(Number(tsMatch[1]) * 1000);
+  }
+
+  // ISO with time
+  if (/^\d{4}-\d{2}-\d{2}T/.test(cleaned)) {
+    const t = Date.parse(cleaned);
+    return isNaN(t) ? null : new Date(t);
+  }
+
+  // dd-MMM-yyyy [HH:mm[:ss]]
+  const dMmmY = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})(?:[\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(cleaned);
+  if (dMmmY) {
+    const day = parseInt(dMmmY[1], 10);
+    const month = MONTH_MAP[dMmmY[2].toLowerCase()];
+    const year = parseInt(dMmmY[3], 10);
+    const hh = dMmmY[4] ? parseInt(dMmmY[4], 10) : 0;
+    const mm = dMmmY[5] ? parseInt(dMmmY[5], 10) : 0;
+    const ss = dMmmY[6] ? parseInt(dMmmY[6], 10) : 0;
+    if (month !== undefined && !isNaN(day) && !isNaN(year)) {
+      // Treat as IST (+05:30) if time given, else UTC midnight date-only
+      if (dMmmY[4] !== undefined) {
+        return new Date(Date.UTC(year, month, day, hh, mm, ss) - 330 * 60 * 1000);
+      }
+      return new Date(Date.UTC(year, month, day));
+    }
+  }
+
+  // dd/MM/yyyy[, HH:mm[:ss]] or MM/dd/yyyy
+  const slashMatch = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})(?:[\s,]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/.exec(cleaned);
+  if (slashMatch) {
+    const p1 = parseInt(slashMatch[1], 10);
+    const p2 = parseInt(slashMatch[2], 10);
+    const year = parseInt(slashMatch[3], 10);
+    const hh = slashMatch[4] ? parseInt(slashMatch[4], 10) : 0;
+    const mm = slashMatch[5] ? parseInt(slashMatch[5], 10) : 0;
+    const ss = slashMatch[6] ? parseInt(slashMatch[6], 10) : 0;
+    // Disambiguate MM/dd vs dd/MM: default dd/MM (en-GB), unless p2 > 12 (US format like 11/24/2026)
+    let day = p1;
+    let month = p2 - 1;
+    if (p2 > 12 && p1 <= 12) {
+      month = p1 - 1;
+      day = p2;
+    }
+    if (slashMatch[4] !== undefined) {
+      return new Date(Date.UTC(year, month, day, hh, mm, ss) - 330 * 60 * 1000);
+    }
+    return new Date(Date.UTC(year, month, day));
+  }
+
+  return parseDateIST(cleaned);
+}
+
+/**
+ * Parses date-only strings into a UTC-midnight Date supporting dd-MMM-yyyy, YYYY-MM-DD, dd/mm/yyyy.
  */
 export function parseDateIST(dateStr: string | null | undefined): Date | null {
   if (!dateStr || typeof dateStr !== 'string') return null;
@@ -44,7 +136,7 @@ export function parseDateIST(dateStr: string | null | undefined): Date | null {
   if (!cleaned || cleaned === '-' || cleaned.toLowerCase() === 'null') return null;
 
   // Format: dd-MMM-yyyy (e.g. 16-Oct-2026, 24-Nov-2026)
-  const dMmmY = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})$/.exec(cleaned);
+  const dMmmY = /^(\d{1,2})-([A-Za-z]{3})-(\d{4})/.exec(cleaned);
   if (dMmmY) {
     const day = parseInt(dMmmY[1], 10);
     const month = MONTH_MAP[dMmmY[2].toLowerCase()];
@@ -64,47 +156,137 @@ export function parseDateIST(dateStr: string | null | undefined): Date | null {
   }
 
   // Format: dd/MM/yyyy or dd-MM-yyyy
-  const dMy = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/.exec(cleaned);
+  const dMy = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})/.exec(cleaned);
   if (dMy) {
-    const day = parseInt(dMy[1], 10);
-    const month = parseInt(dMy[2], 10) - 1;
+    const p1 = parseInt(dMy[1], 10);
+    const p2 = parseInt(dMy[2], 10);
     const year = parseInt(dMy[3], 10);
+    let day = p1;
+    let month = p2 - 1;
+    if (p2 > 12 && p1 <= 12) {
+      month = p1 - 1;
+      day = p2;
+    }
     return new Date(Date.UTC(year, month, day));
   }
 
-  // Fallback to Date.parse
   const timestamp = Date.parse(cleaned);
-  return isNaN(timestamp) ? null : new Date(timestamp);
+  if (isNaN(timestamp)) return null;
+  const parsed = new Date(timestamp);
+  return new Date(Date.UTC(parsed.getUTCFullYear(), parsed.getUTCMonth(), parsed.getUTCDate()));
 }
 
 /**
  * Returns today's midnight UTC date aligned to Asia/Kolkata (IST).
+ * Accepts optional reference `now` for deterministic unit tests.
  */
-export function getTodayIST(): Date {
-  const now = new Date();
-  // IST is UTC + 5:30 (330 minutes)
+export function getTodayIST(now: Date = new Date()): Date {
   const istOffset = 330 * 60 * 1000;
   const istTime = new Date(now.getTime() + istOffset);
   return new Date(Date.UTC(istTime.getUTCFullYear(), istTime.getUTCMonth(), istTime.getUTCDate()));
 }
 
 /**
+ * Alias for getTodayIST().
+ */
+export const today = getTodayIST;
+
+/**
+ * Adds a whole number of days to a UTC-midnight date.
+ */
+export function addDaysIST(date: Date, days: number): Date {
+  return new Date(date.getTime() + days * 24 * 60 * 60 * 1000);
+}
+
+/**
  * Returns formatted date string in dd-MMM-yyyy (e.g. 24-Nov-2026).
  */
-export function formatDateIST(date: Date | string | null | undefined): string {
-  if (!date) return '-';
-  const d = typeof date === 'string' ? parseDateIST(date) : date;
+export function formatDateIST(date: any): string {
+  if (!date || date === '-') return '-';
+  const d = typeof date === 'string' ? parseDateIST(date) : parseAnyTimestamp(date);
   if (!d || isNaN(d.getTime())) return '-';
 
   const day = String(d.getUTCDate()).padStart(2, '0');
-  const monthNames = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-  const month = monthNames[d.getUTCMonth()];
+  const month = MONTH_NAMES[d.getUTCMonth()];
   const year = d.getUTCFullYear();
   return `${day}-${month}-${year}`;
 }
 
 /**
- * Calculate difference in whole days between two dates.
+ * Formats any timestamp/date into `dd-MMM-yyyy HH:mm` (IST) for audit logs, registration timestamps, etc.
+ */
+export function formatDateTimeIST(val: any): string {
+  if (!val || val === '-') return '-';
+  const d = parseAnyTimestamp(val);
+  if (!d || isNaN(d.getTime())) {
+    return typeof val === 'string' ? val : '-';
+  }
+  const istTime = new Date(d.getTime() + 330 * 60 * 1000);
+  const day = String(istTime.getUTCDate()).padStart(2, '0');
+  const month = MONTH_NAMES[istTime.getUTCMonth()];
+  const year = istTime.getUTCFullYear();
+  const hh = String(istTime.getUTCHours()).padStart(2, '0');
+  const mm = String(istTime.getUTCMinutes()).padStart(2, '0');
+  return `${day}-${month}-${year} ${hh}:${mm}`;
+}
+
+/**
+ * Extracts `MMM-YYYY` key (e.g. `Dec-2026`) from a date string.
+ */
+export function extractMonthKey(dateStr: string | null | undefined): string | null {
+  const d = parseDateIST(dateStr);
+  if (!d) return null;
+  return `${MONTH_NAMES[d.getUTCMonth()]}-${d.getUTCFullYear()}`;
+}
+
+/**
+ * Generates dynamic month filter options (`MMM-YYYY`) from candidate records + current month, newest first.
+ */
+export function getAvailableMonthOptions(
+  candidates: Array<Record<string, any>>,
+  referenceNow: Date = new Date()
+): { value: string; label: string }[] {
+  const monthSet = new Map<string, number>();
+
+  const addDate = (str: string | undefined) => {
+    const d = parseDateIST(str);
+    if (!d) return;
+    const key = `${MONTH_NAMES[d.getUTCMonth()]}-${d.getUTCFullYear()}`;
+    const sortVal = d.getUTCFullYear() * 12 + d.getUTCMonth();
+    if (!monthSet.has(key)) {
+      monthSet.set(key, sortVal);
+    }
+  };
+
+  // Always include current IST month
+  const currentToday = getTodayIST(referenceNow);
+  const currentKey = `${MONTH_NAMES[currentToday.getUTCMonth()]}-${currentToday.getUTCFullYear()}`;
+  monthSet.set(currentKey, currentToday.getUTCFullYear() * 12 + currentToday.getUTCMonth());
+
+  (candidates || []).forEach((c) => {
+    if (!c) return;
+    addDate(c['Last Updated']);
+    addDate(c['Interview Date']);
+    addDate(c['Joining Date']);
+    addDate(c['Entry Date']);
+  });
+
+  const FULL_MONTHS: Record<string, string> = {
+    Jan: 'January', Feb: 'February', Mar: 'March', Apr: 'April',
+    May: 'May', Jun: 'June', Jul: 'July', Aug: 'August',
+    Sep: 'September', Oct: 'October', Nov: 'November', Dec: 'December'
+  };
+
+  return Array.from(monthSet.entries())
+    .sort((a, b) => b[1] - a[1])
+    .map(([key]) => {
+      const [m, y] = key.split('-');
+      return { value: key, label: `${FULL_MONTHS[m] || m} ${y}` };
+    });
+}
+
+/**
+ * Calculate difference in whole days between two dates (toDate - fromDate).
  */
 export function getDaysDifference(fromDate: string | Date | null | undefined, toDate: string | Date | null | undefined): number {
   const from = typeof fromDate === 'string' ? parseDateIST(fromDate) : fromDate;
@@ -115,50 +297,79 @@ export function getDaysDifference(fromDate: string | Date | null | undefined, to
 }
 
 /**
+ * Normalizes a candidate name: trims whitespace and applies Title Case cleanly.
+ */
+export function normalizePersonName(name: string | null | undefined): string {
+  if (!name) return '';
+  return String(name)
+    .trim()
+    .replace(/\s+/g, ' ')
+    .split(' ')
+    .map((word) => word ? word.charAt(0).toUpperCase() + word.slice(1).toLowerCase() : '')
+    .join(' ');
+}
+
+/**
  * Replacement Period calculations for Joinings & Billing.
  */
-export function getReplacementMetrics(joiningDateStr: string | null | undefined, replacementDays: number | string = 90) {
+export function getReplacementMetrics(
+  joiningDateStr: string | null | undefined,
+  replacementDays: number | string = 90,
+  referenceNow: Date = new Date(),
+  employmentStatus?: string
+) {
   const joiningDate = parseDateIST(joiningDateStr);
-  const repDays = Number(replacementDays) || 90;
+  const repDays = parseCurrency(replacementDays) || 90;
   if (!joiningDate) {
     return {
       replacementEndDate: null,
-      remainingDays: 0,
+      replacementEndStr: '-',
+      remainingDays: null as number | null,
       isExpired: false,
+      replacementOwed: false,
       statusLabel: 'Not Set',
       badgeClass: 'bg-muted text-muted-foreground'
     };
   }
 
-  const replacementEndDate = new Date(joiningDate.getTime() + repDays * 24 * 60 * 60 * 1000);
-  const today = getTodayIST();
-  const remainingDays = getDaysDifference(today, replacementEndDate);
+  const replacementEndDate = addDaysIST(joiningDate, repDays);
+  const currentToday = getTodayIST(referenceNow);
+  const remainingDays = getDaysDifference(currentToday, replacementEndDate);
+  const empLower = String(employmentStatus || '').trim().toLowerCase();
+  const isLeft = empLower === 'left' || empLower === 'exited' || empLower === 'dropped';
+  const replacementOwed = isLeft && remainingDays >= 0;
+
+  if (replacementOwed) {
+    return {
+      replacementEndDate,
+      replacementEndStr: formatDateIST(replacementEndDate),
+      remainingDays,
+      isExpired: false,
+      replacementOwed: true,
+      statusLabel: `Replacement owed (${remainingDays}d left)`,
+      badgeClass: 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300 border border-red-300 dark:border-red-800'
+    };
+  }
 
   if (remainingDays < 0) {
     return {
       replacementEndDate,
-      remainingDays: 0,
-      isExpired: true,
-      statusLabel: 'Expired',
-      badgeClass: 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-400 border border-slate-300 dark:border-slate-700'
-    };
-  }
-
-  if (remainingDays <= 15) {
-    return {
-      replacementEndDate,
+      replacementEndStr: formatDateIST(replacementEndDate),
       remainingDays,
-      isExpired: false,
-      statusLabel: `${remainingDays}d left`,
-      badgeClass: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300 border border-amber-300 dark:border-amber-800'
+      isExpired: true,
+      replacementOwed: false,
+      statusLabel: 'Expired',
+      badgeClass: 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-400 border border-slate-300 dark:border-slate-700'
     };
   }
 
   return {
     replacementEndDate,
+    replacementEndStr: formatDateIST(replacementEndDate),
     remainingDays,
     isExpired: false,
-    statusLabel: `${remainingDays}d active`,
+    replacementOwed: false,
+    statusLabel: `${remainingDays}d left`,
     badgeClass: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800'
   };
 }
@@ -177,6 +388,14 @@ export function normalizePhoneNumber(phone: string | null | undefined): string {
     cleaned = cleaned.slice(1);
   }
   return cleaned.slice(-10);
+}
+
+/**
+ * Validates a 10-digit Indian mobile number starting with 6, 7, 8, or 9.
+ */
+export function isValidIndianMobile(phone: string | null | undefined): boolean {
+  const digits = normalizePhoneNumber(phone);
+  return /^[6-9]\d{9}$/.test(digits);
 }
 
 /**
@@ -221,26 +440,56 @@ export function getRateColorClass(numerator: number, denominator: number): strin
   return 'text-red-600 dark:text-red-400';
 }
 
+const ACTIVE_PENDING_INTERVIEW_STATUSES = new Set(['', 'pending', 'scheduled', 'rescheduled']);
+
+/**
+ * Overdue ONLY when interviewDate < today AND status is in {Pending, Scheduled, Rescheduled}.
+ * Completed/terminal interviews (Attended, No Show, Drop After Lineup, Other) are NEVER overdue.
+ */
+export function isInterviewOverdue(
+  interviewDateStr: string | null | undefined,
+  interviewStatus?: string | null,
+  referenceNow: Date = new Date()
+): boolean {
+  const statusNorm = String(interviewStatus || '').trim().toLowerCase();
+  if (!ACTIVE_PENDING_INTERVIEW_STATUSES.has(statusNorm)) {
+    return false;
+  }
+  if (!interviewDateStr || interviewDateStr.trim() === '-' || interviewDateStr.trim() === '') {
+    return true;
+  }
+  const d = parseDateIST(interviewDateStr);
+  if (!d) return true;
+  const currentToday = getTodayIST(referenceNow);
+  return getDaysDifference(currentToday, d) < 0;
+}
+
 /**
  * Calculates interview time bucket using Asia/Kolkata (IST).
+ * Uses the same predicate as isInterviewOverdue so Invoices/Reports/Interviews match 100%.
  */
 export function calculateInterviewTimeBucket(
   interviewDateStr: string | null | undefined,
-  interviewStatus?: string
+  interviewStatus?: string,
+  referenceNow: Date = new Date()
 ): 'Today' | 'Tomorrow' | 'This Week' | 'Overdue' | 'Upcoming' | 'Past' {
+  const statusNorm = String(interviewStatus || '').trim().toLowerCase();
+  const isPendingOrScheduled = ACTIVE_PENDING_INTERVIEW_STATUSES.has(statusNorm);
+
   if (!interviewDateStr || interviewDateStr.trim() === '-' || interviewDateStr.trim() === '') {
-    return 'Overdue';
+    return isPendingOrScheduled ? 'Overdue' : 'Past';
   }
   const d = parseDateIST(interviewDateStr);
-  if (!d) return 'Overdue';
+  if (!d) return isPendingOrScheduled ? 'Overdue' : 'Past';
 
-  const today = getTodayIST();
-  const diffDays = getDaysDifference(today, d);
+  const currentToday = getTodayIST(referenceNow);
+  const diffDays = getDaysDifference(currentToday, d);
 
-  if (diffDays < 0) return 'Overdue';
+  if (diffDays < 0) {
+    return isPendingOrScheduled ? 'Overdue' : 'Past';
+  }
   if (diffDays === 0) return 'Today';
   if (diffDays === 1) return 'Tomorrow';
   if (diffDays <= 7) return 'This Week';
   return 'Upcoming';
 }
-

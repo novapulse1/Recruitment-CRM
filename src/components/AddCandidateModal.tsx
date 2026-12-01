@@ -15,7 +15,7 @@ import type { Candidate, Client, DropdownOption, Opening, User } from '../types'
 import { PIPELINE_STAGES, type PipelineStage } from '../config';
 import { api } from '../services/api';
 import { can } from '../services/permissions';
-import { normalizePhoneNumber } from '../utils/formatters';
+import { normalizePhoneNumber, isValidIndianMobile, normalizePersonName } from '../utils/formatters';
 
 interface AddCandidateModalProps {
   isOpen: boolean;
@@ -160,14 +160,22 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!formData['Candidate Name'] || !formData['Mobile Number']) {
+    const cleanedName = normalizePersonName(formData['Candidate Name']);
+    if (!cleanedName || !formData['Mobile Number']) {
       alert('Candidate Name and Mobile Number are required.');
       return;
     }
 
-    const phoneDigits = String(formData['Mobile Number'] || '').replace(/\D/g, '');
-    if (phoneDigits.length !== 10 || !/^[6-9]\d{9}$/.test(phoneDigits)) {
+    const phoneDigits = normalizePhoneNumber(formData['Mobile Number']);
+    if (!isValidIndianMobile(phoneDigits)) {
       alert('Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+      return;
+    }
+
+    const altPhoneRaw = String(formData['Alternate Mobile'] || '').trim();
+    const altPhoneDigits = altPhoneRaw ? normalizePhoneNumber(altPhoneRaw) : '';
+    if (altPhoneRaw && !isValidIndianMobile(altPhoneDigits)) {
+      alert('Alternate Mobile must be a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
       return;
     }
 
@@ -178,26 +186,77 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
       }
     }
 
-    if (duplicateMatch && !allowOverride) {
-      alert('Cannot add duplicate candidate. Contact management or admin.');
+    const payload: Partial<Candidate> = {
+      ...formData,
+      'Candidate Name': cleanedName,
+      'Mobile Number': phoneDigits,
+      'Alternate Mobile': altPhoneDigits
+    };
+
+    const isSuperAdmin = currentUser.role === 'SUPER_ADMIN';
+    if (duplicateMatch && (!isSuperAdmin || !allowOverride)) {
+      // Route duplicate to Lead Approvals / Duplicate Hold queue for management review
+      try {
+        setSubmitting(true);
+        const leadRes = await api.submitLead({
+          'Request Type': 'DUPLICATE_HOLD',
+          'Candidate Name': cleanedName,
+          'Mobile Number': phoneDigits,
+          'Alternate Mobile': altPhoneDigits,
+          'Email ID': payload['Email ID'] || '',
+          Designation: payload['Designation Applied'] || '',
+          Location: payload['Current Location'] || '',
+          Experience: payload['Experience'] || '',
+          'Current Salary': payload['Current Salary'] || '',
+          'Expected Salary': payload['Expected Salary'] || '',
+          'Notice Period': payload['Notice Period'] || '',
+          Source: payload['Source'] || '',
+          'Client Name': payload['Client Name'] || '',
+          Remarks: payload['Remarks'] || '',
+          'Duplicate Of': duplicateMatch['Candidate ID'],
+          'Duplicate With HR': duplicateMatch['Assigned HR'] || '',
+          Industry: payload['Industry'] || ''
+        });
+        alert(
+          `Duplicate detected (${duplicateMatch['Candidate ID']}). Routed to Lead Approvals / Duplicate Hold queue (${leadRes.leadId}).`
+        );
+        onCandidateAdded();
+        onClose();
+      } catch (err: any) {
+        alert('Error submitting duplicate hold lead: ' + (err?.message || 'Unknown error'));
+      } finally {
+        setSubmitting(false);
+      }
       return;
     }
 
     try {
       setSubmitting(true);
-      const res = await api.createCandidate(formData, allowOverride);
-
-      if (!res.success && res.isDuplicate) {
-        alert(res.message || 'Duplicate detected.');
-        setSubmitting(false);
-        return;
+      const isRecruiterRole = currentUser.role === 'HR' || currentUser.role === 'HR_RECRUITER';
+      if (isRecruiterRole) {
+        const leadRes = await api.submitLead({
+          'Request Type': 'NEW_CANDIDATE',
+          'Candidate Name': cleanedName,
+          'Mobile Number': phoneDigits,
+          'Alternate Mobile': altPhoneDigits,
+          'Email ID': payload['Email ID'] || '',
+          Designation: payload['Designation Applied'] || '',
+          Location: payload['Current Location'] || '',
+          Experience: payload['Experience'] || '',
+          'Current Salary': payload['Current Salary'] || '',
+          'Expected Salary': payload['Expected Salary'] || '',
+          'Notice Period': payload['Notice Period'] || '',
+          Source: payload['Source'] || '',
+          'Client Name': payload['Client Name'] || '',
+          Remarks: payload['Remarks'] || '',
+          Industry: payload['Industry'] || ''
+        });
+        alert(`Lead ${leadRes.leadId} submitted for management approval!`);
+      } else {
+        const res = await api.createCandidate(payload, allowOverride);
+        alert(`Candidate added successfully with ID ${res.candidateId}`);
       }
 
-      alert(
-        currentUser.role === 'HR'
-          ? 'Lead submitted for management approval!'
-          : `Candidate added successfully with ID ${res.candidateId}`
-      );
       onCandidateAdded();
       onClose();
     } catch (err: any) {
@@ -211,17 +270,26 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
   const sources = ['Apna', 'Naukri', 'Indeed', 'LinkedIn', 'Referral', 'Walk-in', 'Direct Application', 'Vendor'];
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150">
-      <div className="w-full max-w-2xl bg-card rounded-2xl border border-border shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="add-candidate-modal-title"
+      onClick={onClose}
+      className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in duration-150"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="w-full max-w-2xl bg-card rounded-2xl border border-border shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+      >
         {/* Header */}
         <div className="px-6 py-4 border-b border-border flex items-center justify-between bg-muted/20">
           <div className="flex items-center gap-2">
             <UserPlus className="h-5 w-5 text-primary" />
-            <h2 className="text-base font-bold text-foreground">
-              {currentUser.role === 'HR' ? 'Submit Candidate Lead' : 'Add Candidate (Direct to Master)'}
+            <h2 id="add-candidate-modal-title" className="text-base font-bold text-foreground">
+              {(currentUser.role === 'HR' || currentUser.role === 'HR_RECRUITER') ? 'Submit Candidate Lead' : 'Add Candidate (Direct to Master)'}
             </h2>
           </div>
-          <button onClick={onClose} className="p-1 rounded-lg text-muted-foreground hover:bg-muted">
+          <button type="button" aria-label="Close modal" onClick={onClose} className="p-1 rounded-lg text-muted-foreground hover:bg-muted">
             <X className="h-5 w-5" />
           </button>
         </div>
@@ -282,10 +350,11 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
         <form onSubmit={handleSubmit} className="flex-1 overflow-y-auto p-6 space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
             <div>
-              <label className="block text-xs font-semibold text-foreground mb-1">
+              <label htmlFor="add-cand-name" className="block text-xs font-semibold text-foreground mb-1">
                 Candidate Name *
               </label>
               <input
+                id="add-cand-name"
                 type="text"
                 required
                 placeholder="Full Name"
@@ -296,13 +365,17 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-foreground mb-1">
+              <label htmlFor="add-cand-mobile" className="block text-xs font-semibold text-foreground mb-1">
                 Mobile Number *
               </label>
               <input
-                type="text"
+                id="add-cand-mobile"
+                type="tel"
+                inputMode="numeric"
+                maxLength={10}
+                pattern="[6-9][0-9]{9}"
                 required
-                placeholder="10-digit mobile"
+                placeholder="10-digit mobile (starts with 6-9)"
                 value={formData['Mobile Number']}
                 onChange={(e) => handleChange('Mobile Number', e.target.value)}
                 className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground font-mono outline-none focus:ring-2 focus:ring-primary/20"
@@ -310,12 +383,16 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-foreground mb-1">
+              <label htmlFor="add-cand-alt-mobile" className="block text-xs font-semibold text-foreground mb-1">
                 Alternate Mobile
               </label>
               <input
-                type="text"
-                placeholder="Optional"
+                id="add-cand-alt-mobile"
+                type="tel"
+                inputMode="numeric"
+                maxLength={10}
+                pattern="[6-9][0-9]{9}"
+                placeholder="Optional 10-digit mobile"
                 value={formData['Alternate Mobile']}
                 onChange={(e) => handleChange('Alternate Mobile', e.target.value)}
                 className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground font-mono outline-none focus:ring-2 focus:ring-primary/20"
@@ -490,11 +567,13 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-foreground mb-1">
+              <label htmlFor="add-cand-curr-sal" className="block text-xs font-semibold text-foreground mb-1">
                 Current Monthly Salary (₹)
               </label>
               <input
+                id="add-cand-curr-sal"
                 type="number"
+                min={0}
                 placeholder="e.g. 20000"
                 value={formData['Current Salary']}
                 onChange={(e) => handleChange('Current Salary', e.target.value)}
@@ -503,11 +582,13 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-foreground mb-1">
+              <label htmlFor="add-cand-exp-sal" className="block text-xs font-semibold text-foreground mb-1">
                 Expected Monthly Salary (₹)
               </label>
               <input
+                id="add-cand-exp-sal"
                 type="number"
+                min={0}
                 placeholder="e.g. 25000"
                 value={formData['Expected Salary']}
                 onChange={(e) => handleChange('Expected Salary', e.target.value)}
@@ -579,10 +660,15 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={submitting || (!!duplicateMatch && currentUser.role !== 'ADMIN' && !allowOverride)}
+              disabled={submitting}
               className="flex items-center gap-1.5 px-5 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 shadow-md shadow-primary/20"
             >
-              {currentUser.role === 'HR' ? (
+              {duplicateMatch && (currentUser.role !== 'SUPER_ADMIN' || !allowOverride) ? (
+                <>
+                  <Send className="h-3.5 w-3.5" />
+                  {submitting ? 'Submitting...' : 'Submit to Duplicate Hold'}
+                </>
+              ) : currentUser.role === 'HR' || currentUser.role === 'HR_RECRUITER' ? (
                 <>
                   <Send className="h-3.5 w-3.5" />
                   {submitting ? 'Submitting...' : 'Submit Lead for Approval'}

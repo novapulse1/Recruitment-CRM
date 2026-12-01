@@ -35,8 +35,16 @@ import {
   Cell,
   Legend
 } from 'recharts';
-import type { DashboardMetrics, Candidate, InterviewItem, JoiningRecord, Client, User } from '../types';
-import { formatINR, parseCurrency, calcRate, getRateColorClass } from '../utils/formatters';
+import type { DashboardMetrics, Candidate, InterviewItem, JoiningRecord, Client, HRRecord, RBACUser, User } from '../types';
+import { calcRate, getRateColorClass, getAvailableMonthOptions } from '../utils/formatters';
+import {
+  buildNormalizedInterviews,
+  computeBillingSummary,
+  computeRecruiterScorecards,
+  enrichJoiningRecord,
+  getActiveRecruiterNames,
+  isTestCandidate
+} from '../utils/crmMetrics';
 
 interface DashboardViewProps {
   metrics: DashboardMetrics | null;
@@ -45,6 +53,8 @@ interface DashboardViewProps {
   interviews: InterviewItem[];
   joinings: JoiningRecord[];
   clients: Client[];
+  hrs?: HRRecord[];
+  users?: RBACUser[];
   onRefresh: () => void;
   onSelectCandidate: (candidateId: string) => void;
   onNavigate?: (tab: string, queryParams?: Record<string, string>) => void;
@@ -57,18 +67,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   interviews = [],
   joinings = [],
   clients = [],
+  hrs = [],
+  users = [],
   onRefresh,
   onSelectCandidate,
   onNavigate
 }) => {
-  const safeCandidates = candidates || [];
-  const safeInterviews = interviews || [];
-  const safeJoinings = joinings || [];
-  const safeClients = clients || [];
+  const safeCandidates = useMemo(() => candidates || [], [candidates]);
+  const safeInterviews = useMemo(() => interviews || [], [interviews]);
+  const safeJoinings = useMemo(() => joinings || [], [joinings]);
+  const safeClients = useMemo(() => clients || [], [clients]);
 
   const isAdmin = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN';
 
-  const [selectedMonth, setSelectedMonth] = useState('Nov-2026');
+  const [selectedMonth, setSelectedMonth] = useState('All');
   const [filterHR, setFilterHR] = useState('');
   const [filterClient, setFilterClient] = useState('');
 
@@ -82,12 +94,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     onNavigate(tab, { ...baseFilters, ...specificFilters });
   };
 
-  // Extract unique recruiters and clients for dashboard filtering
-  const hrNames = useMemo(() => {
-    const set = new Set<string>();
-    safeCandidates.forEach((c) => { if (c && c['Assigned HR']) set.add(c['Assigned HR']); });
-    return Array.from(set).sort();
-  }, [safeCandidates]);
+  // Extract unique active recruiters, clients, and dynamic months for dashboard filtering
+  const hrNames = useMemo(
+    () => getActiveRecruiterNames(hrs, users, safeCandidates),
+    [hrs, users, safeCandidates]
+  );
 
   const clientNames = useMemo(() => {
     const set = new Set<string>();
@@ -95,15 +106,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return Array.from(set).sort();
   }, [safeClients]);
 
-  // Filter candidates based on dashboard selections
+  const monthOptions = useMemo(
+    () => getAvailableMonthOptions(safeCandidates),
+    [safeCandidates]
+  );
+
+  // Filter candidates based on dashboard selections (excluding test records)
   const filteredCandidates = useMemo(() => {
     return safeCandidates.filter((c) => {
-      if (!c) return false;
-      if (currentUser?.role === 'HR' && String(c['HR Email'] || '').toLowerCase() !== currentUser?.email?.toLowerCase()) {
+      if (!c || isTestCandidate(c)) return false;
+      if ((currentUser?.role === 'HR' || currentUser?.role === 'HR_RECRUITER') && String(c['HR Email'] || '').toLowerCase() !== currentUser?.email?.toLowerCase()) {
         return false;
       }
-      if (filterHR && c['Assigned HR'] !== filterHR) return false;
-      if (filterClient && c['Client Name'] !== filterClient) return false;
+      if (filterHR && String(c['Assigned HR'] || '').trim().toLowerCase() !== filterHR.trim().toLowerCase()) return false;
+      if (filterClient && String(c['Client Name'] || '').trim().toLowerCase() !== filterClient.trim().toLowerCase()) return false;
 
       // Month filter
       if (selectedMonth && selectedMonth !== 'All') {
@@ -182,31 +198,46 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return Object.keys(map).map((stage) => ({ name: stage, value: map[stage] }));
   }, [filteredCandidates]);
 
-  // Commercial Revenue Pipeline Projections
+  // Commercial Revenue Pipeline Projections (using unified calculateInvoice + GST + IST terms)
   const commercialHealth = useMemo(() => {
-    const totalInvoiced = safeJoinings.reduce((acc, j) => acc + (parseCurrency(j?.invoiceAmount || j?.feeValue) || 0), 0);
-    const paidRevenue = safeJoinings.filter((j) => j?.invoiceStatus === 'Paid').reduce((acc, j) => acc + (parseCurrency(j?.invoiceAmount || j?.feeValue) || 0), 0);
-    const pendingDue = safeJoinings.filter((j) => j?.invoiceStatus !== 'Paid').reduce((acc, j) => acc + (parseCurrency(j?.invoiceAmount || j?.feeValue) || 0), 0);
+    const matchingJoinings = safeJoinings.filter((j) => {
+      if (!j) return false;
+      if (filterHR && String(j.assignedHR || '').trim().toLowerCase() !== filterHR.trim().toLowerCase()) return false;
+      if (filterClient && String(j.clientName || '').trim().toLowerCase() !== filterClient.trim().toLowerCase()) return false;
+      return true;
+    });
+    const enriched = matchingJoinings.map((j) => enrichJoiningRecord(j, safeClients));
+    const summary = computeBillingSummary(enriched);
 
     // Projected revenue from candidates who are currently Selected but not yet in Joining Tracker
     const selectedCandidates = filteredCandidates.filter(
       (c) => c && (c['Selection Status'] === 'Selected' || c['Pipeline Stage'] === 'Selected – Joining Pending') && c['Joining Status'] !== 'Joined'
     );
-    const projectedSelected = selectedCandidates.length * 25000; // estimated avg fee
+    const projectedSelected = selectedCandidates.length * 25000;
 
     return {
-      totalInvoiced,
-      paidRevenue,
-      pendingDue,
+      totalInvoiced: summary.totalInvoiced,
+      paidRevenue: summary.realizedPaid,
+      pendingDue: summary.invoicedPending,
       projectedSelected,
-      totalPipelinePotential: totalInvoiced + projectedSelected,
-      dueSoonCount: safeJoinings.filter((j) => j?.invoiceDueSoon).length
+      totalPipelinePotential: summary.totalInvoiced + projectedSelected,
+      dueSoonCount: summary.dueSoonCount,
+      overdueCount: summary.overdueCount
     };
-  }, [safeJoinings, filteredCandidates]);
+  }, [safeJoinings, safeClients, filteredCandidates, filterHR, filterClient]);
+
+  // Normalized Interviews joined with Candidate Master
+  const normalizedInterviews = useMemo(() => {
+    const allNorm = buildNormalizedInterviews(safeInterviews, safeCandidates);
+    return allNorm.filter((i) => {
+      if (filterHR && String(i.assignedHR || '').trim().toLowerCase() !== filterHR.trim().toLowerCase()) return false;
+      if (filterClient && String(i.clientName || '').trim().toLowerCase() !== filterClient.trim().toLowerCase()) return false;
+      return true;
+    });
+  }, [safeInterviews, safeCandidates, filterHR, filterClient]);
 
   // Interview Attendance & Reschedule Health
   const interviewMetrics = useMemo(() => {
-    // Total lineups: candidates who reached interview stage or have interview dates
     const totalLineups = filteredCandidates.filter(
       (c) =>
         (c['Interview Date'] && c['Interview Date'] !== '-') ||
@@ -228,11 +259,20 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         c['Pipeline Stage'] === 'Dropped / Not Joined' ||
         c['Interview Status'] === 'Drop After Lineup'
     ).length;
-    const highRescheduled = safeInterviews.filter((i) => (i?.rescheduleCount || 0) >= 2);
+    const highRescheduled = normalizedInterviews.filter(
+      (i) => i.attemptCount >= 2 || (i.rescheduleCount || 0) >= 2
+    );
     const attendanceRate = calcRate(attended, totalLineups);
 
     return { totalLineups, attended, pending, dropped, highRescheduled, attendanceRate };
-  }, [filteredCandidates, safeInterviews]);
+  }, [filteredCandidates, normalizedInterviews]);
+
+  // Live Recruiter Productivity Leaderboard synced with active filters
+  const leaderboardRows = useMemo(() => {
+    const computed = computeRecruiterScorecards(hrNames, filteredCandidates, normalizedInterviews, safeJoinings);
+    if (computed.length > 0) return computed;
+    return metrics?.leaderboard || [];
+  }, [hrNames, filteredCandidates, normalizedInterviews, safeJoinings, metrics]);
 
   // Drop Reasons Breakdown (Filtered to true negative drop/rejections only)
   const activeDropReasons = useMemo(() => {
@@ -354,19 +394,25 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </select>
 
           <select
+            aria-label="Filter by Month"
             value={selectedMonth}
             onChange={(e) => setSelectedMonth(e.target.value)}
             className="px-3 py-1.5 rounded-xl border border-border bg-card text-xs font-semibold text-foreground outline-none shadow-sm"
           >
             <option value="All">All Months</option>
-            <option value="Nov-2026">November 2026</option>
-            <option value="Oct-2026">October 2026</option>
+            {monthOptions.map((m) => (
+              <option key={m.value} value={m.value}>
+                {m.label}
+              </option>
+            ))}
           </select>
 
           <button
+            type="button"
             onClick={onRefresh}
             className="p-2 rounded-xl border border-border hover:bg-muted text-muted-foreground shadow-sm transition-colors"
             title="Refresh Metrics"
+            aria-label="Refresh Dashboard Metrics"
           >
             <RefreshCw className="h-4 w-4" />
           </button>
@@ -604,17 +650,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 className={`text-2xl font-bold mt-2 ${getRateColorClass(funnel.joined, funnel.sourced)}`}
                 title={`Joined ${funnel.joined} ÷ Candidates ${funnel.sourced}`}
               >
-                {calcRate(funnel.joined, funnel.sourced)}
+                {funnel.sourced === 0 ? 'No data' : calcRate(funnel.joined, funnel.sourced)}
               </div>
               <div className="mt-1 space-y-0.5">
                 <div className="text-[11px] text-muted-foreground font-medium">
-                  Overall Conversion:{' '}
-                  <span className={`font-bold ${getRateColorClass(funnel.joined, funnel.sourced)}`}>
-                    {calcRate(funnel.joined, funnel.sourced)}
-                  </span>
+                  Sourced → Joined conversion yield
                 </div>
                 <div className="text-[10px] text-muted-foreground">
-                  Sourced → Joined ({funnel.joined} of {funnel.sourced}) →
+                  {funnel.joined} joined of {funnel.sourced} sourced →
                 </div>
               </div>
             </div>
@@ -686,14 +729,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
               </div>
             </div>
 
-            {commercialHealth.dueSoonCount > 0 && (
-              <div
-                onClick={() => drillDown('joinings', { status: 'Pending' })}
-                className="text-xs p-2.5 rounded-xl bg-amber-100/70 text-amber-900 dark:bg-amber-950 dark:text-amber-200 font-medium flex items-center gap-1.5 cursor-pointer hover:bg-amber-200 transition-colors"
-                title="Click to view due invoices"
-              >
-                <AlertOctagon className="h-3.5 w-3.5 text-amber-600" />
-                <span>{commercialHealth.dueSoonCount} client invoice(s) due within 7 days.</span>
+            {(commercialHealth.dueSoonCount > 0 || commercialHealth.overdueCount > 0) && (
+              <div className="space-y-1.5">
+                {commercialHealth.overdueCount > 0 && (
+                  <div
+                    onClick={() => drillDown('joinings', { status: 'Overdue' })}
+                    className="text-xs p-2.5 rounded-xl bg-red-100/80 text-red-900 dark:bg-red-950 dark:text-red-200 font-medium flex items-center gap-1.5 cursor-pointer hover:bg-red-200/80 transition-colors"
+                    title="Click to view overdue client invoices"
+                  >
+                    <AlertOctagon className="h-3.5 w-3.5 text-red-600 shrink-0" />
+                    <span>{commercialHealth.overdueCount} client invoice(s) are overdue!</span>
+                  </div>
+                )}
+                {commercialHealth.dueSoonCount > 0 && (
+                  <div
+                    onClick={() => drillDown('joinings', { status: 'Pending' })}
+                    className="text-xs p-2.5 rounded-xl bg-amber-100/70 text-amber-900 dark:bg-amber-950 dark:text-amber-200 font-medium flex items-center gap-1.5 cursor-pointer hover:bg-amber-200 transition-colors"
+                    title="Click to view due invoices"
+                  >
+                    <AlertOctagon className="h-3.5 w-3.5 text-amber-600 shrink-0" />
+                    <span>{commercialHealth.dueSoonCount} client invoice(s) due within 7 days.</span>
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -829,7 +886,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                       <div className="text-[10px] text-muted-foreground">{item.clientName} • HR: {item.assignedHR}</div>
                     </div>
                     <span className="font-bold px-2 py-0.5 rounded bg-amber-200 dark:bg-amber-900 text-amber-900 dark:text-amber-100 text-[10px]">
-                      {item.rescheduleCount} Attempts
+                      {item.attemptCount} Attempts
                     </span>
                   </div>
                 ))
@@ -963,14 +1020,14 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border/60">
-                  {(!metrics?.leaderboard || metrics.leaderboard.length === 0) ? (
+                  {leaderboardRows.length === 0 ? (
                     <tr>
                       <td colSpan={6} className="py-8 text-center text-muted-foreground text-xs">
                         No recruiter performance recorded yet.
                       </td>
                     </tr>
                   ) : (
-                    (metrics?.leaderboard || []).map((hr, idx) => (
+                    leaderboardRows.map((hr, idx) => (
                       <tr key={hr?.hrName || idx} className="hover:bg-muted/40">
                         <td
                           onClick={() => drillDown('candidates', { hr: hr?.hrName || '' })}

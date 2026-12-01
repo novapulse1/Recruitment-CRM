@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Users,
   Search,
@@ -23,11 +23,12 @@ import {
   UploadCloud,
   X
 } from 'lucide-react';
-import type { Candidate, Client, DropdownOption, Opening, User } from '../types';
-import { PIPELINE_STAGES, STAGE_DEFINITIONS, DEFAULT_CALLING_DISPOSITIONS, DEFAULT_INTERVIEW_STATUSES, type PipelineStage } from '../config';
+import type { Candidate, Client, DropdownOption, HRRecord, Opening, RBACUser, User } from '../types';
+import { PIPELINE_STAGES, STAGE_DEFINITIONS, DEFAULT_CALLING_DISPOSITIONS, DEFAULT_SUB_DISPOSITIONS, DEFAULT_INTERVIEW_STATUSES, type PipelineStage } from '../config';
 import { api } from '../services/api';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
-import { formatPhoneLinkTel } from '../utils/formatters';
+import { formatPhoneLinkTel, getAvailableMonthOptions } from '../utils/formatters';
+import { getActiveRecruiterNames, isTestCandidate } from '../utils/crmMetrics';
 import { CsvImportModal } from './CsvImportModal';
 
 const CANDIDATE_CSV_COLUMNS: CSVColumn<Candidate>[] = [
@@ -65,6 +66,8 @@ interface CandidatesViewProps {
   dropdowns: Record<string, DropdownOption[]>;
   clients?: Client[];
   openings?: Opening[];
+  hrs?: HRRecord[];
+  users?: RBACUser[];
   onSelectCandidate: (candidateId: string) => void;
   onOpenAddModal: () => void;
   onRefresh: () => void;
@@ -77,11 +80,14 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
   dropdowns = {},
   clients = [],
   openings = [],
+  hrs = [],
+  users = [],
   onSelectCandidate,
   onOpenAddModal,
   onRefresh,
   onCandidateUpdated
 }) => {
+  const lastCallAttemptRef = useRef<{ id: string; at: number } | null>(null);
   const [viewMode, setViewMode] = useState<'grid' | 'kanban'>('grid');
   const [searchQuery, setSearchQuery] = useState('');
   const [filterClient, setFilterClient] = useState('');
@@ -160,9 +166,14 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Filtered dataset
+  // Filtered dataset (excludes test records)
+  const nonTestCandidates = useMemo(
+    () => (candidates || []).filter((c) => c && !isTestCandidate(c)),
+    [candidates]
+  );
+
   const filteredCandidates = useMemo(() => {
-    return (candidates || []).filter((c) => {
+    return nonTestCandidates.filter((c) => {
       // Role enforcement
       if (currentUser?.role === 'FINANCE') {
         return false;
@@ -279,7 +290,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
       return true;
     });
   }, [
-    candidates,
+    nonTestCandidates,
     currentUser,
     searchQuery,
     filterClient,
@@ -363,22 +374,31 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
         console.warn('Could not select candidate after call:', selErr);
       }
 
-      // Automatically log call attempt in Audit Timeline (non-blocking)
-      try {
-        api.logAuditEntry({
-          Timestamp: new Date().toLocaleString('en-GB'),
-          'Candidate ID': candidate['Candidate ID'],
-          'Candidate Name': candidate['Candidate Name'],
-          Action: 'CALL_ATTEMPT',
-          'Action Type': 'CALL',
-          'Previous Value': candidate['Calling Disposition'] || 'Not Called',
-          'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
-          'Updated By': currentUser.email,
-          'HR Name': currentUser.name,
-          'Source Spreadsheet': 'CANDIDATES'
-        }).catch((err) => console.warn('Failed to log call audit:', err));
-      } catch (logErr) {
-        console.warn('Failed to dispatch call audit:', logErr);
+      // Automatically log call attempt in Audit Timeline (non-blocking & 2.5s debounced per candidate)
+      const nowMs = Date.now();
+      const shouldLogAudit =
+        !lastCallAttemptRef.current ||
+        lastCallAttemptRef.current.id !== candidate['Candidate ID'] ||
+        nowMs - lastCallAttemptRef.current.at > 2500;
+
+      if (shouldLogAudit) {
+        lastCallAttemptRef.current = { id: candidate['Candidate ID'], at: nowMs };
+        try {
+          api.logAuditEntry({
+            Timestamp: new Date().toLocaleString('en-GB'),
+            'Candidate ID': candidate['Candidate ID'],
+            'Candidate Name': candidate['Candidate Name'],
+            Action: 'CALL_ATTEMPT',
+            'Action Type': 'CALL',
+            'Previous Value': candidate['Calling Disposition'] || 'Not Called',
+            'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
+            'Updated By': currentUser.email,
+            'HR Name': currentUser.name,
+            'Source Spreadsheet': 'CANDIDATES'
+          }).catch((err) => console.warn('Failed to log call audit:', err));
+        } catch (logErr) {
+          console.warn('Failed to dispatch call audit:', logErr);
+        }
       }
 
       // Safe navigation to tel: URI for Microsoft Phone Link
@@ -405,21 +425,39 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
     return Array.from(set).sort();
   }, [clients, candidates]);
 
-  const uniqueHRs = useMemo(() => {
-    const set = new Set<string>();
-    (candidates || []).forEach((c) => {
-      if (c['Assigned HR']) set.add(c['Assigned HR']);
-    });
-    return Array.from(set).sort();
-  }, [candidates]);
+  const uniqueHRs = useMemo(
+    () => getActiveRecruiterNames(hrs, users, nonTestCandidates),
+    [hrs, users, nonTestCandidates]
+  );
 
   const uniqueSubDispositions = useMemo(() => {
     const set = new Set<string>();
-    (candidates || []).forEach((c) => {
+    const configSubs = dropdowns?.['Sub-Disposition'] || [];
+    if (configSubs.length > 0) {
+      configSubs.forEach((s) => {
+        if (s.Active === 'FALSE') return;
+        if (!filterDisposition || s['Parent Disposition'] === filterDisposition) {
+          if (s.Option) set.add(s.Option);
+        }
+      });
+    } else {
+      DEFAULT_SUB_DISPOSITIONS.forEach((s) => {
+        if (!filterDisposition || s.parentDisposition === filterDisposition) {
+          set.add(s.option);
+        }
+      });
+    }
+    nonTestCandidates.forEach((c) => {
+      if (filterDisposition && c['Calling Disposition'] !== filterDisposition) return;
       if (c['Sub-Disposition']) set.add(c['Sub-Disposition']);
     });
     return Array.from(set).sort();
-  }, [candidates]);
+  }, [dropdowns, filterDisposition, nonTestCandidates]);
+
+  const monthOptions = useMemo(
+    () => getAvailableMonthOptions(nonTestCandidates),
+    [nonTestCandidates]
+  );
 
   const uniqueIndustries = useMemo(() => {
     const set = new Set<string>();
@@ -707,9 +745,11 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
 
           {/* Refresh */}
           <button
+            type="button"
             onClick={onRefresh}
             className="p-2 rounded-lg border border-border hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
             title="Refresh candidate data"
+            aria-label="Refresh candidate data"
           >
             <RefreshCw className="h-4 w-4" />
           </button>
@@ -994,6 +1034,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
 
         {/* Month Filter */}
         <select
+          aria-label="Filter by Month"
           value={filterMonth}
           onChange={(e) => {
             setFilterMonth(e.target.value);
@@ -1002,8 +1043,11 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
           className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
         >
           <option value="">All Months</option>
-          <option value="Nov-2026">November 2026</option>
-          <option value="Oct-2026">October 2026</option>
+          {monthOptions.map((m) => (
+            <option key={m.value} value={m.value}>
+              {m.label}
+            </option>
+          ))}
         </select>
 
         {/* Clear Filters (Quick button) */}
@@ -1092,9 +1136,14 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
             <table className="w-full text-left border-collapse text-xs">
               <thead className="bg-muted/50 border-b border-border font-semibold text-muted-foreground uppercase text-[10px] tracking-wider">
                 <tr>
-                  {currentUser.role === 'ADMIN' && (
+                  {isAdmin && (
                     <th className="p-3 w-10 text-center">
-                      <button onClick={handleSelectAll} className="text-muted-foreground hover:text-foreground">
+                      <button
+                        type="button"
+                        aria-label="Select all filtered candidates"
+                        onClick={handleSelectAll}
+                        className="text-muted-foreground hover:text-foreground"
+                      >
                         {selectedIds.length === filteredCandidates.length && filteredCandidates.length > 0 ? (
                           <CheckSquare className="h-4 w-4 text-primary" />
                         ) : (
@@ -1103,25 +1152,27 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                       </button>
                     </th>
                   )}
-                  {visibleColumns['Candidate ID'] && <th className="p-3">ID</th>}
-                  {visibleColumns['Candidate Name'] && <th className="p-3">Candidate</th>}
-                  {visibleColumns['Mobile Number'] && <th className="p-3">Phone</th>}
-                  {visibleColumns['Designation Applied'] && <th className="p-3">Role</th>}
-                  {visibleColumns['Client Name'] && <th className="p-3">Client</th>}
-                  {visibleColumns['Assigned HR'] && <th className="p-3">Assigned HR</th>}
-                  {visibleColumns['Calling Disposition'] && <th className="p-3">Disposition</th>}
-                  {visibleColumns['Pipeline Stage'] && <th className="p-3">Stage</th>}
-                  {visibleColumns['Interview Date'] && <th className="p-3">Interview Date</th>}
-                  {visibleColumns['Joining Status'] && <th className="p-3">Joining Status</th>}
-                  {visibleColumns['Last Updated'] && <th className="p-3">Last Updated</th>}
-                  <th className="p-3 text-right">Action</th>
+                  {visibleColumns['Candidate ID'] && <th className="p-3 whitespace-nowrap sticky left-0 bg-card z-10">ID</th>}
+                  {visibleColumns['Candidate Name'] && <th className="p-3 whitespace-nowrap">Candidate</th>}
+                  {visibleColumns['Mobile Number'] && <th className="p-3 whitespace-nowrap">Phone</th>}
+                  {visibleColumns['Designation Applied'] && <th className="p-3 whitespace-nowrap">Role</th>}
+                  {visibleColumns['Client Name'] && <th className="p-3 whitespace-nowrap">Client</th>}
+                  {visibleColumns['Assigned HR'] && <th className="p-3 whitespace-nowrap">Assigned HR</th>}
+                  {visibleColumns['Calling Disposition'] && <th className="p-3 whitespace-nowrap">Disposition</th>}
+                  {visibleColumns['Pipeline Stage'] && <th className="p-3 whitespace-nowrap">Stage</th>}
+                  {visibleColumns['Interview Date'] && <th className="p-3 whitespace-nowrap">Interview Date</th>}
+                  {visibleColumns['Joining Status'] && <th className="p-3 whitespace-nowrap">Joining Status</th>}
+                  {visibleColumns['Last Updated'] && <th className="p-3 whitespace-nowrap">Last Updated</th>}
+                  <th className="p-3 text-right whitespace-nowrap">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
                 {filteredCandidates.length === 0 ? (
                   <tr>
-                    <td colSpan={12} className="py-12 text-center text-muted-foreground">
-                      No candidates found matching the active filters.
+                    <td colSpan={13} className="py-12 text-center text-muted-foreground">
+                      {nonTestCandidates.length === 0
+                        ? 'No candidates yet.'
+                        : 'No candidates match your filters.'}
                     </td>
                   </tr>
                 ) : (
@@ -1145,7 +1196,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                           </td>
                         )}
                         {visibleColumns['Candidate ID'] && (
-                          <td className="p-3 font-mono font-medium text-foreground whitespace-nowrap">
+                          <td className="p-3 font-mono font-medium text-foreground whitespace-nowrap sticky left-0 bg-card z-10">
                             {c['Candidate ID']}
                           </td>
                         )}
@@ -1163,6 +1214,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                                   type="button"
                                   onClick={(e) => handleInitiateCall(c, e)}
                                   title="Calls via Phone Link – set Phone Link as default app for TEL in Windows Settings"
+                                  aria-label={`Call ${c['Candidate Name']}`}
                                   className="p-1 rounded-md bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900 border border-emerald-200 dark:border-emerald-800 transition-colors shadow-sm"
                                 >
                                   <Phone className="h-3 w-3" />

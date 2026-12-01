@@ -71,19 +71,40 @@ class ApiClient {
               permissions: []
             };
           } else {
+            const resolvedRole: UserRole =
+              profile?.role ||
+              (fbUser.email.toLowerCase() === 'novapulse739@gmail.com' ? 'SUPER_ADMIN' : 'HR_RECRUITER');
+            const teamEmails =
+              resolvedRole === 'RECRUITMENT_MANAGER'
+                ? await this.fetchManagerTeam(fbUser.email, profile?.teamRecruiterEmails)
+                : profile?.teamRecruiterEmails;
+
             this.currentUser = {
               authenticated: true,
               user_id: profile?.user_id || fbUser.email.split('@')[0],
               email: fbUser.email,
               name: profile?.name || fbUser.displayName || 'NovaPulse User',
-              role: profile?.role || 'HR_RECRUITER',
+              role: resolvedRole,
               token: await fbUser.getIdToken(),
-              permissions: ROLE_PERMISSIONS[profile?.role || 'HR_RECRUITER'] || [],
+              permissions: ROLE_PERMISSIONS[resolvedRole] || [],
+              teamRecruiterEmails: teamEmails,
               must_change_password: Boolean(profile?.must_change_password)
             };
           }
         } catch (e) {
           console.error('Error fetching user profile during auth state change:', e);
+          if (fbUser.email.toLowerCase() === 'novapulse739@gmail.com') {
+            this.currentUser = {
+              authenticated: true,
+              user_id: 'superadmin',
+              email: fbUser.email,
+              name: 'Super Administrator',
+              role: 'SUPER_ADMIN',
+              token: await fbUser.getIdToken(),
+              permissions: ROLE_PERMISSIONS['SUPER_ADMIN'],
+              must_change_password: false
+            };
+          }
         }
       } else {
         this.currentUser = {
@@ -204,7 +225,12 @@ class ApiClient {
         );
       }
 
-      const role = profile?.role || (emailToUse === 'novapulse739@gmail.com' ? 'SUPER_ADMIN' : 'HR_RECRUITER');
+      const role: UserRole =
+        profile?.role || (emailToUse === 'novapulse739@gmail.com' ? 'SUPER_ADMIN' : 'HR_RECRUITER');
+      const teamEmails =
+        role === 'RECRUITMENT_MANAGER'
+          ? await this.fetchManagerTeam(emailToUse, profile?.teamRecruiterEmails)
+          : profile?.teamRecruiterEmails;
 
       // Audit Log
       await firestoreService.logAuditEntry({
@@ -228,6 +254,7 @@ class ApiClient {
         role,
         token: await fbUser.getIdToken(),
         permissions: ROLE_PERMISSIONS[role] || [],
+        teamRecruiterEmails: teamEmails,
         must_change_password: Boolean(profile?.must_change_password)
       };
 
@@ -238,6 +265,23 @@ class ApiClient {
       }
       throw err;
     }
+  }
+
+  private async fetchManagerTeam(email: string, fallback?: string[]): Promise<string[]> {
+    if (!db) return fallback || ['hr@novapulse.co.in', 'gjigyasa11@gmail.com'];
+    try {
+      const snap = await getDoc(doc(db, 'config', 'team_mappings'));
+      if (snap.exists()) {
+        const data = snap.data() as Record<string, string[]>;
+        const mapped = data[email.toLowerCase()];
+        if (Array.isArray(mapped) && mapped.length > 0) {
+          return mapped.map((e) => String(e).toLowerCase());
+        }
+      }
+    } catch {
+      // Fallback to default mapping
+    }
+    return fallback && fallback.length > 0 ? fallback : ['hr@novapulse.co.in', 'gjigyasa11@gmail.com'];
   }
 
   private async fetchUserProfile(uid: string, email: string) {
@@ -256,9 +300,9 @@ class ApiClient {
 
     if (!querySnap.empty) {
       const data = querySnap.docs[0].data();
-      // Link document by uid for fast lookup
-      await setDoc(userDocRef, data, { merge: true });
-      return data;
+      // Link document by uid for fast lookup and mark uid so duplicates can be deduplicated
+      await setDoc(userDocRef, { ...data, uid }, { merge: true });
+      return { ...data, uid };
     }
 
     // Auto-bootstrap Super Admin account if novapulse739@gmail.com
@@ -425,9 +469,29 @@ class ApiClient {
       throw new Error('Cannot deactivate Super Admin account');
     }
 
-    await updateDoc(snap.docs[0].ref, {
-      status: newStatus
-    });
+    const targetEmail = String(targetData.email || '').toLowerCase();
+    if (newStatus === 'Inactive' && targetEmail === String(this.currentUser.email || '').toLowerCase()) {
+      throw new Error('You cannot deactivate your own account.');
+    }
+
+    if (newStatus === 'Inactive' && targetData.role === 'SUPER_ADMIN') {
+      const allUsersSnap = await getDocs(usersRef);
+      const activeSuperAdmins = new Set<string>();
+      allUsersSnap.forEach((d) => {
+        const u = d.data();
+        if (u.role === 'SUPER_ADMIN' && (u.status || 'Active') === 'Active' && u.email) {
+          activeSuperAdmins.add(String(u.email).toLowerCase());
+        }
+      });
+      if (activeSuperAdmins.size <= 1 && activeSuperAdmins.has(targetEmail)) {
+        throw new Error('Cannot deactivate the last remaining active Super Admin account.');
+      }
+    }
+
+    // Update all matching docs for this email to keep deduplicated docs in sync
+    for (const d of snap.docs) {
+      await updateDoc(d.ref, { status: newStatus });
+    }
 
     return { success: true };
   }
@@ -597,6 +661,15 @@ class ApiClient {
     return { leads: status ? leads.filter((l) => l.Status === status) : leads };
   }
 
+  async submitLead(leadData: Partial<LeadItem>) {
+    const created = await firestoreService.submitLeadToFirestore(leadData, this.currentUser);
+    return {
+      success: true,
+      leadId: created['Lead ID'],
+      lead: created
+    };
+  }
+
   async approveLead(leadId: string, assignToHR?: { name: string; email: string }, adminNote?: string) {
     await firestoreService.approveLeadInFirestore(leadId, this.currentUser);
     return { success: true };
@@ -645,11 +718,13 @@ class ApiClient {
   }
 
   async addDropdownOption(list: string, option: string, parentDisposition?: string, callStatus?: string) {
-    return { success: true };
+    const dropdowns = await firestoreService.addDropdownOptionInFirestore(list, option, parentDisposition, callStatus);
+    return { success: true, dropdowns };
   }
 
   async toggleDropdownOption(list: string, option: string, active: boolean) {
-    return { success: true };
+    const dropdowns = await firestoreService.toggleDropdownOptionInFirestore(list, option, active);
+    return { success: true, dropdowns };
   }
 
   async getLogs(logType: string, limit: number = 100) {
@@ -675,25 +750,46 @@ class ApiClient {
 
   async updateUserRole(targetEmail: string, newRole: UserRole) {
     if (!db) throw new Error('Firestore not initialized');
+    const cleanEmail = targetEmail.trim().toLowerCase();
+
+    if (cleanEmail === String(this.currentUser.email || '').toLowerCase() && newRole !== 'SUPER_ADMIN') {
+      throw new Error('You cannot demote your own Super Admin account.');
+    }
+
     const usersRef = collection(db, 'users');
-    const q = query(usersRef, where('email', '==', targetEmail.toLowerCase()));
+    if (newRole !== 'SUPER_ADMIN') {
+      const allSnap = await getDocs(usersRef);
+      const superAdmins = new Set<string>();
+      allSnap.forEach((d) => {
+        const u = d.data();
+        if (u.role === 'SUPER_ADMIN' && u.email) {
+          superAdmins.add(String(u.email).toLowerCase());
+        }
+      });
+      if (superAdmins.size <= 1 && superAdmins.has(cleanEmail)) {
+        throw new Error('Cannot demote the last remaining Super Admin account.');
+      }
+    }
+
+    const q = query(usersRef, where('email', '==', cleanEmail));
     const snap = await getDocs(q);
 
     if (snap.empty) {
-      // Create new user profile document with role
-      await setDoc(doc(db, 'users', targetEmail.toLowerCase()), {
-        email: targetEmail.toLowerCase(),
-        user_id: targetEmail.split('@')[0],
-        name: targetEmail.split('@')[0],
+      await setDoc(doc(db, 'users', cleanEmail), {
+        email: cleanEmail,
+        user_id: cleanEmail.split('@')[0],
+        name: cleanEmail.split('@')[0],
         role: newRole,
         status: 'Active',
         updatedAt: new Date().toISOString()
       });
     } else {
-      await updateDoc(snap.docs[0].ref, {
-        role: newRole,
-        updatedAt: new Date().toISOString()
-      });
+      for (const d of snap.docs) {
+        await updateDoc(d.ref, {
+          role: newRole,
+          updatedAt: new Date().toISOString()
+        });
+      }
     }
 
     return { success: true };

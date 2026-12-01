@@ -1,4 +1,5 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import { AlertCircle, RefreshCw, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
 import { DashboardView } from './components/DashboardView';
@@ -24,6 +25,11 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { isFirebaseConfigured } from './services/firebase';
 import { api } from './services/api';
 import { can, canAccessModule } from './services/permissions';
+import {
+  buildNormalizedInterviews,
+  computeDashboardMetricsFromCollections,
+  isTestCandidate
+} from './utils/crmMetrics';
 import type {
   Candidate,
   Opening,
@@ -33,7 +39,7 @@ import type {
   JoiningRecord,
   HRRecord,
   DropdownOption,
-  DashboardMetrics,
+  RBACUser,
   User
 } from './types';
 
@@ -104,9 +110,12 @@ export const App: React.FC = () => {
   const [leads, setLeads] = useState<LeadItem[]>([]);
   const [joinings, setJoinings] = useState<JoiningRecord[]>([]);
   const [hrs, setHrs] = useState<HRRecord[]>([]);
+  const [rbacUsers, setRbacUsers] = useState<RBACUser[]>([]);
   const [dropdowns, setDropdowns] = useState<Record<string, DropdownOption[]>>({});
-  const [dashboardMetrics, setDashboardMetrics] = useState<DashboardMetrics | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(false);
+  const [loadErrors, setLoadErrors] = useState<string[]>([]);
+  const inFlightLoadRef = useRef(false);
+  const loadedUserKeyRef = useRef<string>('');
 
   // Modals & Drawers
   const [selectedCandidateId, setSelectedCandidateId] = useState<string | null>(null);
@@ -148,51 +157,165 @@ export const App: React.FC = () => {
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [currentUser]);
 
-  // Initial load
-  useEffect(() => {
-    loadAllData();
-  }, [currentUser]);
+  const loadAllData = useCallback(
+    async (force: boolean = false) => {
+      if (!currentUser.authenticated) {
+        setLoading(false);
+        return;
+      }
+      const userKey = `${currentUser.email}|${currentUser.role}`;
+      if (!force && (inFlightLoadRef.current || loadedUserKeyRef.current === userKey)) {
+        return;
+      }
 
-  const loadAllData = async () => {
-    try {
+      inFlightLoadRef.current = true;
       setLoading(true);
-      const [
-        bootstrapRes,
-        candidatesRes,
-        openingsRes,
-        clientsRes,
-        interviewsRes,
-        leadsRes,
-        joiningsRes,
-        dashboardRes,
-        hrsRes
-      ] = await Promise.all([
-        api.getBootstrap(),
-        can(currentUser, 'candidates.view') ? api.getCandidates() : Promise.resolve({ candidates: [] }),
-        can(currentUser, 'openings.view') ? api.getOpenings() : Promise.resolve({ openings: [] }),
-        can(currentUser, 'clients.view') ? api.getClients() : Promise.resolve({ clients: [] }),
-        can(currentUser, 'interviews.view') ? api.getInterviews() : Promise.resolve({ interviews: [] }),
-        can(currentUser, 'leads.view') ? api.getLeads() : Promise.resolve({ leads: [] }),
-        can(currentUser, 'joinings.view') ? api.getJoinings() : Promise.resolve({ joinings: [] }),
-        currentUser.role !== 'FINANCE' ? api.getDashboard() : Promise.resolve(null),
-        can(currentUser, 'hr_registry.manage') ? api.getHRs() : Promise.resolve({ hrs: [] })
-      ]);
+      setLoadErrors([]);
 
-      if (bootstrapRes.dropdowns) setDropdowns(bootstrapRes.dropdowns);
-      setCandidates(candidatesRes.candidates || []);
-      setOpenings(openingsRes.openings || []);
-      setClients(clientsRes.clients || []);
-      setInterviews(interviewsRes.interviews || []);
-      setLeads(leadsRes.leads || []);
-      setJoinings(joiningsRes.joinings || []);
-      setDashboardMetrics(dashboardRes);
-      setHrs(hrsRes.hrs || []);
-    } catch (e: any) {
-      console.error('Failed to load CRM data:', e);
-    } finally {
-      setLoading(false);
+      try {
+        const tasks = [
+          { label: 'Dropdowns', promise: api.getBootstrap() },
+          {
+            label: 'Candidates',
+            promise: can(currentUser, 'candidates.view')
+              ? api.getCandidates()
+              : Promise.resolve({ candidates: [] as Candidate[] })
+          },
+          {
+            label: 'Openings',
+            promise: can(currentUser, 'openings.view')
+              ? api.getOpenings()
+              : Promise.resolve({ openings: [] as Opening[] })
+          },
+          {
+            label: 'Clients',
+            promise: can(currentUser, 'clients.view')
+              ? api.getClients()
+              : Promise.resolve({ clients: [] as Client[] })
+          },
+          {
+            label: 'Interviews',
+            promise: can(currentUser, 'interviews.view')
+              ? api.getInterviews()
+              : Promise.resolve({ interviews: [] as InterviewItem[] })
+          },
+          {
+            label: 'Leads',
+            promise: can(currentUser, 'leads.view')
+              ? api.getLeads()
+              : Promise.resolve({ leads: [] as LeadItem[] })
+          },
+          {
+            label: 'Joinings & Billing',
+            promise:
+              can(currentUser, 'joinings.view') || can(currentUser, 'billing.view')
+                ? api.getJoinings()
+                : Promise.resolve({ joinings: [] as JoiningRecord[] })
+          },
+          {
+            label: 'HR Registry',
+            promise:
+              can(currentUser, 'hr_registry.manage') || can(currentUser, 'candidates.view') || can(currentUser, 'reports.view')
+                ? api.getHRs()
+                : Promise.resolve({ hrs: [] as HRRecord[] })
+          },
+          {
+            label: 'RBAC Users',
+            promise:
+              can(currentUser, 'rbac.manage') || can(currentUser, 'reports.view') || can(currentUser, 'candidates.view')
+                ? api.getRBAC()
+                : Promise.resolve({ users: [] as RBACUser[] })
+          }
+        ];
+
+        const results = await Promise.allSettled(tasks.map((t) => t.promise));
+        const errors: string[] = [];
+
+        results.forEach((res, idx) => {
+          if (res.status === 'rejected') {
+            const msg = res.reason?.message || 'Permission or network error';
+            console.error(`[NovaPulse] Failed to load ${tasks[idx].label}:`, res.reason);
+            errors.push(`${tasks[idx].label}: ${msg}`);
+          }
+        });
+
+        if (results[0].status === 'fulfilled' && (results[0].value as any)?.dropdowns) {
+          setDropdowns((results[0].value as any).dropdowns);
+        }
+        if (results[1].status === 'fulfilled') {
+          setCandidates(((results[1].value as any)?.candidates as Candidate[]) || []);
+        }
+        if (results[2].status === 'fulfilled') {
+          setOpenings(((results[2].value as any)?.openings as Opening[]) || []);
+        }
+        if (results[3].status === 'fulfilled') {
+          setClients(((results[3].value as any)?.clients as Client[]) || []);
+        }
+        if (results[4].status === 'fulfilled') {
+          setInterviews(((results[4].value as any)?.interviews as InterviewItem[]) || []);
+        }
+        if (results[5].status === 'fulfilled') {
+          setLeads(((results[5].value as any)?.leads as LeadItem[]) || []);
+        }
+        if (results[6].status === 'fulfilled') {
+          setJoinings(((results[6].value as any)?.joinings as JoiningRecord[]) || []);
+        }
+        if (results[7].status === 'fulfilled') {
+          setHrs(((results[7].value as any)?.hrs as HRRecord[]) || []);
+        }
+        if (results[8].status === 'fulfilled') {
+          setRbacUsers(((results[8].value as any)?.users as RBACUser[]) || []);
+        }
+
+        if (errors.length > 0) {
+          setLoadErrors(errors);
+        } else {
+          loadedUserKeyRef.current = userKey;
+        }
+      } catch (e: any) {
+        console.error('Failed to load CRM data:', e);
+        setLoadErrors([e?.message || 'Failed to load CRM data from Cloud Firestore.']);
+      } finally {
+        inFlightLoadRef.current = false;
+        setLoading(false);
+      }
+    },
+    [currentUser]
+  );
+
+  // Load CRM data only when authenticated
+  useEffect(() => {
+    if (currentUser.authenticated) {
+      loadAllData(false);
+    } else {
+      loadedUserKeyRef.current = '';
+      setCandidates([]);
+      setOpenings([]);
+      setClients([]);
+      setInterviews([]);
+      setLeads([]);
+      setJoinings([]);
+      setHrs([]);
+      setRbacUsers([]);
+      setLoadErrors([]);
     }
-  };
+  }, [currentUser, loadAllData]);
+
+  // Single centralized metrics calculation shared across views (eliminates duplicate Firestore reads)
+  const dashboardMetrics = useMemo(() => {
+    if (!currentUser.authenticated || currentUser.role === 'FINANCE') return null;
+    return computeDashboardMetricsFromCollections(candidates, interviews, joinings, clients, hrs, rbacUsers);
+  }, [currentUser.authenticated, currentUser.role, candidates, interviews, joinings, clients, hrs, rbacUsers]);
+
+  const normalizedInterviewsForBadge = useMemo(
+    () => buildNormalizedInterviews(interviews, candidates),
+    [interviews, candidates]
+  );
+
+  const activeCandidatesCount = useMemo(
+    () => candidates.filter((c) => !isTestCandidate(c)).length,
+    [candidates]
+  );
 
   const handleSwitchUser = async (email: string) => {
     try {
@@ -210,10 +333,17 @@ export const App: React.FC = () => {
   };
 
   const handleLineUpCandidate = (op: Opening) => {
+    const matchedClient = clients.find(
+      (c) =>
+        (op.clientId && c.clientId === op.clientId) ||
+        String(c.clientName || '').trim().toLowerCase() === String(op['Client Name'] || '').trim().toLowerCase()
+    );
     setLineUpInitialData({
-      'Client Name': op['Client Name'],
+      'Client Name': matchedClient?.clientName || op['Client Name'],
+      clientId: op.clientId || matchedClient?.clientId || '',
       'Designation Applied': op['Position / Role'],
-      'Current Location': op['Job Location (City)']
+      'Current Location': '',
+      'Pipeline Stage': 'Interview Scheduled'
     });
     setIsAddModalOpen(true);
   };
@@ -222,10 +352,6 @@ export const App: React.FC = () => {
     setCandidates((prev) =>
       prev.map((c) => (c['Candidate ID'] === updated['Candidate ID'] ? updated : c))
     );
-    // Reload background analytics
-    if (currentUser.role !== 'FINANCE') {
-      api.getDashboard().then(setDashboardMetrics).catch(console.error);
-    }
   };
 
   const handleLoginSuccess = (user: User) => {
@@ -282,11 +408,11 @@ export const App: React.FC = () => {
         darkMode={darkMode}
         setDarkMode={setDarkMode}
         counts={{
-          candidates: candidates.length,
-          openings: openings.filter((o) => o.Status === 'Open').length,
+          candidates: activeCandidatesCount,
+          openings: openings.filter((o) => String(o.Status || '').toLowerCase() === 'open').length,
           clients: clients.length,
           pendingLeads: leads.filter((l) => (l.Status || 'Pending') === 'Pending').length,
-          interviewsToday: interviews.filter((i) => i.timeBucket === 'Today' || i.timeBucket === 'Overdue').length
+          interviewsToday: normalizedInterviewsForBadge.filter((i) => i.timeBucket === 'Today' || i.isOverdue).length
         }}
         mobileOpen={mobileOpen}
         setMobileOpen={setMobileOpen}
@@ -304,12 +430,50 @@ export const App: React.FC = () => {
             setLineUpInitialData(undefined);
             setIsAddModalOpen(true);
           }}
-          onRefresh={loadAllData}
+          onRefresh={() => loadAllData(true)}
         />
 
         {/* View Content Body */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 scrollbar-thin">
-          <div className="max-w-7xl mx-auto w-full">
+          <div className="max-w-7xl mx-auto w-full space-y-4">
+            {loadErrors.length > 0 && (
+              <div
+                role="alert"
+                className="p-3.5 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-200 dark:border-red-900 text-red-800 dark:text-red-200 text-xs flex items-start justify-between gap-3 shadow-sm"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="h-4 w-4 text-red-600 dark:text-red-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">Cloud Firestore Data Load Error</div>
+                    <ul className="mt-1 list-disc list-inside space-y-0.5">
+                      {loadErrors.map((err, idx) => (
+                        <li key={idx}>{err}</li>
+                      ))}
+                    </ul>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => loadAllData(true)}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-red-600 hover:bg-red-700 text-white font-semibold"
+                  >
+                    <RefreshCw className={`h-3 w-3 ${loading ? 'animate-spin' : ''}`} />
+                    Retry
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss data load errors"
+                    onClick={() => setLoadErrors([])}
+                    className="p-1 rounded hover:bg-red-200/50 dark:hover:bg-red-900/50"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
             {!isCurrentTabAllowed ? (
               <AccessDenied
                 user={currentUser}
@@ -332,7 +496,9 @@ export const App: React.FC = () => {
                     interviews={interviews}
                     joinings={joinings}
                     clients={clients}
-                    onRefresh={loadAllData}
+                    hrs={hrs}
+                    users={rbacUsers}
+                    onRefresh={() => loadAllData(true)}
                     onSelectCandidate={(id) => setSelectedCandidateId(id)}
                     onNavigate={handleNavigate}
                   />
@@ -345,12 +511,14 @@ export const App: React.FC = () => {
                     dropdowns={dropdowns}
                     clients={clients}
                     openings={openings}
+                    hrs={hrs}
+                    users={rbacUsers}
                     onSelectCandidate={(id) => setSelectedCandidateId(id)}
                     onOpenAddModal={() => {
                       setLineUpInitialData(undefined);
                       setIsAddModalOpen(true);
                     }}
-                    onRefresh={loadAllData}
+                    onRefresh={() => loadAllData(true)}
                     onCandidateUpdated={handleCandidateUpdated}
                   />
                 )}
@@ -358,17 +526,21 @@ export const App: React.FC = () => {
                 {activeTab === 'openings' && (
                   <OpeningsView
                     openings={openings}
+                    clients={clients}
                     currentUser={currentUser}
                     onLineUpCandidate={handleLineUpCandidate}
-                    onRefresh={loadAllData}
+                    onRefresh={() => loadAllData(true)}
                   />
                 )}
 
                 {activeTab === 'clients' && (
                   <ClientsView
                     clients={clients}
+                    openings={openings}
+                    candidates={candidates}
+                    joinings={joinings}
                     currentUser={currentUser}
-                    onRefresh={loadAllData}
+                    onRefresh={() => loadAllData(true)}
                   />
                 )}
 
@@ -378,7 +550,7 @@ export const App: React.FC = () => {
                     candidates={candidates}
                     currentUser={currentUser}
                     onSelectCandidate={(id) => setSelectedCandidateId(id)}
-                    onRefresh={loadAllData}
+                    onRefresh={() => loadAllData(true)}
                   />
                 )}
 
@@ -386,9 +558,11 @@ export const App: React.FC = () => {
                   <ReportsView
                     candidates={candidates}
                     clients={clients}
+                    openings={openings}
                     joinings={joinings}
                     interviews={interviews}
                     hrs={hrs}
+                    users={rbacUsers}
                     currentUser={currentUser}
                   />
                 )}
@@ -398,23 +572,26 @@ export const App: React.FC = () => {
                     leads={leads}
                     hrs={hrs}
                     currentUser={currentUser}
-                    onRefresh={loadAllData}
+                    onRefresh={() => loadAllData(true)}
                   />
                 )}
 
                 {activeTab === 'joinings' && (
                   <JoiningsBillingView
                     joinings={joinings}
+                    clients={clients}
                     currentUser={currentUser}
                     onSelectCandidate={(id) => setSelectedCandidateId(id)}
-                    onRefresh={loadAllData}
+                    onRefresh={() => loadAllData(true)}
                   />
                 )}
 
                 {activeTab === 'admin' && (
                   <AdminSettingsView
                     currentUser={currentUser}
-                    onRefresh={loadAllData}
+                    candidates={candidates}
+                    initialHrs={hrs}
+                    onRefresh={() => loadAllData(true)}
                   />
                 )}
 
@@ -450,7 +627,7 @@ export const App: React.FC = () => {
         clients={clients}
         openings={openings}
         initialData={lineUpInitialData}
-        onCandidateAdded={loadAllData}
+        onCandidateAdded={() => loadAllData(true)}
       />
 
       {/* Global Search Modal */}

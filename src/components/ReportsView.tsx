@@ -33,14 +33,26 @@ import {
   Cell,
   Legend
 } from 'recharts';
-import type { Candidate, Client, JoiningRecord, InterviewItem, HRRecord, User } from '../types';
+import type { Candidate, Client, Opening, JoiningRecord, InterviewItem, HRRecord, User } from '../types';
+import { formatINR } from '../utils/formatters';
+import {
+  isTestCandidate,
+  getActiveRecruiterNames,
+  buildNormalizedInterviews,
+  enrichJoiningRecord,
+  computeBillingSummary,
+  computeRecruiterScorecards,
+  computeClientLiveStats
+} from '../utils/crmMetrics';
 
 interface ReportsViewProps {
   candidates: Candidate[];
   clients: Client[];
+  openings?: Opening[];
   joinings: JoiningRecord[];
   interviews: InterviewItem[];
   hrs: HRRecord[];
+  users?: User[];
   currentUser: User;
 }
 
@@ -56,16 +68,23 @@ type ViewMode = 'visual' | 'table' | 'summary';
 export const ReportsView: React.FC<ReportsViewProps> = ({
   candidates = [],
   clients = [],
+  openings = [],
   joinings = [],
   interviews = [],
   hrs = [],
+  users = [],
   currentUser
 }) => {
-  const safeCandidates = candidates || [];
-  const safeClients = clients || [];
-  const safeJoinings = joinings || [];
-  const safeInterviews = interviews || [];
-  const safeHrs = hrs || [];
+  const safeCandidates = useMemo(
+    () => (candidates || []).filter((c) => c && !isTestCandidate(c)),
+    [candidates]
+  );
+  const safeClients = useMemo(() => clients || [], [clients]);
+  const safeOpenings = useMemo(() => openings || [], [openings]);
+  const safeJoinings = useMemo(() => joinings || [], [joinings]);
+  const safeInterviews = useMemo(() => interviews || [], [interviews]);
+  const safeHrs = useMemo(() => hrs || [], [hrs]);
+  const safeUsers = useMemo(() => users || [], [users]);
 
   const [activeReport, setActiveReport] = useState<ReportType>('interviews');
   const [viewMode, setViewMode] = useState<ViewMode>('visual');
@@ -84,11 +103,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const COLORS = ['#3b82f6', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4', '#ec4899', '#64748b'];
 
   // Filter HR / Client lists
-  const hrNames = useMemo(() => {
-    const set = new Set<string>();
-    safeCandidates.forEach((c) => { if (c && c['Assigned HR']) set.add(c['Assigned HR']); });
-    return Array.from(set).sort();
-  }, [safeCandidates]);
+  const hrNames = useMemo(
+    () => getActiveRecruiterNames(safeHrs, safeUsers, safeCandidates),
+    [safeHrs, safeUsers, safeCandidates]
+  );
 
   const clientNames = useMemo(() => {
     const set = new Set<string>();
@@ -103,8 +121,8 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     const filename = `NovaPulse_${activeReport}_report.csv`;
 
     if (activeReport === 'interviews') {
-      headers = ['Candidate ID', 'Candidate Name', 'Phone', 'Role', 'Client', 'Assigned HR', 'Interview Date', 'Status', 'Timeframe', 'Reschedule Count'];
-      rows = safeInterviews.map((i) => [
+      headers = ['Candidate ID', 'Candidate Name', 'Phone', 'Role', 'Client', 'Assigned HR', 'Interview Date', 'Status', 'Timeframe', 'Attempts'];
+      rows = interviewData.list.map((i) => [
         i.candidateId,
         `"${i.candidateName}"`,
         `"${i.mobile}"`,
@@ -114,56 +132,51 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         `"${i.interviewDate}"`,
         `"${i.interviewStatus}"`,
         `"${i.timeBucket}"`,
-        String(i.rescheduleCount || 1)
+        String(i.attemptCount || 1)
       ]);
     } else if (activeReport === 'joinings') {
-      headers = ['Candidate ID', 'Candidate Name', 'Client', 'Designation', 'Joining Date', 'Annual CTC', 'Fee Type', 'Fee Value', 'Invoice Amount', 'Invoice Status', 'Days Completed', 'Replacement Ends'];
-      rows = safeJoinings.map((j) => [
+      headers = ['Candidate ID', 'Candidate Name', 'Client', 'Designation', 'Joining Date', 'Annual CTC', 'Fee Model', 'Base Fee', 'GST (18%)', 'Total Invoice', 'Invoice Status', 'Days Completed', 'Replacement Status', 'Invoice Due Date'];
+      rows = joiningData.list.map((j) => [
         j.candidateId,
         `"${j.candidateName}"`,
         `"${j.clientName}"`,
         `"${j.designation}"`,
         `"${j.joiningDate}"`,
-        String(j.annualCtc),
-        `"${j.feeType}"`,
-        String(j.feeValue),
-        String(j.invoiceAmount),
-        `"${j.invoiceStatus}"`,
+        j.annualCtc ? String(j.annualCtc) : 'Not Set',
+        `"${j.invoice.feeModelLabel}"`,
+        String(j.invoice.baseFee),
+        String(j.invoice.gstAmount),
+        String(j.invoice.totalAmount),
+        `"${j.normalizedInvoiceStatus}"`,
         String(j.daysCompleted),
-        `"${j.replacementEnds}"`
+        `"${j.replacementBadgeLabel}"`,
+        `"${j.computedInvoiceDueDate}"`
       ]);
     } else if (activeReport === 'recruiters') {
       headers = ['Recruiter Name', 'Total Candidates', 'Connected', 'Interviews', 'Selected', 'Joined', 'Conversion %'];
-      rows = hrNames.map((name) => {
-        const hrCands = safeCandidates.filter((c) => c && c['Assigned HR'] === name);
-        const sourced = hrCands.length;
-        const joined = hrCands.filter((c) => c && c['Joining Status'] === 'Joined').length;
-        const selected = hrCands.filter((c) => c && c['Selection Status'] === 'Selected').length;
-        const conv = sourced ? Math.round((joined / sourced) * 100) : 0;
-        return [`"${name}"`, String(sourced), String(hrCands.filter((c) => c && c['Connect Status'] === 'Connect').length), String(hrCands.filter((c) => c && c['Interview Date']).length), String(selected), String(joined), `${conv}%`];
-      });
+      rows = recruiterData.map((r) => [
+        `"${r.name}"`,
+        String(r.totalSourced),
+        String(r.connected),
+        String(r.scheduled),
+        String(r.selected),
+        String(r.joined),
+        `${r.conversionRate}%`
+      ]);
     } else if (activeReport === 'clients') {
-      headers = ['Client Name', 'Industry', 'Lined Up', 'Selected', 'Joined', 'Fee Model', 'Invoice Terms'];
-      rows = safeClients.map((cl) => [
+      headers = ['Client Name', 'Industry', 'Active Openings', 'Lined Up', 'Selected', 'Joined', 'Conversion %'];
+      rows = clientData.map((cl) => [
         `"${cl.clientName}"`,
         `"${cl.industry}"`,
-        String(cl.linedUpCount || 0),
-        String(cl.selectedCount || 0),
-        String(cl.joinedCount || 0),
-        `"${cl.feeType}: ${cl.feeValue}"`,
-        `"${cl.invoiceAfterDays} days / ${cl.replacementPeriodDays}d repl."`
+        String(cl.activeOpenings),
+        String(cl.linedUp),
+        String(cl.selected),
+        String(cl.joined),
+        `${cl.conversionRate}%`
       ]);
     } else if (activeReport === 'dropoffs') {
       headers = ['Drop Reason (Sub-Disposition)', 'Count', 'Category'];
-      const reasons: Record<string, number> = {};
-      safeCandidates.forEach((c) => {
-        if (!c) return;
-        if (c['Calling Disposition'] === 'Not Interested' || c['Calling Disposition'] === 'Not Connected' || c['Interview Status'] === 'Drop After Lineup') {
-          const r = c['Sub-Disposition'] || c['Calling Disposition'] || 'Unknown';
-          reasons[r] = (reasons[r] || 0) + 1;
-        }
-      });
-      rows = Object.keys(reasons).map((r) => [`"${r}"`, String(reasons[r]), 'Calling / Interview Drop']);
+      rows = dropoffData.map((d) => [`"${d.reason}"`, String(d.count), 'Calling / Interview Drop']);
     }
 
     const csvContent = [headers.join(','), ...rows.map((r) => r.join(','))].join('\n');
@@ -177,9 +190,9 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     document.body.removeChild(link);
   };
 
-  // 1. INTERVIEWS DATA
+  // 1. INTERVIEWS DATA (joined with Candidates + unified overdue rule)
   const interviewData = useMemo(() => {
-    let list = interviews;
+    let list = buildNormalizedInterviews(safeInterviews, safeCandidates);
     if (filterHR) list = list.filter((i) => i.assignedHR === filterHR);
     if (filterClient) list = list.filter((i) => i.clientName === filterClient);
     if (search.trim()) {
@@ -191,89 +204,82 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       Today: list.filter((i) => i.timeBucket === 'Today').length,
       Tomorrow: list.filter((i) => i.timeBucket === 'Tomorrow').length,
       'This Week': list.filter((i) => i.timeBucket === 'This Week').length,
-      Overdue: list.filter((i) => i.timeBucket === 'Overdue').length,
+      Overdue: list.filter((i) => Boolean(i.isOverdue)).length,
       Upcoming: list.filter((i) => i.timeBucket === 'Upcoming').length,
       Past: list.filter((i) => i.timeBucket === 'Past').length
     };
 
-    const highRescheduleCount = list.filter((i) => (i.rescheduleCount || 1) >= 2).length;
+    const highRescheduleList = list.filter((i) => (i.attemptCount || 1) >= 2);
+    const highRescheduleCount = highRescheduleList.length;
+    const droppedHighReschedule = highRescheduleList.filter((i) => {
+      const st = String(i.interviewStatus || '').toLowerCase();
+      return st === 'drop after lineup' || st === 'no show';
+    }).length;
+    const highRescheduleDropRate = highRescheduleCount > 0
+      ? Math.round((droppedHighReschedule / highRescheduleCount) * 100)
+      : 0;
     const attendedCount = list.filter((i) => i.interviewStatus === 'Attended').length;
 
-    return { list, byBucket, highRescheduleCount, attendedCount };
-  }, [interviews, filterHR, filterClient, search]);
+    return { list, byBucket, highRescheduleCount, highRescheduleDropRate, attendedCount };
+  }, [safeInterviews, safeCandidates, filterHR, filterClient, search]);
 
-  // 2. JOININGS DATA
+  // 2. JOININGS DATA (shared enrichment + GST + replacement metrics)
   const joiningData = useMemo(() => {
-    let list = joinings;
+    let list = safeJoinings.map((j) => enrichJoiningRecord(j, safeClients));
     if (filterClient) list = list.filter((j) => j.clientName === filterClient);
     if (search.trim()) {
       const q = search.toLowerCase();
       list = list.filter((j) => j.candidateName?.toLowerCase().includes(q) || j.candidateId?.toLowerCase().includes(q));
     }
 
-    const totalRevenue = list.reduce((acc, j) => acc + (Number(j.invoiceAmount) || 0), 0);
-    const paidRevenue = list.filter((j) => j.invoiceStatus === 'Paid').reduce((acc, j) => acc + (Number(j.invoiceAmount) || 0), 0);
-    const pendingRevenue = list.filter((j) => j.invoiceStatus !== 'Paid').reduce((acc, j) => acc + (Number(j.invoiceAmount) || 0), 0);
-    const activeGuarantees = list.filter((j) => (j.replacementRemainingDays || 0) > 0 && j.employmentStatus === 'Active').length;
-    const dueSoon = list.filter((j) => j.invoiceDueSoon).length;
+    const summary = computeBillingSummary(list);
 
-    return { list, totalRevenue, paidRevenue, pendingRevenue, activeGuarantees, dueSoon };
-  }, [joinings, filterClient, search]);
+    return {
+      list,
+      totalRevenue: summary.totalInvoiced,
+      paidRevenue: summary.realizedPaid,
+      pendingRevenue: summary.invoicedPending,
+      notRaisedRevenue: summary.notRaised,
+      activeGuarantees: summary.activeGuarantees,
+      dueSoon: summary.dueSoonCount,
+      overdueCount: summary.overdueCount,
+      replacementOwedCount: summary.replacementOwedCount
+    };
+  }, [safeJoinings, safeClients, filterClient, search]);
 
-  // 3. RECRUITER DATA
+  // 3. RECRUITER DATA (shared active recruiter + scorecard selector)
   const recruiterData = useMemo(() => {
-    return hrNames.map((name) => {
-      const hrCands = candidates.filter((c) => c['Assigned HR'] === name);
-      const totalSourced = hrCands.length;
-      const connected = hrCands.filter((c) => c['Connect Status'] === 'Connect' || c['Calling Disposition'] || c['Interview Date']).length;
-      const scheduled = hrCands.filter((c) => c['Interview Date']).length;
-      const attended = hrCands.filter((c) => c['Interview Status'] === 'Attended').length;
-      const selected = hrCands.filter((c) => c['Selection Status'] === 'Selected').length;
-      const joined = hrCands.filter((c) => c['Joining Status'] === 'Joined').length;
-      const conversionRate = totalSourced ? Math.round((joined / totalSourced) * 100 * 10) / 10 : 0;
+    const cards = computeRecruiterScorecards(safeCandidates, safeHrs, safeUsers, 'All');
+    return filterHR ? cards.filter((r) => r.name === filterHR) : cards;
+  }, [safeCandidates, safeHrs, safeUsers, filterHR]);
 
-      return {
-        name,
-        totalSourced,
-        connected,
-        scheduled,
-        attended,
-        selected,
-        joined,
-        conversionRate
-      };
-    });
-  }, [hrNames, candidates]);
-
-  // 4. CLIENT CONVERSION DATA
+  // 4. CLIENT CONVERSION DATA (live stats matching ClientsView)
   const clientData = useMemo(() => {
-    return clients.map((cl) => {
-      const cands = candidates.filter((c) => c['Client Name'] === cl.clientName);
-      const total = cands.length;
-      const linedUp = cl.linedUpCount || 0;
-      const selected = cl.selectedCount || 0;
-      const joined = cl.joinedCount || 0;
-      const rate = linedUp ? Math.round((joined / linedUp) * 100) : 0;
+    const liveClients = computeClientLiveStats(safeClients, safeOpenings, safeCandidates, safeJoinings);
+    const filteredClients = filterClient
+      ? liveClients.filter((cl) => cl.clientName === filterClient)
+      : liveClients;
 
+    return filteredClients.map((cl) => {
+      const rate = cl.linedUpCount ? Math.round((cl.joinedCount / cl.linedUpCount) * 100) : 0;
       return {
         clientName: cl.clientName,
         industry: cl.industry,
         feeType: cl.feeType,
         feeValue: cl.feeValue,
-        activeOpenings: cl.activeOpeningsCount || 0,
-        totalCandidates: total,
-        linedUp,
-        selected,
-        joined,
+        activeOpenings: cl.activeOpeningsCount,
+        linedUp: cl.linedUpCount,
+        selected: cl.selectedCount,
+        joined: cl.joinedCount,
         conversionRate: rate
       };
     });
-  }, [clients, candidates]);
+  }, [safeClients, safeOpenings, safeCandidates, safeJoinings, filterClient]);
 
   // 5. DROP-OFFS DATA
   const dropoffData = useMemo(() => {
     const map: Record<string, number> = {};
-    candidates.forEach((c) => {
+    safeCandidates.forEach((c) => {
       const disp = c['Calling Disposition'] || '';
       const intStat = c['Interview Status'] || '';
       if (disp === 'Not Interested' || disp === 'Not Connected' || intStat === 'Drop After Lineup') {
@@ -283,7 +289,12 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     });
 
     return Object.keys(map).map((k) => ({ reason: k, count: map[k] })).sort((a, b) => b.count - a.count);
-  }, [candidates]);
+  }, [safeCandidates]);
+
+  const totalDropoffs = useMemo(
+    () => dropoffData.reduce((acc, d) => acc + d.count, 0),
+    [dropoffData]
+  );
 
   return (
     <div className="space-y-6">
@@ -292,7 +303,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         <div>
           <h1 className="text-xl font-bold text-foreground flex items-center gap-2">
             <BarChart3 className="h-5 w-5 text-primary" />
-            NovaPulse Intelligence & Reporting Center
+            Intelligence & Reporting Center
           </h1>
           <p className="text-xs text-muted-foreground">
             Multi-perspective analytical reports with visual dashboards, summary cards & exportable data
@@ -470,23 +481,30 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                   <Calendar className="h-4 w-4 text-primary" /> Interview Schedule Distribution
                 </h3>
                 <div className="h-64 w-full">
-                  <ResponsiveContainer width="100%" height="100%">
-                    <BarChart
-                      data={[
-                        { name: 'Today', count: interviewData.byBucket.Today },
-                        { name: 'Tomorrow', count: interviewData.byBucket.Tomorrow },
-                        { name: 'This Week', count: interviewData.byBucket['This Week'] },
-                        { name: 'Overdue', count: interviewData.byBucket.Overdue },
-                        { name: 'Upcoming', count: interviewData.byBucket.Upcoming }
-                      ]}
-                      margin={{ top: 10, right: 10, left: -20, bottom: 0 }}
-                    >
-                      <XAxis dataKey="name" stroke="#888888" fontSize={11} tickLine={false} />
-                      <YAxis stroke="#888888" fontSize={11} tickLine={false} />
-                      <Tooltip />
-                      <Bar dataKey="count" fill="#3b82f6" radius={[6, 6, 0, 0]} />
-                    </BarChart>
-                  </ResponsiveContainer>
+                  {interviewData.list.length === 0 ? (
+                    <div className="h-full flex items-center justify-center text-xs text-muted-foreground">
+                      No interviews match the current filters.
+                    </div>
+                  ) : (
+                    <ResponsiveContainer width="100%" height="100%">
+                      <BarChart
+                        data={[
+                          { name: 'Today', count: interviewData.byBucket.Today },
+                          { name: 'Tomorrow', count: interviewData.byBucket.Tomorrow },
+                          { name: 'This Week', count: interviewData.byBucket['This Week'] },
+                          { name: 'Overdue', count: interviewData.byBucket.Overdue },
+                          { name: 'Upcoming', count: interviewData.byBucket.Upcoming },
+                          { name: 'Past', count: interviewData.byBucket.Past }
+                        ]}
+                        margin={{ top: 10, right: 10, left: -20, bottom: 0 }}
+                      >
+                        <XAxis dataKey="name" stroke="#888888" fontSize={11} tickLine={false} />
+                        <YAxis stroke="#888888" fontSize={11} tickLine={false} allowDecimals={false} />
+                        <Tooltip />
+                        <Bar dataKey="count" fill="#3b82f6" radius={[6, 6, 0, 0]} />
+                      </BarChart>
+                    </ResponsiveContainer>
+                  )}
                 </div>
               </div>
 
@@ -496,18 +514,20 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                     <RotateCcw className="h-4 w-4 text-amber-500" /> Reschedule & Attendance Velocity
                   </h3>
                   <p className="text-xs text-muted-foreground mt-1">
-                    Candidates rescheduled multiple times have a 68% drop rate. Track them to reduce drop-after-lineup.
+                    {interviewData.highRescheduleCount > 0
+                      ? `${interviewData.highRescheduleCount} candidate(s) rescheduled ≥ 2 times (${interviewData.highRescheduleDropRate}% observed drop/no-show rate).`
+                      : 'No repeated interview reschedules detected in the current view.'}
                   </p>
 
                   <div className="mt-5 space-y-3">
-                    {interviewData.list.filter((i) => (i.rescheduleCount || 1) >= 2).map((item) => (
+                    {interviewData.list.filter((i) => (i.attemptCount || 1) >= 2).map((item) => (
                       <div key={item.candidateId} className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs flex items-center justify-between">
                         <div>
                           <div className="font-bold text-foreground">{item.candidateName}</div>
                           <div className="text-[11px] text-muted-foreground">{item.clientName} • {item.designation}</div>
                         </div>
                         <span className="font-bold px-2 py-1 rounded bg-amber-200 dark:bg-amber-900 text-amber-900 dark:text-amber-100 text-[10px]">
-                          {item.rescheduleCount} Attempts
+                          {item.attemptCount} Attempts
                         </span>
                       </div>
                     ))}
@@ -592,21 +612,30 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
         <div className="space-y-4">
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="p-4 rounded-2xl bg-card border border-border shadow-sm">
-              <span className="text-xs font-semibold text-muted-foreground">Total Invoiced Amount</span>
-              <div className="text-2xl font-bold text-foreground mt-1">₹ {joiningData.totalRevenue.toLocaleString('en-IN')}</div>
-              <div className="text-[10px] text-muted-foreground">{joiningData.list.length} successful placements</div>
+              <span className="text-xs font-semibold text-muted-foreground">Total Invoiced + Pipeline (incl. 18% GST)</span>
+              <div className="text-2xl font-bold text-foreground mt-1">{formatINR(joiningData.totalRevenue)}</div>
+              <div className="text-[10px] text-muted-foreground">
+                {joiningData.list.length} placements • Realized: {formatINR(joiningData.paidRevenue)}
+              </div>
             </div>
 
             <div className="p-4 rounded-2xl bg-card border border-border shadow-sm">
-              <span className="text-xs font-semibold text-muted-foreground">Pending Collection</span>
-              <div className="text-2xl font-bold text-amber-600 dark:text-amber-400 mt-1">₹ {joiningData.pendingRevenue.toLocaleString('en-IN')}</div>
-              <div className="text-[10px] text-muted-foreground">Awaiting client payment</div>
+              <span className="text-xs font-semibold text-muted-foreground">Invoiced & Pending Collection</span>
+              <div className="text-2xl font-bold text-amber-600 dark:text-amber-400 mt-1">{formatINR(joiningData.pendingRevenue)}</div>
+              <div className="text-[10px] text-muted-foreground">
+                {joiningData.overdueCount > 0 ? `${joiningData.overdueCount} overdue • ` : ''}
+                {joiningData.notRaisedRevenue > 0 ? `${formatINR(joiningData.notRaisedRevenue)} not raised` : 'Awaiting client payment'}
+              </div>
             </div>
 
             <div className="p-4 rounded-2xl bg-card border border-border shadow-sm">
               <span className="text-xs font-semibold text-muted-foreground">Active Guarantees</span>
               <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 mt-1">{joiningData.activeGuarantees}</div>
-              <div className="text-[10px] text-muted-foreground">Under replacement warranty</div>
+              <div className="text-[10px] text-muted-foreground">
+                {joiningData.replacementOwedCount > 0
+                  ? `${joiningData.replacementOwedCount} replacement owed`
+                  : 'Under replacement warranty'}
+              </div>
             </div>
 
             <div className="p-4 rounded-2xl bg-card border border-border shadow-sm">
@@ -623,37 +652,64 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
                 <table className="w-full text-left text-xs border-collapse">
                   <thead className="bg-muted/50 border-b border-border font-semibold text-muted-foreground uppercase text-[10px]">
                     <tr>
-                      <th className="p-3">Candidate</th>
-                      <th className="p-3">Client</th>
-                      <th className="p-3">Joining Date</th>
-                      <th className="p-3">Annual CTC</th>
-                      <th className="p-3">Fee Model</th>
-                      <th className="p-3">Invoice Amount</th>
-                      <th className="p-3">Days Completed</th>
-                      <th className="p-3">Replacement Ends</th>
-                      <th className="p-3">Status</th>
+                      <th className="p-3 sticky left-0 z-10 bg-muted/95 whitespace-nowrap">Candidate</th>
+                      <th className="p-3 whitespace-nowrap">Client</th>
+                      <th className="p-3 whitespace-nowrap">Joining Date</th>
+                      <th className="p-3 whitespace-nowrap">Annual CTC</th>
+                      <th className="p-3 whitespace-nowrap">Fee Model</th>
+                      <th className="p-3 whitespace-nowrap">Invoice (incl. GST)</th>
+                      <th className="p-3 whitespace-nowrap">Days Completed</th>
+                      <th className="p-3 whitespace-nowrap">Replacement</th>
+                      <th className="p-3 whitespace-nowrap">Invoice Due</th>
+                      <th className="p-3 whitespace-nowrap">Status</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-border">
                     {joiningData.list.map((j) => (
                       <tr key={j.candidateId} className="hover:bg-muted/40">
-                        <td className="p-3 font-semibold text-foreground">
+                        <td className="p-3 sticky left-0 z-10 bg-card font-semibold text-foreground whitespace-nowrap">
                           {j.candidateName}
                           <div className="text-[10px] font-mono text-muted-foreground">{j.candidateId}</div>
                         </td>
-                        <td className="p-3 text-foreground">{j.clientName}</td>
-                        <td className="p-3 font-mono text-muted-foreground">{j.joiningDate}</td>
-                        <td className="p-3 font-mono font-semibold">₹ {Number(j.annualCtc).toLocaleString('en-IN')}</td>
-                        <td className="p-3 text-muted-foreground">{j.feeType} ({j.feeValue})</td>
-                        <td className="p-3 font-mono font-bold text-foreground">₹ {Number(j.invoiceAmount).toLocaleString('en-IN')}</td>
-                        <td className="p-3 font-bold">{j.daysCompleted} days</td>
-                        <td className="p-3 text-muted-foreground">{j.replacementEnds} ({j.replacementRemainingDays}d left)</td>
-                        <td className="p-3">
+                        <td className="p-3 text-foreground whitespace-nowrap">{j.clientName}</td>
+                        <td className="p-3 font-mono text-muted-foreground whitespace-nowrap">{j.joiningDate}</td>
+                        <td className="p-3 font-mono font-semibold whitespace-nowrap">
+                          {Number(j.annualCtc) > 0 ? formatINR(j.annualCtc) : 'CTC not set'}
+                        </td>
+                        <td className="p-3 text-muted-foreground whitespace-nowrap">{j.invoice.feeModelLabel}</td>
+                        <td className="p-3 font-mono whitespace-nowrap">
+                          <div className="font-bold text-foreground">{j.invoice.displayTotal}</div>
+                          {j.invoice.hasFee && (
+                            <div className="text-[10px] text-muted-foreground font-sans">
+                              {formatINR(j.invoice.baseFee)} + 18% GST
+                            </div>
+                          )}
+                        </td>
+                        <td className="p-3 font-bold whitespace-nowrap">{j.daysCompleted} days</td>
+                        <td className="p-3 whitespace-nowrap">
+                          <div className="font-mono text-muted-foreground">{j.replacementEndStr || '-'}</div>
+                          <span className={`inline-block mt-0.5 px-2 py-0.5 rounded text-[10px] font-semibold ${j.replacementBadgeClass}`}>
+                            {j.replacementBadgeLabel}
+                          </span>
+                        </td>
+                        <td className="p-3 font-mono whitespace-nowrap">
+                          <div className={j.isInvoiceOverdue ? 'text-red-600 dark:text-red-400 font-bold' : 'text-muted-foreground'}>
+                            {j.computedInvoiceDueDate}
+                          </div>
+                          {j.isInvoiceOverdue && (
+                            <span className="inline-block mt-0.5 px-1.5 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300 text-[10px] font-bold">
+                              Overdue
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-3 whitespace-nowrap">
                           <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                            j.invoiceStatus === 'Paid' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' :
+                            j.normalizedInvoiceStatus === 'Paid' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300' :
+                            j.normalizedInvoiceStatus === 'Overdue' ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300' :
+                            j.normalizedInvoiceStatus === 'Invoiced' ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300' :
                             'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200'
                           }`}>
-                            {j.invoiceStatus || 'Pending'}
+                            {j.normalizedInvoiceStatus}
                           </span>
                         </td>
                       </tr>
@@ -666,26 +722,48 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
               {joiningData.list.map((j) => (
                 <div key={j.candidateId} className="p-5 rounded-2xl bg-card border border-border shadow-sm space-y-3">
-                  <div className="flex items-start justify-between">
+                  <div className="flex items-start justify-between gap-2">
                     <div>
                       <h4 className="font-bold text-base text-foreground">{j.candidateName}</h4>
                       <div className="text-xs text-muted-foreground">{j.designation} at <strong>{j.clientName}</strong></div>
                     </div>
-                    <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
-                      ₹ {Number(j.invoiceAmount).toLocaleString('en-IN')}
-                    </span>
+                    <div className="text-right shrink-0">
+                      <span className="text-xs font-bold px-2.5 py-1 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                        {j.invoice.displayTotal}
+                      </span>
+                      {j.invoice.hasFee && (
+                        <div className="text-[10px] text-muted-foreground mt-1">
+                          Base {formatINR(j.invoice.baseFee)} + GST {formatINR(j.invoice.gstAmount)}
+                        </div>
+                      )}
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-2 gap-2 text-xs bg-muted/20 p-3 rounded-xl border border-border/50">
                     <div>Joining Date: <strong>{j.joiningDate}</strong></div>
                     <div>Days Active: <strong>{j.daysCompleted} days</strong></div>
-                    <div>Invoice Due: <strong>{j.invoiceDueDate}</strong></div>
-                    <div>Replacement: <strong>{j.replacementRemainingDays} days left</strong></div>
+                    <div>
+                      Invoice Due:{' '}
+                      <strong className={j.isInvoiceOverdue ? 'text-red-600 dark:text-red-400' : ''}>
+                        {j.computedInvoiceDueDate}
+                      </strong>
+                      {j.isInvoiceOverdue && (
+                        <span className="ml-1.5 px-1.5 py-0.5 rounded bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300 text-[10px] font-bold">
+                          Overdue
+                        </span>
+                      )}
+                    </div>
+                    <div>
+                      Replacement:{' '}
+                      <strong className={j.replacementOwed ? 'text-red-600 dark:text-red-400' : ''}>
+                        {j.replacementEndStr} ({j.replacementBadgeLabel})
+                      </strong>
+                    </div>
                   </div>
 
                   <div className="flex items-center justify-between text-xs pt-2 border-t border-border">
                     <span className="text-muted-foreground">Invoice No: {j.invoiceNo || 'Draft'}</span>
-                    <span className="font-semibold text-primary">{j.invoiceStatus}</span>
+                    <span className="font-semibold text-primary">{j.normalizedInvoiceStatus}</span>
                   </div>
                 </div>
               ))}
@@ -817,17 +895,30 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
               <div>
                 <h3 className="font-bold text-sm text-foreground">Operational Insights</h3>
                 <p className="text-xs text-muted-foreground mt-1">
-                  Root-cause analysis based on recruiters' logged Sub-Disposition selections:
+                  Live summary from {totalDropoffs} logged drop/rejection records across Sub-Disposition &amp; Interview outcomes:
                 </p>
-                <ul className="mt-3 space-y-2 text-xs text-muted-foreground list-disc list-inside">
-                  <li><strong>Salary Expectation Gap:</strong> Primary reason candidates decline client offers after attending interview rounds.</li>
-                  <li><strong>Location & Commute Issues:</strong> Common when candidate area is &gt; 15km from office/interview address.</li>
-                  <li><strong>Drop After Lineup:</strong> Occurs when candidates are lined up without direct WhatsApp/phone pre-qualification on timings.</li>
-                </ul>
+                {dropoffData.length === 0 ? (
+                  <p className="mt-3 text-xs text-muted-foreground">
+                    No drop-off or not-interested Sub-Dispositions recorded yet.
+                  </p>
+                ) : (
+                  <ul className="mt-3 space-y-2 text-xs text-muted-foreground list-disc list-inside">
+                    {dropoffData.slice(0, 4).map((d) => {
+                      const share = totalDropoffs > 0 ? Math.round((d.count / totalDropoffs) * 100) : 0;
+                      return (
+                        <li key={d.reason}>
+                          <strong className="text-foreground">{d.reason}:</strong> {d.count} candidate{d.count === 1 ? '' : 's'} ({share}% of recorded drops)
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
               </div>
 
               <div className="p-3 rounded-xl bg-primary/10 text-primary text-xs font-medium">
-                Recommendation: Pre-align client salary slabs and verify candidate commute distance before confirming interview date.
+                {dropoffData.length > 0
+                  ? `Top focus area: "${dropoffData[0].reason}" (${dropoffData[0].count} candidates) — address during screening before lineup confirmation.`
+                  : 'Log Sub-Dispositions during calling to populate live root-cause insights.'}
               </div>
             </div>
           </div>

@@ -94,6 +94,8 @@ export interface Candidate {
   'Duplicate Of': string;
   'Record Status': string;
   'Industry': string;
+  clientId?: string;
+  isTest?: boolean;
   [key: string]: any;
 }
 
@@ -104,6 +106,7 @@ export interface Opening {
   'Posted On': string;
   'Position / Role': string;
   'Client Name': string;
+  clientId?: string;
   'Job Location (City)': string;
   'Office / Interview Address': string;
   'Skills Required': string;

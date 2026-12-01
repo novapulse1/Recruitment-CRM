@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   Briefcase,
   Building2,
@@ -15,9 +15,10 @@ import {
   CheckCircle2,
   Download
 } from 'lucide-react';
-import type { Opening, User } from '../types';
+import type { Client, Opening, User } from '../types';
 import { api } from '../services/api';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
+import { normalizeClientRecord } from '../utils/crmMetrics';
 
 const OPENING_CSV_COLUMNS: CSVColumn<Opening>[] = [
   { key: 'Opening ID', label: 'Opening ID', format: 'text' },
@@ -75,6 +76,7 @@ export function normalizeOpening(raw: any): Opening {
 
 interface OpeningsViewProps {
   openings: Opening[];
+  clients?: Client[];
   currentUser: User;
   onLineUpCandidate: (opening: Opening) => void;
   onRefresh: () => void;
@@ -82,6 +84,7 @@ interface OpeningsViewProps {
 
 export const OpeningsView: React.FC<OpeningsViewProps> = ({
   openings = [],
+  clients = [],
   currentUser,
   onLineUpCandidate,
   onRefresh
@@ -93,9 +96,23 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [editFormData, setEditFormData] = useState<Partial<Opening>>({});
 
+  useEffect(() => {
+    if (!selectedOpening && !isEditModalOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (isEditModalOpen) setIsEditModalOpen(false);
+        else if (selectedOpening) setSelectedOpening(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedOpening, isEditModalOpen]);
+
   const isAdmin = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN';
 
+  const normalizedClients = (clients || []).map(normalizeClientRecord);
   const normalizedOpenings = (openings || []).map(normalizeOpening);
+  const openCount = normalizedOpenings.filter((o) => String(o.Status || '').toLowerCase() === 'open').length;
 
   const filtered = normalizedOpenings.filter((op) => {
     if (filterStatus && String(op['Status']).toLowerCase() !== filterStatus.toLowerCase()) return false;
@@ -171,7 +188,7 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
             Active Job Openings
           </h1>
           <p className="text-xs text-muted-foreground">
-            {filtered.length} active mandate{filtered.length === 1 ? '' : 's'} across clients
+            {openCount} open mandate{openCount === 1 ? '' : 's'} ({normalizedOpenings.length} total across clients • {filtered.length} shown)
           </p>
         </div>
 
@@ -209,12 +226,14 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
         </div>
 
         <select
+          aria-label="Filter openings by status"
           value={filterStatus}
           onChange={(e) => setFilterStatus(e.target.value)}
           className="px-3 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
         >
           <option value="">All Statuses</option>
           <option value="Open">Open Only</option>
+          <option value="Hold">On Hold</option>
           <option value="Closed">Closed</option>
         </select>
       </div>
@@ -292,9 +311,11 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
               <div className="flex items-center gap-2">
                 {isAdmin && (
                   <button
+                    type="button"
                     onClick={() => handleOpenEdit(op)}
                     className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground"
                     title="Edit Opening"
+                    aria-label={`Edit opening ${op['Opening ID']} ${op['Position / Role']}`}
                   >
                     <Edit2 className="h-3.5 w-3.5" />
                   </button>
@@ -316,32 +337,46 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
 
       {/* Opening Details Modal */}
       {selectedOpening && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-xl bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4 max-h-[85vh] overflow-y-auto">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="opening-details-title"
+          onClick={() => setSelectedOpening(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xl bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4 max-h-[85vh] overflow-y-auto"
+          >
             <div className="flex items-start justify-between">
               <div>
                 <span className="text-xs font-mono text-muted-foreground font-semibold">
                   {selectedOpening['Opening ID']}
                 </span>
-                <h2 className="text-lg font-bold text-foreground mt-1">
+                <h2 id="opening-details-title" className="text-lg font-bold text-foreground mt-1">
                   {selectedOpening['Position / Role']}
                 </h2>
-                <div className="text-sm font-semibold text-primary">{selectedOpening['Client Name']}</div>
+                <div className="text-sm font-semibold text-primary">{selectedOpening['Client Name'] || '—'}</div>
               </div>
-              <button onClick={() => setSelectedOpening(null)} className="p-1 rounded-lg text-muted-foreground hover:bg-muted">
+              <button
+                type="button"
+                aria-label="Close opening details"
+                onClick={() => setSelectedOpening(null)}
+                className="p-1 rounded-lg text-muted-foreground hover:bg-muted"
+              >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
             <div className="grid grid-cols-2 gap-3 text-xs bg-muted/20 p-4 rounded-xl border border-border">
-              <div><strong>Location:</strong> {selectedOpening['Job Location (City)']}</div>
-              <div><strong>Salary:</strong> {selectedOpening['Salary Slab (₹ / month)']}</div>
-              <div><strong>Experience:</strong> {selectedOpening['Experience Required']}</div>
-              <div><strong>Qualification:</strong> {selectedOpening['Qualification']}</div>
-              <div><strong>Timings:</strong> {selectedOpening['Shift / Timings']}</div>
-              <div><strong>Working Days:</strong> {selectedOpening['Working Days']}</div>
-              <div><strong>Vacancies:</strong> {selectedOpening['No. of Vacancies']}</div>
-              <div><strong>Process:</strong> {selectedOpening['Interview Mode / Process']}</div>
+              <div><strong>Location:</strong> {selectedOpening['Job Location (City)'] || '—'}</div>
+              <div><strong>Salary:</strong> {selectedOpening['Salary Slab (₹ / month)'] || '—'}</div>
+              <div><strong>Experience:</strong> {selectedOpening['Experience Required'] || '—'}</div>
+              <div><strong>Qualification:</strong> {selectedOpening['Qualification'] || '—'}</div>
+              <div><strong>Timings:</strong> {selectedOpening['Shift / Timings'] || '—'}</div>
+              <div><strong>Working Days:</strong> {selectedOpening['Working Days'] || '—'}</div>
+              <div><strong>Vacancies:</strong> {selectedOpening['No. of Vacancies'] ?? '—'}</div>
+              <div><strong>Process:</strong> {selectedOpening['Interview Mode / Process'] || '—'}</div>
             </div>
 
             {selectedOpening['Office / Interview Address'] && (
@@ -364,12 +399,14 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
 
             <div className="pt-4 border-t border-border flex justify-end gap-3">
               <button
+                type="button"
                 onClick={() => setSelectedOpening(null)}
                 className="px-4 py-2 rounded-lg border border-border text-xs font-semibold hover:bg-muted"
               >
                 Close
               </button>
               <button
+                type="button"
                 onClick={() => {
                   const op = selectedOpening;
                   setSelectedOpening(null);
@@ -386,22 +423,37 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
 
       {/* Admin Add/Edit Opening Modal */}
       {isEditModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-xl bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="opening-edit-title"
+          onClick={() => setIsEditModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+          >
             <div className="flex items-center justify-between border-b border-border pb-3">
-              <h2 className="text-base font-bold text-foreground">
+              <h2 id="opening-edit-title" className="text-base font-bold text-foreground">
                 {editFormData['Opening ID'] ? `Edit Opening (${editFormData['Opening ID']})` : 'New Opening'}
               </h2>
-              <button onClick={() => setIsEditModalOpen(false)} className="p-1 rounded-lg text-muted-foreground hover:bg-muted">
+              <button
+                type="button"
+                aria-label="Close edit opening modal"
+                onClick={() => setIsEditModalOpen(false)}
+                className="p-1 rounded-lg text-muted-foreground hover:bg-muted"
+              >
                 <X className="h-5 w-5" />
               </button>
             </div>
 
             <form onSubmit={handleSaveOpening} className="space-y-4 text-xs">
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="font-semibold block mb-1">Role / Position *</label>
+                  <label htmlFor="op-role" className="font-semibold block mb-1">Role / Position *</label>
                   <input
+                    id="op-role"
                     type="text"
                     required
                     value={editFormData['Position / Role'] || ''}
@@ -410,18 +462,57 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">Client Name *</label>
-                  <input
-                    type="text"
-                    required
-                    value={editFormData['Client Name'] || ''}
-                    onChange={(e) => setEditFormData({ ...editFormData, 'Client Name': e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
-                  />
+                  <label htmlFor="op-client" className="font-semibold block mb-1">Client *</label>
+                  {normalizedClients.length > 0 ? (
+                    <select
+                      id="op-client"
+                      required
+                      value={editFormData.clientId || editFormData['Client Name'] || ''}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        const match = normalizedClients.find(
+                          (c) => c.clientId === val || c.clientName === val
+                        );
+                        setEditFormData({
+                          ...editFormData,
+                          clientId: match?.clientId || '',
+                          'Client Name': match?.clientName || val
+                        });
+                      }}
+                      className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
+                    >
+                      <option value="">Select Client from Master...</option>
+                      {normalizedClients.map((c) => (
+                        <option key={c.clientId || c.clientName} value={c.clientId || c.clientName}>
+                          {c.clientName} {c.clientId ? `(${c.clientId})` : ''}
+                        </option>
+                      ))}
+                      {editFormData['Client Name'] &&
+                        !normalizedClients.some(
+                          (c) =>
+                            c.clientId === editFormData.clientId ||
+                            c.clientName.toLowerCase() === String(editFormData['Client Name']).toLowerCase()
+                        ) && (
+                          <option value={editFormData['Client Name']}>
+                            {editFormData['Client Name']} (Unlinked Legacy)
+                          </option>
+                        )}
+                    </select>
+                  ) : (
+                    <input
+                      id="op-client"
+                      type="text"
+                      required
+                      value={editFormData['Client Name'] || ''}
+                      onChange={(e) => setEditFormData({ ...editFormData, 'Client Name': e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
+                    />
+                  )}
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">Location (City)</label>
+                  <label htmlFor="op-city" className="font-semibold block mb-1">Location (City)</label>
                   <input
+                    id="op-city"
                     type="text"
                     value={editFormData['Job Location (City)'] || ''}
                     onChange={(e) => setEditFormData({ ...editFormData, 'Job Location (City)': e.target.value })}
@@ -429,8 +520,9 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">Salary Slab (₹ / month)</label>
+                  <label htmlFor="op-salary" className="font-semibold block mb-1">Salary Slab (₹ / month)</label>
                   <input
+                    id="op-salary"
                     type="text"
                     value={editFormData['Salary Slab (₹ / month)'] || ''}
                     onChange={(e) => setEditFormData({ ...editFormData, 'Salary Slab (₹ / month)': e.target.value })}
@@ -438,31 +530,92 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">Status</label>
-                  <select
-                    value={editFormData['Status'] || 'Open'}
-                    onChange={(e) => setEditFormData({ ...editFormData, Status: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
-                  >
-                    <option value="Open">Open</option>
-                    <option value="Closed">Closed</option>
-                    <option value="Hold">Hold</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="font-semibold block mb-1">No. of Vacancies</label>
+                  <label htmlFor="op-exp" className="font-semibold block mb-1">Experience Required</label>
                   <input
-                    type="number"
-                    value={editFormData['No. of Vacancies'] || '1'}
-                    onChange={(e) => setEditFormData({ ...editFormData, 'No. of Vacancies': e.target.value })}
+                    id="op-exp"
+                    type="text"
+                    placeholder="e.g. 1–3 years"
+                    value={editFormData['Experience Required'] || ''}
+                    onChange={(e) => setEditFormData({ ...editFormData, 'Experience Required': e.target.value })}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
                   />
+                </div>
+                <div>
+                  <label htmlFor="op-qual" className="font-semibold block mb-1">Qualification</label>
+                  <input
+                    id="op-qual"
+                    type="text"
+                    placeholder="e.g. Graduate / 12th Pass"
+                    value={editFormData['Qualification'] || ''}
+                    onChange={(e) => setEditFormData({ ...editFormData, Qualification: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="op-timings" className="font-semibold block mb-1">Shift / Timings</label>
+                  <input
+                    id="op-timings"
+                    type="text"
+                    placeholder="e.g. 9:30 AM – 6:30 PM"
+                    value={editFormData['Shift / Timings'] || ''}
+                    onChange={(e) => setEditFormData({ ...editFormData, 'Shift / Timings': e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="op-days" className="font-semibold block mb-1">Working Days</label>
+                  <input
+                    id="op-days"
+                    type="text"
+                    placeholder="e.g. Mon–Sat"
+                    value={editFormData['Working Days'] || ''}
+                    onChange={(e) => setEditFormData({ ...editFormData, 'Working Days': e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="op-process" className="font-semibold block mb-1">Interview Mode / Process</label>
+                  <input
+                    id="op-process"
+                    type="text"
+                    placeholder="e.g. Face to Face / Telephonic + F2F"
+                    value={editFormData['Interview Mode / Process'] || ''}
+                    onChange={(e) => setEditFormData({ ...editFormData, 'Interview Mode / Process': e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <div>
+                    <label htmlFor="op-status" className="font-semibold block mb-1">Status</label>
+                    <select
+                      id="op-status"
+                      value={editFormData['Status'] || 'Open'}
+                      onChange={(e) => setEditFormData({ ...editFormData, Status: e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
+                    >
+                      <option value="Open">Open</option>
+                      <option value="Hold">Hold</option>
+                      <option value="Closed">Closed</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label htmlFor="op-vacancies" className="font-semibold block mb-1">Vacancies</label>
+                    <input
+                      id="op-vacancies"
+                      type="number"
+                      min={1}
+                      value={editFormData['No. of Vacancies'] || '1'}
+                      onChange={(e) => setEditFormData({ ...editFormData, 'No. of Vacancies': e.target.value })}
+                      className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
+                    />
+                  </div>
                 </div>
               </div>
 
               <div>
-                <label className="font-semibold block mb-1">Office / Interview Address</label>
+                <label htmlFor="op-address" className="font-semibold block mb-1">Office / Interview Address</label>
                 <textarea
+                  id="op-address"
                   rows={2}
                   value={editFormData['Office / Interview Address'] || ''}
                   onChange={(e) => setEditFormData({ ...editFormData, 'Office / Interview Address': e.target.value })}
@@ -471,8 +624,9 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
               </div>
 
               <div>
-                <label className="font-semibold block mb-1">Skills Required</label>
+                <label htmlFor="op-skills" className="font-semibold block mb-1">Skills Required</label>
                 <textarea
+                  id="op-skills"
                   rows={2}
                   value={editFormData['Skills Required'] || ''}
                   onChange={(e) => setEditFormData({ ...editFormData, 'Skills Required': e.target.value })}

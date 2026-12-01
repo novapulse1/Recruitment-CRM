@@ -15,17 +15,23 @@ import {
   AlertTriangle,
   Database
 } from 'lucide-react';
-import type { HRRecord, DropdownOption, User } from '../types';
+import type { Candidate, HRRecord, DropdownOption, User } from '../types';
 import { api } from '../services/api';
 import { firebaseConfig } from '../services/firebase';
+import { formatDateTimeIST } from '../utils/formatters';
+import { deduplicateHRRecords } from '../utils/crmMetrics';
 
 interface AdminSettingsViewProps {
   currentUser: User;
+  candidates?: Candidate[];
+  initialHrs?: HRRecord[];
   onRefresh: () => void;
 }
 
 export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   currentUser,
+  candidates = [],
+  initialHrs = [],
   onRefresh
 }) => {
   const [activeSection, setActiveSection] = useState<'hrs' | 'dropdowns' | 'logs' | 'connection'>('hrs');
@@ -51,15 +57,30 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     loadSectionData();
   }, [activeSection, selectedLogType]);
 
+  useEffect(() => {
+    if (!isAddHROpen && !isAddOptionOpen) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setIsAddHROpen(false);
+        setIsAddOptionOpen(false);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [isAddHROpen, isAddOptionOpen]);
+
   const loadSectionData = async () => {
     setLoading(true);
     try {
       if (activeSection === 'hrs') {
         const res = await api.getHRs();
-        setHrs(res.hrs || []);
+        const rawHrs = (res.hrs && res.hrs.length > 0 ? res.hrs : initialHrs) || [];
+        setHrs(deduplicateHRRecords(rawHrs, candidates));
       } else if (activeSection === 'dropdowns') {
         const res = await api.getDropdowns();
-        setDropdowns(res.all || []);
+        const grouped = res.dropdowns || {};
+        const flat = res.all && res.all.length > 0 ? res.all : Object.values(grouped).flat();
+        setDropdowns(flat);
       } else if (activeSection === 'logs') {
         const res = await api.getLogs(selectedLogType, 50);
         setLogs(res.logs || []);
@@ -181,18 +202,18 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             </button>
           </div>
 
-          <div className="rounded-xl border border-border bg-card shadow-sm overflow-hidden">
+          <div className="rounded-xl border border-border bg-card shadow-sm overflow-x-auto">
             <table className="w-full text-left text-xs border-collapse">
               <thead className="bg-muted/50 border-b border-border font-semibold text-muted-foreground text-[10px] uppercase">
                 <tr>
-                  <th className="p-3">HR ID</th>
-                  <th className="p-3">Recruiter Name</th>
-                  <th className="p-3">Email Address</th>
-                  <th className="p-3">Status</th>
-                  <th className="p-3">Assigned Candidates</th>
-                  <th className="p-3">Sync Mode</th>
-                  <th className="p-3">Registration Date</th>
-                  <th className="p-3 text-right">Action</th>
+                  <th className="p-3 sticky left-0 z-10 bg-muted/95 whitespace-nowrap">HR ID</th>
+                  <th className="p-3 whitespace-nowrap">Recruiter Name</th>
+                  <th className="p-3 whitespace-nowrap">Email Address</th>
+                  <th className="p-3 whitespace-nowrap">Status</th>
+                  <th className="p-3 whitespace-nowrap">Assigned Candidates</th>
+                  <th className="p-3 whitespace-nowrap">Sync Mode</th>
+                  <th className="p-3 whitespace-nowrap">Registration Date</th>
+                  <th className="p-3 whitespace-nowrap text-right">Action</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
@@ -205,10 +226,10 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 ) : (
                   hrs.map((hr) => (
                     <tr key={hr['HR ID']} className="hover:bg-muted/40">
-                    <td className="p-3 font-mono font-bold text-foreground">{hr['HR ID']}</td>
-                    <td className="p-3 font-semibold text-foreground">{hr['HR Name']}</td>
-                    <td className="p-3 text-muted-foreground">{hr['HR Email']}</td>
-                    <td className="p-3">
+                    <td className="p-3 sticky left-0 z-10 bg-card font-mono font-bold text-foreground whitespace-nowrap">{hr['HR ID']}</td>
+                    <td className="p-3 font-semibold text-foreground whitespace-nowrap">{hr['HR Name']}</td>
+                    <td className="p-3 text-muted-foreground whitespace-nowrap">{hr['HR Email']}</td>
+                    <td className="p-3 whitespace-nowrap">
                       <span
                         className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
                           hr['Active Status'] === 'Active'
@@ -219,10 +240,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                         {hr['Active Status']}
                       </span>
                     </td>
-                    <td className="p-3 font-bold text-foreground">{hr['Assigned Candidate Count']}</td>
-                    <td className="p-3 text-muted-foreground">{hr['Sync Mode'] || 'EDIT TRIGGER'}</td>
-                    <td className="p-3 text-muted-foreground text-[11px]">{hr['Registration Date']}</td>
-                    <td className="p-3 text-right">
+                    <td className="p-3 font-bold text-foreground whitespace-nowrap">{hr['Assigned Candidate Count']}</td>
+                    <td className="p-3 text-muted-foreground whitespace-nowrap">{hr['Sync Mode'] || 'EDIT TRIGGER'}</td>
+                    <td className="p-3 text-muted-foreground text-[11px] whitespace-nowrap">
+                      {formatDateTimeIST(hr['Registration Date'])}
+                    </td>
+                    <td className="p-3 text-right whitespace-nowrap">
                       <button
                         onClick={() => handleToggleHR(hr)}
                         className={`px-2.5 py-1 rounded text-[11px] font-semibold border ${
@@ -346,39 +369,62 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             </button>
           </div>
 
-          <div className="rounded-xl border border-border bg-card shadow-sm overflow-hidden max-h-[60vh] overflow-y-auto">
+          <div className="rounded-xl border border-border bg-card shadow-sm overflow-auto max-h-[60vh]">
             {logs.length === 0 ? (
               <div className="py-12 text-center text-muted-foreground text-xs">No records found in {selectedLogType}.</div>
-            ) : (
-              <table className="w-full text-left text-xs border-collapse">
-                <thead className="bg-muted/50 border-b border-border font-semibold text-muted-foreground text-[10px] uppercase sticky top-0 bg-card">
-                  <tr>
-                    {Object.keys(logs[0] || {})
-                      .filter((k) => !k.startsWith('_') && !k.startsWith('MOVED:'))
-                      .slice(0, 7)
-                      .map((h) => (
-                        <th key={h} className="p-3 whitespace-nowrap">
+            ) : (() => {
+              const hiddenCols = new Set(['createdAt', 'Action Type', 'Source Spreadsheet', 'id']);
+              const visibleHeaders = Object.keys(logs[0] || {})
+                .filter((k) => !k.startsWith('_') && !k.startsWith('MOVED:') && !hiddenCols.has(k))
+                .slice(0, 7);
+              return (
+                <table className="w-full text-left text-xs border-collapse">
+                  <thead className="bg-muted/95 border-b border-border font-semibold text-muted-foreground text-[10px] uppercase sticky top-0 z-10">
+                    <tr>
+                      {visibleHeaders.map((h, idx) => (
+                        <th
+                          key={h}
+                          className={`p-3 whitespace-nowrap ${idx === 0 ? 'sticky left-0 z-20 bg-muted/95' : ''}`}
+                        >
                           {h}
                         </th>
                       ))}
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-border">
-                  {logs.map((row, i) => (
-                    <tr key={i} className="hover:bg-muted/40 font-mono text-[11px]">
-                      {Object.keys(logs[0] || {})
-                        .filter((k) => !k.startsWith('_') && !k.startsWith('MOVED:'))
-                        .slice(0, 7)
-                        .map((h) => (
-                          <td key={h} className="p-3 max-w-[200px] truncate">
-                            {String(row[h] || '-')}
-                          </td>
-                        ))}
                     </tr>
-                  ))}
-                </tbody>
-              </table>
-            )}
+                  </thead>
+                  <tbody className="divide-y divide-border">
+                    {logs.map((row, i) => (
+                      <tr key={row.id || i} className="hover:bg-muted/40 font-mono text-[11px]">
+                        {visibleHeaders.map((h, idx) => {
+                          let displayVal: string;
+                          if (h === 'Timestamp') {
+                            displayVal = formatDateTimeIST(row.Timestamp || row.createdAt);
+                          } else if (h === 'Action') {
+                            const act = String(row.Action || '').trim();
+                            const actType = String(row['Action Type'] || '').trim();
+                            displayVal = actType && actType !== act && !act.includes(actType)
+                              ? `${act} (${actType})`
+                              : act || actType || '-';
+                          } else {
+                            displayVal = String(row[h] ?? '-');
+                          }
+                          return (
+                            <td
+                              key={h}
+                              title={displayVal}
+                              className={`p-3 max-w-[220px] truncate whitespace-nowrap ${
+                                idx === 0 ? 'sticky left-0 z-10 bg-card font-semibold' : ''
+                              }`}
+                            >
+                              {displayVal}
+                            </td>
+                          );
+                        })}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              );
+            })()}
           </div>
         </div>
       )}
@@ -431,13 +477,23 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
 
       {/* Add HR Modal */}
       {isAddHROpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-md bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Register New Recruiter"
+          onClick={() => setIsAddHROpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4"
+          >
             <h3 className="text-base font-bold text-foreground">Register New Recruiter (HR)</h3>
             <form onSubmit={handleAddHR} className="space-y-3 text-xs">
               <div>
-                <label className="font-semibold block mb-1">HR Recruiter Name *</label>
+                <label htmlFor="admin-hr-name" className="font-semibold block mb-1">HR Recruiter Name *</label>
                 <input
+                  id="admin-hr-name"
                   type="text"
                   required
                   placeholder="e.g. Priyanshu Sharma"
@@ -447,8 +503,9 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 />
               </div>
               <div>
-                <label className="font-semibold block mb-1">HR Google Email *</label>
+                <label htmlFor="admin-hr-email" className="font-semibold block mb-1">HR Google Email *</label>
                 <input
+                  id="admin-hr-email"
                   type="email"
                   required
                   placeholder="e.g. recruiter@novapulse.co.in"
@@ -479,13 +536,23 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
 
       {/* Add Option Modal */}
       {isAddOptionOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-md bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Add Custom Dropdown Option"
+          onClick={() => setIsAddOptionOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4"
+          >
             <h3 className="text-base font-bold text-foreground">Add Custom Dropdown Option</h3>
             <form onSubmit={handleAddDropdownOption} className="space-y-3 text-xs">
               <div>
-                <label className="font-semibold block mb-1">Target List</label>
+                <label htmlFor="admin-opt-list" className="font-semibold block mb-1">Target List</label>
                 <select
+                  id="admin-opt-list"
                   value={newOptionList}
                   onChange={(e) => setNewOptionList(e.target.value)}
                   className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
@@ -499,8 +566,9 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                 </select>
               </div>
               <div>
-                <label className="font-semibold block mb-1">Option Value *</label>
+                <label htmlFor="admin-opt-value" className="font-semibold block mb-1">Option Value *</label>
                 <input
+                  id="admin-opt-value"
                   type="text"
                   required
                   placeholder="e.g. FinTech / Payments"
@@ -512,8 +580,9 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
               {newOptionList === 'Sub-Disposition' && (
                 <>
                   <div>
-                    <label className="font-semibold block mb-1">Parent Disposition</label>
+                    <label htmlFor="admin-opt-parent" className="font-semibold block mb-1">Parent Disposition</label>
                     <input
+                      id="admin-opt-parent"
                       type="text"
                       placeholder="e.g. Not Interested"
                       value={newParentDisp}
@@ -522,8 +591,9 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                     />
                   </div>
                   <div>
-                    <label className="font-semibold block mb-1">Auto Call Status</label>
+                    <label htmlFor="admin-opt-callstatus" className="font-semibold block mb-1">Auto Call Status</label>
                     <input
+                      id="admin-opt-callstatus"
                       type="text"
                       placeholder="e.g. Salary Issue"
                       value={newCallStatus}

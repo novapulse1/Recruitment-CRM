@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   Calendar as CalendarIcon,
   AlertTriangle,
@@ -20,11 +20,11 @@ import {
 } from 'lucide-react';
 import type { Candidate, InterviewItem, User as AuthUser } from '../types';
 import {
-  calculateInterviewTimeBucket,
   formatPhoneLinkTel,
   normalizePhoneNumber,
   parseDateIST
 } from '../utils/formatters';
+import { buildNormalizedInterviews, type NormalizedInterview } from '../utils/crmMetrics';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
 import { api } from '../services/api';
 
@@ -54,12 +54,7 @@ const QUICK_INTERVIEW_STATUSES = [
   'Other'
 ] as const;
 
-type ProcessedInterview = InterviewItem & {
-  interviewId?: string;
-  attemptCount: number;
-  earlierAttempts: string[];
-  recordVersion?: string | number;
-};
+type ProcessedInterview = NormalizedInterview;
 
 type SortField =
   | 'candidateId'
@@ -149,6 +144,19 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
   const [statusNote, setStatusNote] = useState('');
 
   const [actionSaving, setActionSaving] = useState(false);
+  const lastCallLogRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    if (!rescheduleTarget && !statusTarget) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !actionSaving) {
+        setRescheduleTarget(null);
+        setStatusTarget(null);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [rescheduleTarget, statusTarget, actionSaving]);
 
   const handleViewModeChange = (mode: 'cards' | 'grid') => {
     setViewMode(mode);
@@ -164,106 +172,16 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
   }, [activeBucket, search, sortConfig]);
 
   const processedInterviews = useMemo(() => {
-    // 1. Map candidates by candidateId for lookup
-    const candMap = new Map<string, Candidate>();
-    (candidates || []).forEach((c) => {
-      if (c && c['Candidate ID']) candMap.set(c['Candidate ID'], c);
-    });
-
-    // 2. Group raw interviews by candidateId
-    const grouped = new Map<string, InterviewItem[]>();
-    (interviews || []).forEach((item) => {
-      if (!item || !item.candidateId) return;
-      const list = grouped.get(item.candidateId) || [];
-      list.push(item);
-      grouped.set(item.candidateId, list);
-    });
-
-    // 3. Also include candidates in "Interview Scheduled" stage who might not be in interviews collection
-    (candidates || []).forEach((c) => {
-      if (!c) return;
-      const id = c['Candidate ID'];
-      if (!id) return;
-      const isInterviewStage =
-        c['Pipeline Stage'] === 'Interview Scheduled' ||
-        Boolean(c['Interview Date'] && c['Interview Date'] !== '-');
-      if (isInterviewStage && !grouped.has(id)) {
-        grouped.set(id, [
-          {
-            candidateId: id,
-            candidateName: c['Candidate Name'] || 'Unknown Candidate',
-            mobile: c['Mobile Number'] || '',
-            designation: c['Designation Applied'] || 'General',
-            clientName: c['Client Name'] || 'Client not set',
-            assignedHR: c['Assigned HR'] || 'Unassigned',
-            hrEmail: c['HR Email'] || '',
-            interviewDate: c['Interview Date'] || '',
-            interviewStatus: c['Interview Status'] || 'Pending',
-            timeBucket: 'Upcoming'
-          }
-        ]);
-      }
-    });
-
-    // 4. Collapse each candidate's interviews to single record with reschedule history
-    const deduplicated: ProcessedInterview[] = [];
-
-    grouped.forEach((items, candidateId) => {
-      const cand = candMap.get(candidateId);
-
-      // Sort items by date ascending
-      items.sort((a, b) => {
-        const da = parseDateIST(a.interviewDate)?.getTime() || 0;
-        const db = parseDateIST(b.interviewDate)?.getTime() || 0;
-        return da - db;
-      });
-
-      const latest = items[items.length - 1];
-      const effectiveInterviewDate = latest.interviewDate || cand?.['Interview Date'] || '';
-      const effectiveClient =
-        latest.clientName && latest.clientName !== 'Client not set'
-          ? latest.clientName
-          : cand?.['Client Name'] || 'Client not set';
-      const effectiveDesignation =
-        latest.designation && latest.designation !== 'General'
-          ? latest.designation
-          : cand?.['Designation Applied'] || 'General';
-      const effectiveMobile = latest.mobile || cand?.['Mobile Number'] || '';
-      const effectiveHR = latest.assignedHR || cand?.['Assigned HR'] || 'Unassigned';
-      const effectiveHREmail = latest.hrEmail || cand?.['HR Email'] || '';
-      const effectiveStatus =
-        cand?.['Interview Status'] && cand['Interview Status'] !== 'Pending' && latest.interviewStatus === 'Pending'
-          ? cand['Interview Status']
-          : latest.interviewStatus || cand?.['Interview Status'] || 'Pending';
-
-      const timeBucket = calculateInterviewTimeBucket(effectiveInterviewDate, effectiveStatus);
-      const earlierAttempts = items.slice(0, -1).map((i) => i.interviewDate).filter(Boolean);
-
-      deduplicated.push({
-        ...latest,
-        candidateName: latest.candidateName || cand?.['Candidate Name'] || 'Unknown',
-        clientName: effectiveClient,
-        designation: effectiveDesignation,
-        mobile: effectiveMobile,
-        assignedHR: effectiveHR,
-        hrEmail: effectiveHREmail,
-        interviewDate: effectiveInterviewDate || 'Date missing',
-        interviewStatus: effectiveStatus,
-        timeBucket,
-        attemptCount: items.length,
-        earlierAttempts,
-        rescheduleFlag: items.length >= 2 ? 'HIGH RESCHEDULE' : latest.rescheduleFlag,
-        rescheduleCount: Math.max(items.length - 1, latest.rescheduleCount || 0),
-        recordVersion: cand?.['Record Version'] || 1
-      });
-    });
-
-    return deduplicated;
+    return buildNormalizedInterviews(interviews, candidates);
   }, [interviews, candidates]);
 
   const filtered = useMemo(() => {
     return processedInterviews.filter((item) => {
-      if (activeBucket !== 'All' && item.timeBucket !== activeBucket) return false;
+      if (activeBucket === 'Overdue') {
+        if (!item.isOverdue) return false;
+      } else if (activeBucket !== 'All' && item.timeBucket !== activeBucket) {
+        return false;
+      }
       if (search.trim()) {
         const q = search.toLowerCase();
         return (
@@ -313,7 +231,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
       Today: processedInterviews.filter((i) => i.timeBucket === 'Today').length,
       Tomorrow: processedInterviews.filter((i) => i.timeBucket === 'Tomorrow').length,
       'This Week': processedInterviews.filter((i) => i.timeBucket === 'This Week').length,
-      Overdue: processedInterviews.filter((i) => i.timeBucket === 'Overdue').length
+      Overdue: processedInterviews.filter((i) => Boolean(i.isOverdue)).length
     }),
     [processedInterviews]
   );
@@ -369,20 +287,25 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
       }
 
       const digits = normalizePhoneNumber(item.mobile);
-      api
-        .logAuditEntry({
-          Timestamp: new Date().toLocaleString('en-GB'),
-          'Candidate ID': item.candidateId,
-          'Candidate Name': item.candidateName,
-          Action: 'CALL_ATTEMPT',
-          'Action Type': 'CALL',
-          'Previous Value': item.interviewStatus || 'Scheduled',
-          'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
-          'Updated By': currentUser.email,
-          'HR Name': currentUser.name,
-          'Source Spreadsheet': 'INTERVIEWS'
-        })
-        .catch((err) => console.warn('Audit log failed non-critically:', err));
+      const now = Date.now();
+      const prevLoggedAt = lastCallLogRef.current.get(item.candidateId) || 0;
+      if (now - prevLoggedAt >= 2500) {
+        lastCallLogRef.current.set(item.candidateId, now);
+        api
+          .logAuditEntry({
+            Timestamp: new Date().toLocaleString('en-GB'),
+            'Candidate ID': item.candidateId,
+            'Candidate Name': item.candidateName,
+            Action: 'CALL_ATTEMPT',
+            'Action Type': 'CALL',
+            'Previous Value': item.interviewStatus || 'Scheduled',
+            'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
+            'Updated By': currentUser.email,
+            'HR Name': currentUser.name,
+            'Source Spreadsheet': 'INTERVIEWS'
+          })
+          .catch((err) => console.warn('Audit log failed non-critically:', err));
+      }
 
       const link = document.createElement('a');
       link.href = telUri;
@@ -726,7 +649,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                 <tr>
                   <th
                     onClick={() => handleSort('candidateId')}
-                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                    className="p-3 sticky left-0 z-20 bg-muted/95 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
                   >
                     Candidate ID {renderSortIcon('candidateId')}
                   </th>
@@ -786,7 +709,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                   </tr>
                 ) : (
                   paginatedRows.map((item) => {
-                    const isOverdue = item.timeBucket === 'Overdue';
+                    const isOverdue = Boolean(item.isOverdue);
                     const attempts = getInterviewAttempts(item);
                     const hasHighReschedule = attempts >= 2 || (item.rescheduleCount || 0) >= 2;
                     const cleanDigits = normalizePhoneNumber(item.mobile);
@@ -803,7 +726,11 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                             : 'hover:bg-muted/50'
                         }`}
                       >
-                        <td className="p-3 font-mono font-medium text-foreground whitespace-nowrap">
+                        <td
+                          className={`p-3 sticky left-0 z-10 font-mono font-medium text-foreground whitespace-nowrap ${
+                            isOverdue ? 'bg-red-50 dark:bg-red-950/60' : 'bg-card'
+                          }`}
+                        >
                           {item.candidateId}
                         </td>
                         <td className="p-3 font-semibold text-foreground whitespace-nowrap">
@@ -879,6 +806,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                               type="button"
                               onClick={(e) => handleCall(item, e)}
                               disabled={!hasValidPhone}
+                              aria-label={`Call ${item.candidateName}`}
                               title={
                                 hasValidPhone
                                   ? 'Calls via Phone Link – set Phone Link as default app for TEL in Windows Settings'
@@ -898,6 +826,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                                 target="_blank"
                                 rel="noreferrer"
                                 onClick={(e) => e.stopPropagation()}
+                                aria-label={`Message ${item.candidateName} on WhatsApp`}
                                 title="Message on WhatsApp"
                                 className="p-1.5 rounded-md bg-green-50 text-green-700 hover:bg-green-100 dark:bg-green-950/60 dark:text-green-300 dark:hover:bg-green-900 border border-green-200 dark:border-green-800 transition-colors"
                               >
@@ -906,6 +835,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                             ) : (
                               <span
                                 title="Missing valid 10-digit phone number"
+                                aria-label="Missing valid 10-digit phone number"
                                 className="p-1.5 rounded-md bg-muted text-muted-foreground opacity-40 cursor-not-allowed border border-border"
                               >
                                 <MessageCircle className="h-3.5 w-3.5" />
@@ -917,6 +847,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                               <button
                                 type="button"
                                 onClick={(e) => openRescheduleModal(item, e)}
+                                aria-label={`Reschedule interview for ${item.candidateName}`}
                                 title="Reschedule Interview"
                                 className="p-1.5 rounded-md bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900 border border-amber-200 dark:border-amber-800 transition-colors"
                               >
@@ -929,6 +860,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                               <button
                                 type="button"
                                 onClick={(e) => openStatusModal(item, e)}
+                                aria-label={`Update interview status for ${item.candidateName}`}
                                 title="Update Interview Status"
                                 className="p-1.5 rounded-md bg-blue-50 text-blue-700 hover:bg-blue-100 dark:bg-blue-950/60 dark:text-blue-300 dark:hover:bg-blue-900 border border-blue-200 dark:border-blue-800 transition-colors"
                               >
@@ -1001,6 +933,9 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
       {/* Quick Reschedule Modal */}
       {rescheduleTarget && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reschedule Interview"
           className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => !actionSaving && setRescheduleTarget(null)}
         >
@@ -1020,6 +955,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
               </div>
               <button
                 type="button"
+                aria-label="Close reschedule modal"
                 onClick={() => !actionSaving && setRescheduleTarget(null)}
                 className="p-1 rounded-lg text-muted-foreground hover:bg-muted"
               >
@@ -1029,10 +965,11 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
 
             <form onSubmit={handleSaveReschedule} className="space-y-3">
               <div>
-                <label className="block text-xs font-semibold text-foreground mb-1">
+                <label htmlFor="reschedule-date-input" className="block text-xs font-semibold text-foreground mb-1">
                   New Interview Date *
                 </label>
                 <input
+                  id="reschedule-date-input"
                   type="date"
                   required
                   value={rescheduleDate}
@@ -1042,10 +979,11 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-foreground mb-1">
+                <label htmlFor="reschedule-note-input" className="block text-xs font-semibold text-foreground mb-1">
                   Reason / Remarks (Optional)
                 </label>
                 <textarea
+                  id="reschedule-note-input"
                   rows={2}
                   value={rescheduleNote}
                   onChange={(e) => setRescheduleNote(e.target.value)}
@@ -1079,6 +1017,9 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
       {/* Quick Update Status Modal */}
       {statusTarget && (
         <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Update Interview Status"
           className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
           onClick={() => !actionSaving && setStatusTarget(null)}
         >
@@ -1098,6 +1039,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
               </div>
               <button
                 type="button"
+                aria-label="Close update status modal"
                 onClick={() => !actionSaving && setStatusTarget(null)}
                 className="p-1 rounded-lg text-muted-foreground hover:bg-muted"
               >
@@ -1107,10 +1049,11 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
 
             <form onSubmit={handleSaveStatus} className="space-y-3">
               <div>
-                <label className="block text-xs font-semibold text-foreground mb-1">
+                <label htmlFor="interview-status-select" className="block text-xs font-semibold text-foreground mb-1">
                   Interview Status
                 </label>
                 <select
+                  id="interview-status-select"
                   value={newInterviewStatus}
                   onChange={(e) => setNewInterviewStatus(e.target.value)}
                   className="w-full px-3 py-2 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
@@ -1124,10 +1067,11 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
               </div>
 
               <div>
-                <label className="block text-xs font-semibold text-foreground mb-1">
+                <label htmlFor="interview-status-note" className="block text-xs font-semibold text-foreground mb-1">
                   Notes / Feedback (Optional)
                 </label>
                 <textarea
+                  id="interview-status-note"
                   rows={2}
                   value={statusNote}
                   onChange={(e) => setStatusNote(e.target.value)}

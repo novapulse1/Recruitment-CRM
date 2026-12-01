@@ -402,7 +402,7 @@ export const STAGE_DEFINITIONS: Record<PipelineStage, StageDefinition> = {
   },
   'DUPLICATE HOLD': {
     id: 'DUPLICATE HOLD',
-    label: 'DUPLICATE HOLD',
+    label: 'Duplicate Hold',
     category: 'hold',
     color: '#b45309',
     badgeClass: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900/40 dark:text-yellow-300 border-yellow-300 dark:border-yellow-800'

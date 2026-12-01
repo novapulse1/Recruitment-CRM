@@ -22,15 +22,15 @@ export const Header: React.FC<HeaderProps> = ({
   const getTabTitle = () => {
     switch (activeTab) {
       case 'dashboard':
-        return 'Executive Dashboard';
+        return 'Executive Recruitment Dashboard';
       case 'candidates':
-        return 'Candidate Master Database';
+        return 'Candidate Master';
       case 'openings':
         return 'Active Job Openings';
       case 'clients':
-        return 'Corporate Clients & Commercials';
+        return 'Client Accounts & Commercials';
       case 'interviews':
-        return 'Interview Pipeline & Schedule';
+        return 'Interview Schedule & Pipeline';
       case 'reports':
         return 'Intelligence & Reporting Center';
       case 'leads':
@@ -38,9 +38,9 @@ export const Header: React.FC<HeaderProps> = ({
       case 'joinings':
         return 'Joinings, Billing & Replacement';
       case 'admin':
-        return 'Admin Controls & System Logs';
+        return 'Admin & System Controls';
       case 'rbac':
-        return 'RBAC Security & Role Authorization';
+        return 'RBAC & Accounts Management';
       default:
         return 'NovaPulse CRM';
     }
@@ -91,29 +91,34 @@ export const Header: React.FC<HeaderProps> = ({
   const canCreateCandidate = can(currentUser, 'candidates.create') || can(currentUser, 'leads.submit');
 
   return (
-    <header className="sticky top-0 z-20 h-16 w-full border-b border-border bg-card/85 backdrop-blur supports-[backdrop-filter]:bg-card/70 px-4 sm:px-6 flex items-center justify-between gap-4">
+    <header className="sticky top-0 z-20 h-16 w-full border-b border-border bg-card/85 backdrop-blur supports-[backdrop-filter]:bg-card/70 px-4 sm:px-6 flex items-center justify-between gap-3">
       {/* Left: Mobile Menu Toggle + Title */}
-      <div className="flex items-center gap-3">
+      <div className="flex items-center gap-3 min-w-0 flex-1">
         <button
+          type="button"
           onClick={onOpenMobileSidebar}
-          className="md:hidden p-2 rounded-xl border border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
+          className="md:hidden p-2 rounded-xl border border-border bg-background text-muted-foreground hover:bg-muted hover:text-foreground transition-colors shrink-0"
           title="Open Menu"
+          aria-label="Open navigation menu"
         >
           <Menu className="h-5 w-5" />
         </button>
 
-        <div>
-          <h1 className="text-base sm:text-lg font-bold text-foreground leading-tight tracking-tight">
+        <div className="min-w-0">
+          <h1
+            title={getTabTitle()}
+            className="text-base sm:text-lg font-bold text-foreground leading-tight tracking-tight truncate"
+          >
             {getTabTitle()}
           </h1>
-          <p className="text-[11px] text-muted-foreground hidden sm:block">
+          <p className="text-[11px] text-muted-foreground hidden sm:block truncate">
             Connected to Central Recruitment Database
           </p>
         </div>
       </div>
 
       {/* Right: Search, Quick Add, Role Badge */}
-      <div className="flex items-center gap-2 sm:gap-3">
+      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
         {/* Search button (only for roles with candidate view access) */}
         {can(currentUser, 'candidates.view') && (
           <button

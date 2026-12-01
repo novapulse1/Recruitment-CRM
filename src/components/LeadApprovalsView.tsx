@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   FileCheck2,
   CheckCircle2,
@@ -20,6 +20,7 @@ import {
 import type { LeadItem, HRRecord, User as AuthUser } from '../types';
 import { api } from '../services/api';
 import { can } from '../services/permissions';
+import { formatDateTimeIST } from '../utils/formatters';
 
 interface LeadApprovalsViewProps {
   leads: LeadItem[];
@@ -43,6 +44,18 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
   const [processing, setProcessing] = useState(false);
   const [selectedLeadIds, setSelectedLeadIds] = useState<string[]>([]);
   const [actionType, setActionType] = useState<'APPROVE' | 'REJECT' | 'MERGE' | null>(null);
+
+  useEffect(() => {
+    if (!selectedLead) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !processing) {
+        setSelectedLead(null);
+        setActionType(null);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [selectedLead, processing]);
 
   const pendingLeads = (leads || []).filter((l) => (l.Status || 'Pending') === 'Pending');
 
@@ -154,7 +167,11 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
             <thead className="bg-muted/50 border-b border-border font-semibold text-muted-foreground uppercase text-[10px] tracking-wider">
               <tr>
                 <th className="p-3 w-10 text-center">
-                  <button onClick={handleSelectAll}>
+                  <button
+                    type="button"
+                    aria-label="Select all pending leads"
+                    onClick={handleSelectAll}
+                  >
                     {selectedLeadIds.length === pendingLeads.length && pendingLeads.length > 0 ? (
                       <CheckSquare className="h-4 w-4 text-primary" />
                     ) : (
@@ -162,14 +179,14 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
                     )}
                   </button>
                 </th>
-                <th className="p-3">Lead ID</th>
-                <th className="p-3">Candidate Name</th>
-                <th className="p-3">Phone & Email</th>
-                <th className="p-3">Role & Client</th>
-                <th className="p-3">Submitted By</th>
-                <th className="p-3">Duplicate Warning</th>
-                <th className="p-3">Received</th>
-                <th className="p-3 text-right">Actions</th>
+                <th className="p-3 sticky left-0 z-10 bg-muted/95 whitespace-nowrap">Lead ID</th>
+                <th className="p-3 whitespace-nowrap">Candidate Name</th>
+                <th className="p-3 whitespace-nowrap">Phone & Email</th>
+                <th className="p-3 whitespace-nowrap">Role & Client</th>
+                <th className="p-3 whitespace-nowrap">Submitted By</th>
+                <th className="p-3 whitespace-nowrap">Duplicate Warning</th>
+                <th className="p-3 whitespace-nowrap">Received</th>
+                <th className="p-3 whitespace-nowrap text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border">
@@ -188,14 +205,20 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
                       key={lead['Lead ID']}
                       className={`hover:bg-muted/50 transition-colors ${isSelected ? 'bg-primary/5' : ''}`}
                     >
-                      <td className="p-3 text-center" onClick={() => handleToggleLead(lead['Lead ID'])}>
-                        {isSelected ? (
-                          <CheckSquare className="h-4 w-4 text-primary" />
-                        ) : (
-                          <Square className="h-4 w-4 text-muted-foreground" />
-                        )}
+                      <td className="p-3 text-center">
+                        <button
+                          type="button"
+                          aria-label={`Select lead ${lead['Lead ID']}`}
+                          onClick={() => handleToggleLead(lead['Lead ID'])}
+                        >
+                          {isSelected ? (
+                            <CheckSquare className="h-4 w-4 text-primary" />
+                          ) : (
+                            <Square className="h-4 w-4 text-muted-foreground" />
+                          )}
+                        </button>
                       </td>
-                      <td className="p-3 font-mono font-bold text-foreground whitespace-nowrap">
+                      <td className="p-3 sticky left-0 z-10 bg-card font-mono font-bold text-foreground whitespace-nowrap">
                         {lead['Lead ID']}
                       </td>
                       <td className="p-3 font-semibold text-foreground whitespace-nowrap">
@@ -225,7 +248,7 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
                         )}
                       </td>
                       <td className="p-3 text-muted-foreground whitespace-nowrap text-[11px]">
-                        {lead['Received']}
+                        {formatDateTimeIST(lead['Received'])}
                       </td>
                       <td className="p-3 text-right whitespace-nowrap">
                         {canApprove ? (
@@ -270,8 +293,17 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
 
       {/* Action Dialog */}
       {selectedLead && actionType && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-lg bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Lead Approval Decision"
+          onClick={() => !processing && setSelectedLead(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4"
+          >
             <div className="flex items-center justify-between border-b border-border pb-3">
               <h2 className="text-base font-bold text-foreground flex items-center gap-2">
                 {actionType === 'APPROVE' && <CheckCircle2 className="h-5 w-5 text-emerald-600" />}

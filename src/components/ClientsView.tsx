@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Building2,
   Phone,
@@ -15,9 +15,11 @@ import {
   X,
   Download
 } from 'lucide-react';
-import type { Client, User as AuthUser } from '../types';
+import type { Candidate, Client, JoiningRecord, Opening, User as AuthUser } from '../types';
 import { api } from '../services/api';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
+import { formatINR, parseCurrency } from '../utils/formatters';
+import { computeClientLiveStats, normalizeClientRecord, type ClientWithLiveStats } from '../utils/crmMetrics';
 
 const CLIENT_CSV_COLUMNS: CSVColumn<Client>[] = [
   { key: 'clientId', label: 'Client ID', format: 'text' },
@@ -37,54 +39,56 @@ const CLIENT_CSV_COLUMNS: CSVColumn<Client>[] = [
   { key: 'gstNo', label: 'GST Number', format: 'text' }
 ];
 
-export function normalizeClient(raw: any): Client {
-  if (!raw) return {} as Client;
-  const clientId = raw.clientId || raw['Client ID'] || raw['client_id'] || '';
-  const clientName = raw.clientName || raw['Client Name'] || raw['client_name'] || '';
-  const status = raw.status || raw['Status'] || 'Active';
-  const feeType = raw.feeType || raw['Fee Type'] || (String(raw['Commercial Terms (Billing)'] || '').includes('%') ? 'Percentage' : 'Flat');
-  const feeValue = raw.feeValue ?? raw['Fee Value'] ?? raw['Commercial Terms (Billing)'] ?? '';
-  const invoiceAfterDays = raw.invoiceAfterDays ?? raw['Invoice After (Days)'] ?? raw['Invoice After Days'] ?? '';
-  const replacementPeriodDays = raw.replacementPeriodDays ?? raw['Replacement Period (Days)'] ?? raw['Replacement Period'] ?? '';
-  const gstPercent = raw.gstPercent ?? raw['GST %'] ?? raw['GST'] ?? 18;
-
-  return {
-    ...raw,
-    clientId,
-    clientName,
-    status,
-    feeType,
-    feeValue: feeValue !== '' ? String(feeValue).replace(/₹|,/g, '').trim() : '',
-    invoiceAfterDays: invoiceAfterDays !== '' ? String(invoiceAfterDays).trim() : '',
-    replacementPeriodDays: replacementPeriodDays !== '' ? String(replacementPeriodDays).trim() : '',
-    gstPercent: gstPercent !== '' ? gstPercent : 18,
-    contactPerson: raw.contactPerson || raw['Contact Person (Primary)'] || raw['Contact Person'] || '',
-    contactEmail: raw.contactEmail || raw['Contact Email'] || '',
-    contactPhone: raw.contactPhone || raw['Contact Phone'] || raw['Mobile Number'] || '',
-    industry: raw.industry || raw['Industry'] || 'General',
-    payrollType: raw.payrollType || raw['Payroll Type'] || 'Novapulse'
-  };
-}
+export const normalizeClient = normalizeClientRecord;
 
 interface ClientsViewProps {
   clients: Client[];
+  openings?: Opening[];
+  candidates?: Candidate[];
+  joinings?: JoiningRecord[];
   currentUser: AuthUser;
   onRefresh: () => void;
 }
 
 export const ClientsView: React.FC<ClientsViewProps> = ({
   clients = [],
+  openings = [],
+  candidates = [],
+  joinings = [],
   currentUser,
   onRefresh
 }) => {
   const [search, setSearch] = useState('');
-  const [selectedClient, setSelectedClient] = useState<Client | null>(null);
+  const [selectedClient, setSelectedClient] = useState<ClientWithLiveStats | null>(null);
   const [isEditModalOpen, setIsEditModalOpen] = useState(false);
   const [clientFormData, setClientFormData] = useState<Partial<Client>>({});
 
+  useEffect(() => {
+    if (!selectedClient && !isEditModalOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        if (isEditModalOpen) setIsEditModalOpen(false);
+        else if (selectedClient) setSelectedClient(null);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [selectedClient, isEditModalOpen]);
+
   const isAdmin = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN';
 
-  const normalizedClients = (clients || []).map(normalizeClient);
+  const normalizedClients = useMemo(
+    () => computeClientLiveStats(clients, openings, candidates, joinings),
+    [clients, openings, candidates, joinings]
+  );
+
+  const clientsWithCommercialsCount = useMemo(
+    () => normalizedClients.filter((cl) => {
+      const val = parseCurrency(cl.feeValue);
+      return val !== null && val > 0;
+    }).length,
+    [normalizedClients]
+  );
 
   const filtered = normalizedClients.filter((cl) => {
     if (!search.trim()) return true;
@@ -162,7 +166,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
             Client Accounts & Commercials
           </h1>
           <p className="text-xs text-muted-foreground">
-            {filtered.length} corporate partner{filtered.length === 1 ? '' : 's'} with commercial agreements
+            {normalizedClients.length} client{normalizedClients.length === 1 ? '' : 's'} ({clientsWithCommercialsCount} with commercials set{filtered.length !== normalizedClients.length ? ` • ${filtered.length} shown` : ''})
           </p>
         </div>
 
@@ -303,9 +307,11 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                 </button>
                 {isAdmin && (
                   <button
+                    type="button"
                     onClick={() => handleOpenEdit(cl)}
                     className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground"
                     title="Edit Client"
+                    aria-label={`Edit client ${cl.clientName}`}
                   >
                     <Edit2 className="h-3.5 w-3.5" />
                   </button>
@@ -319,15 +325,29 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
 
       {/* Detail Modal */}
       {selectedClient && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-xl bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4 max-h-[85vh] overflow-y-auto">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="client-details-title"
+          onClick={() => setSelectedClient(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-2xl bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4 max-h-[85vh] overflow-y-auto"
+          >
             <div className="flex items-start justify-between">
               <div>
                 <span className="text-xs font-mono text-muted-foreground">{selectedClient.clientId}</span>
-                <h2 className="text-lg font-bold text-foreground mt-0.5">{selectedClient.clientName}</h2>
+                <h2 id="client-details-title" className="text-lg font-bold text-foreground mt-0.5">{selectedClient.clientName}</h2>
                 <div className="text-xs text-muted-foreground">{selectedClient.industry}</div>
               </div>
-              <button onClick={() => setSelectedClient(null)} className="p-1 rounded-lg text-muted-foreground hover:bg-muted">
+              <button
+                type="button"
+                aria-label="Close client details"
+                onClick={() => setSelectedClient(null)}
+                className="p-1 rounded-lg text-muted-foreground hover:bg-muted"
+              >
                 <X className="h-5 w-5" />
               </button>
             </div>
@@ -335,12 +355,21 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
             <div className="bg-muted/20 p-4 rounded-xl border border-border text-xs space-y-2">
               <h4 className="font-bold uppercase tracking-wider text-muted-foreground">Commercial Agreement</h4>
               <div className="grid grid-cols-2 gap-2">
-                <div>Fee Type: <strong>{selectedClient.feeType}</strong></div>
-                <div>Fee Value: <strong>{selectedClient.feeValue}</strong></div>
-                <div>GST %: <strong>{selectedClient.gstPercent}%</strong></div>
+                <div>Fee Type: <strong>{selectedClient.feeType || 'Not set'}</strong></div>
+                <div>
+                  Fee Value:{' '}
+                  <strong>
+                    {selectedClient.feeValue
+                      ? String(selectedClient.feeType || '').toLowerCase().includes('percent')
+                        ? `${selectedClient.feeValue}% CTC`
+                        : formatINR(selectedClient.feeValue, 'Not set')
+                      : 'Not set'}
+                  </strong>
+                </div>
+                <div>GST %: <strong>{selectedClient.gstPercent || 18}%</strong></div>
                 <div>GST No: <strong>{selectedClient.gstNo || '-'}</strong></div>
-                <div>Invoice After: <strong>{selectedClient.invoiceAfterDays} Days</strong></div>
-                <div>Replacement Period: <strong>{selectedClient.replacementPeriodDays} Days</strong></div>
+                <div>Invoice After: <strong>{selectedClient.invoiceAfterDays ? `${selectedClient.invoiceAfterDays} Days` : 'Not set'}</strong></div>
+                <div>Replacement Period: <strong>{selectedClient.replacementPeriodDays ? `${selectedClient.replacementPeriodDays} Days` : 'Not set'}</strong></div>
               </div>
               {selectedClient.agreementNotes && (
                 <div className="pt-2 border-t border-border mt-2">
@@ -355,8 +384,8 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                 <div>
                   <div className="text-muted-foreground">Primary POC:</div>
                   <strong>{selectedClient.contactPerson || '-'}</strong>
-                  <div>{selectedClient.contactPhone}</div>
-                  <div>{selectedClient.contactEmail}</div>
+                  <div>{selectedClient.contactPhone || '-'}</div>
+                  <div>{selectedClient.contactEmail || '-'}</div>
                 </div>
                 <div>
                   <div className="text-muted-foreground">Secondary POC:</div>
@@ -371,8 +400,60 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
               )}
             </div>
 
+            {/* Client Openings */}
+            <div className="bg-muted/20 p-4 rounded-xl border border-border text-xs space-y-2">
+              <h4 className="font-bold uppercase tracking-wider text-muted-foreground">
+                Openings ({selectedClient.clientOpenings.length})
+              </h4>
+              {selectedClient.clientOpenings.length === 0 ? (
+                <div className="text-muted-foreground italic">No openings linked to this client yet.</div>
+              ) : (
+                <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                  {selectedClient.clientOpenings.map((op) => (
+                    <div key={op['Opening ID']} className="flex items-center justify-between p-2 rounded-lg bg-card border border-border/60">
+                      <div>
+                        <span className="font-mono text-[10px] text-muted-foreground mr-2">{op['Opening ID']}</span>
+                        <span className="font-semibold text-foreground">{op['Position / Role']}</span>
+                      </div>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                        String(op.Status).toLowerCase() === 'open'
+                          ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                          : 'bg-muted text-muted-foreground'
+                      }`}>
+                        {op.Status}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Client Placements */}
+            <div className="bg-muted/20 p-4 rounded-xl border border-border text-xs space-y-2">
+              <h4 className="font-bold uppercase tracking-wider text-muted-foreground">
+                Joined Placements ({selectedClient.clientPlacements.length})
+              </h4>
+              {selectedClient.clientPlacements.length === 0 ? (
+                <div className="text-muted-foreground italic">No joined placements recorded yet.</div>
+              ) : (
+                <div className="space-y-1.5 max-h-36 overflow-y-auto">
+                  {selectedClient.clientPlacements.map((pl) => (
+                    <div key={pl.candidateId} className="flex items-center justify-between p-2 rounded-lg bg-card border border-border/60">
+                      <div>
+                        <span className="font-mono text-[10px] text-muted-foreground mr-2">{pl.candidateId}</span>
+                        <span className="font-semibold text-foreground">{pl.candidateName}</span>
+                        <span className="text-muted-foreground ml-2">({pl.designation})</span>
+                      </div>
+                      <span className="font-mono text-muted-foreground">{pl.joiningDate}</span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
             <div className="pt-3 border-t border-border flex justify-end">
               <button
+                type="button"
                 onClick={() => setSelectedClient(null)}
                 className="px-4 py-2 rounded-lg border border-border text-xs font-semibold hover:bg-muted"
               >
@@ -385,13 +466,27 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
 
       {/* Admin Add/Edit Modal */}
       {isEditModalOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in">
-          <div className="w-full max-w-xl bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="client-edit-title"
+          onClick={() => setIsEditModalOpen(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-xl bg-card rounded-2xl border border-border shadow-2xl p-6 space-y-4 max-h-[90vh] overflow-y-auto"
+          >
             <div className="flex items-center justify-between border-b border-border pb-3">
-              <h2 className="text-base font-bold text-foreground">
+              <h2 id="client-edit-title" className="text-base font-bold text-foreground">
                 {clientFormData.clientId ? `Edit Client (${clientFormData.clientId})` : 'New Client'}
               </h2>
-              <button onClick={() => setIsEditModalOpen(false)} className="p-1 rounded-lg text-muted-foreground hover:bg-muted">
+              <button
+                type="button"
+                aria-label="Close edit client modal"
+                onClick={() => setIsEditModalOpen(false)}
+                className="p-1 rounded-lg text-muted-foreground hover:bg-muted"
+              >
                 <X className="h-5 w-5" />
               </button>
             </div>
@@ -399,8 +494,9 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
             <form onSubmit={handleSaveClient} className="space-y-4 text-xs">
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className="font-semibold block mb-1">Client Name *</label>
+                  <label htmlFor="cl-name" className="font-semibold block mb-1">Client Name *</label>
                   <input
+                    id="cl-name"
                     type="text"
                     required
                     value={clientFormData.clientName || ''}
@@ -409,8 +505,9 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">Industry</label>
+                  <label htmlFor="cl-ind" className="font-semibold block mb-1">Industry</label>
                   <input
+                    id="cl-ind"
                     type="text"
                     value={clientFormData.industry || ''}
                     onChange={(e) => setClientFormData({ ...clientFormData, industry: e.target.value })}
@@ -418,8 +515,9 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">Fee Type</label>
+                  <label htmlFor="cl-fee-type" className="font-semibold block mb-1">Fee Type</label>
                   <select
+                    id="cl-fee-type"
                     value={clientFormData.feeType || 'Percentage'}
                     onChange={(e) => setClientFormData({ ...clientFormData, feeType: e.target.value })}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
@@ -429,8 +527,9 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                   </select>
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">Fee Value (% or ₹)</label>
+                  <label htmlFor="cl-fee-val" className="font-semibold block mb-1">Fee Value (% or ₹)</label>
                   <input
+                    id="cl-fee-val"
                     type="text"
                     value={clientFormData.feeValue || ''}
                     onChange={(e) => setClientFormData({ ...clientFormData, feeValue: e.target.value })}
@@ -438,35 +537,42 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">Invoice After Joining (Days)</label>
+                  <label htmlFor="cl-inv-days" className="font-semibold block mb-1">Invoice After Joining (Days)</label>
                   <input
+                    id="cl-inv-days"
                     type="number"
-                    value={clientFormData.invoiceAfterDays || 30}
+                    min={0}
+                    value={clientFormData.invoiceAfterDays ?? 30}
                     onChange={(e) => setClientFormData({ ...clientFormData, invoiceAfterDays: Number(e.target.value) })}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">Replacement Period (Days)</label>
+                  <label htmlFor="cl-rep-days" className="font-semibold block mb-1">Replacement Period (Days)</label>
                   <input
+                    id="cl-rep-days"
                     type="number"
-                    value={clientFormData.replacementPeriodDays || 90}
+                    min={0}
+                    value={clientFormData.replacementPeriodDays ?? 90}
                     onChange={(e) => setClientFormData({ ...clientFormData, replacementPeriodDays: Number(e.target.value) })}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">GST %</label>
+                  <label htmlFor="cl-gst" className="font-semibold block mb-1">GST %</label>
                   <input
+                    id="cl-gst"
                     type="number"
-                    value={clientFormData.gstPercent || 18}
+                    min={0}
+                    value={clientFormData.gstPercent ?? 18}
                     onChange={(e) => setClientFormData({ ...clientFormData, gstPercent: Number(e.target.value) })}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">GST Number</label>
+                  <label htmlFor="cl-gst-no" className="font-semibold block mb-1">GST Number</label>
                   <input
+                    id="cl-gst-no"
                     type="text"
                     value={clientFormData.gstNo || ''}
                     onChange={(e) => setClientFormData({ ...clientFormData, gstNo: e.target.value })}
@@ -477,8 +583,9 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
 
               <div className="grid grid-cols-3 gap-3">
                 <div>
-                  <label className="font-semibold block mb-1">POC Name</label>
+                  <label htmlFor="cl-poc-name" className="font-semibold block mb-1">POC Name</label>
                   <input
+                    id="cl-poc-name"
                     type="text"
                     value={clientFormData.contactPerson || ''}
                     onChange={(e) => setClientFormData({ ...clientFormData, contactPerson: e.target.value })}
@@ -486,8 +593,9 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">POC Phone</label>
+                  <label htmlFor="cl-poc-phone" className="font-semibold block mb-1">POC Phone</label>
                   <input
+                    id="cl-poc-phone"
                     type="text"
                     value={clientFormData.contactPhone || ''}
                     onChange={(e) => setClientFormData({ ...clientFormData, contactPhone: e.target.value })}
@@ -495,8 +603,9 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                   />
                 </div>
                 <div>
-                  <label className="font-semibold block mb-1">POC Email</label>
+                  <label htmlFor="cl-poc-email" className="font-semibold block mb-1">POC Email</label>
                   <input
+                    id="cl-poc-email"
                     type="email"
                     value={clientFormData.contactEmail || ''}
                     onChange={(e) => setClientFormData({ ...clientFormData, contactEmail: e.target.value })}
@@ -506,8 +615,9 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
               </div>
 
               <div>
-                <label className="font-semibold block mb-1">Billing Address</label>
+                <label htmlFor="cl-addr" className="font-semibold block mb-1">Billing Address</label>
                 <textarea
+                  id="cl-addr"
                   rows={2}
                   value={clientFormData.billingAddress || ''}
                   onChange={(e) => setClientFormData({ ...clientFormData, billingAddress: e.target.value })}

@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   X,
   Phone,
@@ -29,7 +29,7 @@ import {
   DEFAULT_INTERVIEW_STATUSES
 } from '../config';
 import { api } from '../services/api';
-import { formatPhoneLinkTel } from '../utils/formatters';
+import { formatDateTimeIST, formatPhoneLinkTel } from '../utils/formatters';
 
 interface CandidateDrawerProps {
   candidateId: string | null;
@@ -62,6 +62,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   const [successToast, setSuccessToast] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'details' | 'calling' | 'interview' | 'timeline'>('calling');
   const [callError, setCallError] = useState<string | null>(null);
+  const lastCallAttemptRef = useRef<{ id: string; at: number } | null>(null);
 
   useEffect(() => {
     if (!candidateId) {
@@ -329,26 +330,36 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         console.warn('Could not switch to calling tab:', tabErr);
       }
 
-      // Automatically log call attempt in Audit Timeline (non-blocking)
-      try {
-        const auditEntry: Partial<AuditLogEntry> = {
-          Timestamp: new Date().toLocaleString('en-GB'),
-          'Candidate ID': candidate?.['Candidate ID'] || '-',
-          'Candidate Name': candidate?.['Candidate Name'] || 'Candidate',
-          Action: 'CALL_ATTEMPT',
-          'Action Type': 'CALL',
-          'Previous Value': candidate?.['Calling Disposition'] || 'Not Called',
-          'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
-          'Updated By': currentUser.email,
-          'HR Name': currentUser.name,
-          'Source Spreadsheet': 'CANDIDATES'
-        };
+      // Automatically log call attempt in Audit Timeline (non-blocking & 2.5s debounced)
+      const nowMs = Date.now();
+      const candId = candidate?.['Candidate ID'] || '-';
+      const shouldLog =
+        !lastCallAttemptRef.current ||
+        lastCallAttemptRef.current.id !== candId ||
+        nowMs - lastCallAttemptRef.current.at > 2500;
 
-        api.logAuditEntry(auditEntry).then(() => {
-          setAudits((prev) => [auditEntry as AuditLogEntry, ...prev]);
-        }).catch((e) => console.warn('Failed to log call audit entry:', e));
-      } catch (auditErr) {
-        console.warn('Failed to dispatch call audit:', auditErr);
+      if (shouldLog) {
+        lastCallAttemptRef.current = { id: candId, at: nowMs };
+        try {
+          const auditEntry: Partial<AuditLogEntry> = {
+            Timestamp: formatDateTimeIST(new Date()),
+            'Candidate ID': candId,
+            'Candidate Name': candidate?.['Candidate Name'] || 'Candidate',
+            Action: 'CALL_ATTEMPT',
+            'Action Type': 'CALL',
+            'Previous Value': candidate?.['Calling Disposition'] || 'Not Called',
+            'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
+            'Updated By': currentUser.email,
+            'HR Name': currentUser.name,
+            'Source Spreadsheet': 'CANDIDATES'
+          };
+
+          api.logAuditEntry(auditEntry).then(() => {
+            setAudits((prev) => [auditEntry as AuditLogEntry, ...prev]);
+          }).catch((e) => console.warn('Failed to log call audit entry:', e));
+        } catch (auditErr) {
+          console.warn('Failed to dispatch call audit:', auditErr);
+        }
       }
 
       // Launch tel: URI safely
@@ -985,7 +996,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                         <div className="text-xs">
                           <div className="flex items-center gap-2">
                             <span className="font-semibold text-foreground">{a.Action}</span>
-                            <span className="text-[10px] text-muted-foreground">{a.Timestamp}</span>
+                            <span className="text-[10px] text-muted-foreground">{formatDateTimeIST(a.Timestamp)}</span>
                           </div>
                           <div className="text-muted-foreground mt-0.5">
                             By: <span className="font-medium text-foreground">{a['Updated By']}</span>

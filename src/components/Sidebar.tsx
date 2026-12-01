@@ -81,7 +81,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'openings',
       label: 'Openings',
       icon: Briefcase,
-      badge: counts?.openings !== undefined ? String(counts.openings) : null
+      badge: counts?.openings !== undefined ? String(counts.openings) : null,
+      badgeTitle: counts?.openings !== undefined ? `${counts.openings} Open job openings` : undefined
     },
     {
       id: 'clients',
@@ -209,7 +210,9 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
         {/* Mobile close button */}
         <button
+          type="button"
           onClick={() => setMobileOpen(false)}
+          aria-label="Close navigation sidebar"
           className="md:hidden p-1.5 rounded-lg text-muted-foreground hover:bg-muted"
         >
           <X className="h-5 w-5" />
@@ -246,9 +249,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
-                <button
+                <a
                   key={item.id}
-                  onClick={() => handleNavClick(item.id)}
+                  href={`/${item.id}`}
+                  onClick={(e) => {
+                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                      e.preventDefault();
+                      handleNavClick(item.id);
+                    }
+                  }}
+                  aria-current={isActive ? 'page' : undefined}
                   className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition-all ${
                     isActive
                       ? 'bg-primary text-primary-foreground font-semibold shadow-sm shadow-primary/25'
@@ -261,6 +271,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   </div>
                   {item.badge && (
                     <span
+                      title={(item as any).badgeTitle}
                       className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
                         isActive
                           ? 'bg-white/20 text-primary-foreground'
@@ -270,7 +281,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       {item.badge}
                     </span>
                   )}
-                </button>
+                </a>
               );
             })}
           </div>
@@ -286,9 +297,16 @@ export const Sidebar: React.FC<SidebarProps> = ({
               const Icon = item.icon;
               const isActive = activeTab === item.id;
               return (
-                <button
+                <a
                   key={item.id}
-                  onClick={() => handleNavClick(item.id)}
+                  href={`/${item.id}`}
+                  onClick={(e) => {
+                    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                      e.preventDefault();
+                      handleNavClick(item.id);
+                    }
+                  }}
+                  aria-current={isActive ? 'page' : undefined}
                   className={`w-full flex items-center justify-between px-3 py-2.5 rounded-xl text-xs font-medium transition-all ${
                     isActive
                       ? 'bg-primary text-primary-foreground font-semibold shadow-sm shadow-primary/25'
@@ -310,7 +328,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
                       {item.badge}
                     </span>
                   )}
-                </button>
+                </a>
               );
             })}
           </div>
@@ -341,9 +359,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
 
           {canAccessModule(currentUser, 'admin') && (
             <button
+              type="button"
               onClick={() => handleNavClick('admin')}
               className="p-1.5 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
               title="Database & Admin Settings"
+              aria-label="Open Database and Admin Settings"
             >
               <Database className="h-4 w-4" />
             </button>

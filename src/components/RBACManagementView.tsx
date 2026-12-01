@@ -31,6 +31,7 @@ import {
 import { api } from '../services/api';
 import { PERMISSIONS, ROLE_PERMISSIONS, getCandidateDataScope, can } from '../services/permissions';
 import type { User, UserRole, RBACOverview, RBACUser } from '../types';
+import { formatDateTimeIST } from '../utils/formatters';
 
 interface RBACManagementViewProps {
   currentUser: User;
@@ -87,6 +88,18 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
   useEffect(() => {
     fetchRBACData();
   }, []);
+
+  useEffect(() => {
+    if (!selectedUserForEdit && !resetPasswordUser) return;
+    const handleEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !savingRole && !savingPassword) {
+        setSelectedUserForEdit(null);
+        setResetPasswordUser(null);
+      }
+    };
+    window.addEventListener('keydown', handleEsc);
+    return () => window.removeEventListener('keydown', handleEsc);
+  }, [selectedUserForEdit, resetPasswordUser, savingRole, savingPassword]);
 
   const handleRoleChange = async () => {
     if (!selectedUserForEdit) return;
@@ -331,7 +344,7 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
               </span>
             </div>
             <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-white">
-              Role-Based Access Control (RBAC) Management
+              RBAC &amp; Accounts Management
             </h1>
             <p className="text-purple-200/80 text-sm mt-1 max-w-2xl">
               Centrally manage module permissions, action authorization, recruiter scoping, and team hierarchies.
@@ -468,6 +481,12 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
                 ) : (
                   filteredUsers.map((userItem) => {
                   const isRootSuperAdmin = userItem.email === 'novapulse739@gmail.com';
+                  const isSelf = userItem.email.toLowerCase() === String(currentUser.email || '').toLowerCase();
+                  const activeSuperAdmins = (overview?.users || []).filter(
+                    (u) => u.role === 'SUPER_ADMIN' && u.status === 'Active'
+                  ).length;
+                  const isLastActiveSuperAdmin =
+                    userItem.role === 'SUPER_ADMIN' && userItem.status === 'Active' && activeSuperAdmins <= 1;
                   const canManage = canManageTarget(userItem);
                   const canModifyRoles = currentUser.role === 'SUPER_ADMIN';
 
@@ -480,7 +499,7 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
                         </div>
                         {userItem.last_login && (
                           <div className="text-[10px] text-gray-400 mt-0.5">
-                            Last login: {new Date(userItem.last_login).toLocaleDateString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })}
+                            Last login: {formatDateTimeIST(userItem.last_login)}
                           </div>
                         )}
                       </td>
@@ -557,10 +576,15 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
                           {/* Toggle Active / Inactive Status */}
                           <button
                             onClick={() => handleToggleStatus(userItem)}
-                            disabled={!canManage || isRootSuperAdmin || actionProcessing === userItem.email}
+                            disabled={!canManage || isRootSuperAdmin || isSelf || isLastActiveSuperAdmin || actionProcessing === userItem.email}
+                            aria-label={`${userItem.status === 'Active' ? 'Deactivate' : 'Activate'} ${userItem.email}`}
                             title={
                               isRootSuperAdmin
                                 ? 'Root Super Admin cannot be deactivated'
+                                : isSelf
+                                ? 'You cannot deactivate your own account'
+                                : isLastActiveSuperAdmin
+                                ? 'Cannot deactivate the last active Super Admin'
                                 : !canManage
                                 ? 'Admins cannot modify Super Admin or Admin status'
                                 : userItem.status === 'Active'
@@ -568,7 +592,7 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
                                 : 'Activate account'
                             }
                             className={`px-2 py-1 rounded-md text-[11px] font-medium transition-colors border ${
-                              !canManage || isRootSuperAdmin
+                              !canManage || isRootSuperAdmin || isSelf || isLastActiveSuperAdmin
                                 ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
                                 : userItem.status === 'Active'
                                 ? 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100 cursor-pointer'
@@ -585,10 +609,18 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
                                 setSelectedUserForEdit(userItem);
                                 setEditRole(userItem.role);
                               }}
-                              disabled={isRootSuperAdmin}
-                              title={isRootSuperAdmin ? 'Root Super Admin role cannot be changed' : 'Change role'}
-                              className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                              disabled={isRootSuperAdmin || isSelf || isLastActiveSuperAdmin}
+                              title={
                                 isRootSuperAdmin
+                                  ? 'Root Super Admin role cannot be changed'
+                                  : isSelf
+                                  ? 'You cannot change your own role'
+                                  : isLastActiveSuperAdmin
+                                  ? 'Cannot demote the last active Super Admin'
+                                  : 'Change role'
+                              }
+                              className={`px-2 py-1 rounded-md text-[11px] font-medium border transition-colors ${
+                                isRootSuperAdmin || isSelf || isLastActiveSuperAdmin
                                   ? 'bg-gray-100 text-gray-400 border-gray-200 cursor-not-allowed'
                                   : 'bg-white border-gray-300 hover:border-purple-500 hover:text-purple-700 text-gray-700 cursor-pointer'
                               }`}
@@ -610,15 +642,26 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
 
       {/* Admin Reset Password Modal */}
       {resetPasswordUser && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in">
-          <div className="bg-white rounded-2xl shadow-2xl border border-gray-100 max-w-md w-full p-6 space-y-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reset User Password"
+          onClick={() => !savingPassword && setResetPasswordUser(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-xs p-4 animate-in fade-in"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-2xl shadow-2xl border border-gray-100 max-w-md w-full p-6 space-y-4"
+          >
             <div className="flex items-center justify-between border-b border-gray-100 pb-3">
               <div className="flex items-center gap-2 text-indigo-700 font-bold text-base">
                 <KeyRound className="w-5 h-5 text-indigo-600" />
                 <span>Reset User Password</span>
               </div>
               <button
-                onClick={() => setResetPasswordUser(null)}
+                type="button"
+                aria-label="Close reset password modal"
+                onClick={() => !savingPassword && setResetPasswordUser(null)}
                 className="text-gray-400 hover:text-gray-600 p-1 rounded-lg"
               >
                 ✕
@@ -718,15 +761,26 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
 
       {/* Role Modification Modal */}
       {selectedUserForEdit && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 animate-fadeIn">
-          <div className="bg-white rounded-xl shadow-2xl border border-gray-200 max-w-md w-full p-6 space-y-4">
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Change User Role"
+          onClick={() => !savingRole && setSelectedUserForEdit(null)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-xs p-4 animate-fadeIn"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white rounded-xl shadow-2xl border border-gray-200 max-w-md w-full p-6 space-y-4"
+          >
             <div className="flex items-center justify-between border-b border-gray-100 pb-3">
               <h3 className="text-base font-bold text-gray-900 flex items-center gap-2">
                 <ShieldCheck className="w-5 h-5 text-purple-600" />
                 Change User Role
               </h3>
               <button
-                onClick={() => setSelectedUserForEdit(null)}
+                type="button"
+                aria-label="Close role modification modal"
+                onClick={() => !savingRole && setSelectedUserForEdit(null)}
                 className="text-gray-400 hover:text-gray-600 text-lg"
               >
                 ✕
@@ -740,8 +794,9 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
             </div>
 
             <div className="space-y-1.5">
-              <label className="text-xs font-medium text-gray-700">Assign New Role</label>
+              <label htmlFor="rbac-assign-role" className="text-xs font-medium text-gray-700">Assign New Role</label>
               <select
+                id="rbac-assign-role"
                 aria-label="Assign New Role"
                 value={editRole}
                 onChange={(e) => setEditRole(e.target.value as UserRole)}
@@ -758,11 +813,11 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
 
             <div className="bg-purple-50 border border-purple-100 rounded-lg p-3 text-xs text-purple-800 space-y-1">
               <div className="font-semibold flex items-center gap-1.5">
-                <FileSpreadsheet className="w-3.5 h-3.5 text-purple-600" />
-                Live Google Sheet Sync Note:
+                <ShieldCheck className="w-3.5 h-3.5 text-purple-600" />
+                Live Cloud Firestore Sync:
               </div>
               <div>
-                Changing this role will immediately update the respective list key in the <code>CONFIGURATION</code> tab of the database.
+                Changing this role immediately updates the user&apos;s RBAC policy in Cloud Firestore.
               </div>
             </div>
 
@@ -949,7 +1004,7 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
                 className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-medium shadow-sm transition-colors disabled:opacity-50"
               >
                 {savingTeam ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                Save Team Mapping to Google Sheets
+                Save Team Mapping to Firestore
               </button>
             </div>
 
