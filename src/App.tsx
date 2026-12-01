@@ -239,32 +239,59 @@ export const App: React.FC = () => {
           }
         });
 
+        const loadedCandidates =
+          results[1].status === 'fulfilled' ? (((results[1].value as any)?.candidates as Candidate[]) || []) : [];
+        const loadedOpenings =
+          results[2].status === 'fulfilled' ? (((results[2].value as any)?.openings as Opening[]) || []) : [];
+        const loadedClients =
+          results[3].status === 'fulfilled' ? (((results[3].value as any)?.clients as Client[]) || []) : [];
+        const loadedInterviews =
+          results[4].status === 'fulfilled' ? (((results[4].value as any)?.interviews as InterviewItem[]) || []) : [];
+        const loadedLeads =
+          results[5].status === 'fulfilled' ? (((results[5].value as any)?.leads as LeadItem[]) || []) : [];
+        const loadedJoinings =
+          results[6].status === 'fulfilled' ? (((results[6].value as any)?.joinings as JoiningRecord[]) || []) : [];
+        const loadedHrs =
+          results[7].status === 'fulfilled' ? (((results[7].value as any)?.hrs as HRRecord[]) || []) : [];
+        const loadedRbacUsers =
+          results[8].status === 'fulfilled' ? (((results[8].value as any)?.users as RBACUser[]) || []) : [];
+
         if (results[0].status === 'fulfilled' && (results[0].value as any)?.dropdowns) {
           setDropdowns((results[0].value as any).dropdowns);
         }
-        if (results[1].status === 'fulfilled') {
-          setCandidates(((results[1].value as any)?.candidates as Candidate[]) || []);
+        if (results[1].status === 'fulfilled') setCandidates(loadedCandidates);
+        if (results[2].status === 'fulfilled') setOpenings(loadedOpenings);
+        if (results[3].status === 'fulfilled') setClients(loadedClients);
+        if (results[4].status === 'fulfilled') setInterviews(loadedInterviews);
+        if (results[5].status === 'fulfilled') setLeads(loadedLeads);
+        if (results[6].status === 'fulfilled') setJoinings(loadedJoinings);
+        if (results[7].status === 'fulfilled') setHrs(loadedHrs);
+        if (results[8].status === 'fulfilled') setRbacUsers(loadedRbacUsers);
+
+        // Detect collections that returned 0 records even though related CRM records reference them
+        const totalHrAssigned = loadedHrs.reduce(
+          (sum, h) => sum + (parseInt(String(h?.['Assigned Candidate Count'] || '0'), 10) || 0),
+          0
+        );
+        if (
+          can(currentUser, 'candidates.view') &&
+          results[1].status === 'fulfilled' &&
+          loadedCandidates.length === 0 &&
+          (loadedInterviews.length > 0 || loadedJoinings.length > 0 || totalHrAssigned > 0)
+        ) {
+          errors.push(
+            `Candidates: Cloud Firestore returned 0 documents (${loadedInterviews.length} interviews, ${loadedJoinings.length} joinings, and ${totalHrAssigned} HR-assigned candidates reference existing data). Verify the "candidates" collection in Firebase Console.`
+          );
         }
-        if (results[2].status === 'fulfilled') {
-          setOpenings(((results[2].value as any)?.openings as Opening[]) || []);
-        }
-        if (results[3].status === 'fulfilled') {
-          setClients(((results[3].value as any)?.clients as Client[]) || []);
-        }
-        if (results[4].status === 'fulfilled') {
-          setInterviews(((results[4].value as any)?.interviews as InterviewItem[]) || []);
-        }
-        if (results[5].status === 'fulfilled') {
-          setLeads(((results[5].value as any)?.leads as LeadItem[]) || []);
-        }
-        if (results[6].status === 'fulfilled') {
-          setJoinings(((results[6].value as any)?.joinings as JoiningRecord[]) || []);
-        }
-        if (results[7].status === 'fulfilled') {
-          setHrs(((results[7].value as any)?.hrs as HRRecord[]) || []);
-        }
-        if (results[8].status === 'fulfilled') {
-          setRbacUsers(((results[8].value as any)?.users as RBACUser[]) || []);
+        if (
+          can(currentUser, 'clients.view') &&
+          results[3].status === 'fulfilled' &&
+          loadedClients.length === 0 &&
+          (loadedOpenings.length > 0 || loadedJoinings.length > 0)
+        ) {
+          errors.push(
+            `Clients: Cloud Firestore returned 0 documents even though ${loadedOpenings.length} openings and ${loadedJoinings.length} joinings exist.`
+          );
         }
 
         if (errors.length > 0) {
@@ -591,6 +618,7 @@ export const App: React.FC = () => {
                     currentUser={currentUser}
                     candidates={candidates}
                     initialHrs={hrs}
+                    loadErrors={loadErrors}
                     onRefresh={() => loadAllData(true)}
                   />
                 )}

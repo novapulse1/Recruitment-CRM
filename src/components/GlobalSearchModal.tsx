@@ -80,9 +80,18 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
         {/* Results List */}
         <div className="max-h-[60vh] overflow-y-auto p-2 divide-y divide-border/50">
-          {filtered.length === 0 ? (
+          {!query.trim() && filtered.length === 0 ? (
+            <div className="py-12 px-4 text-center text-muted-foreground text-sm space-y-1">
+              <div className="font-medium text-foreground">Quick Candidate Search</div>
+              <div className="text-xs">
+                {candidates.length === 0
+                  ? 'Type a candidate ID, name, mobile, email, or client to search once candidates are loaded.'
+                  : 'Start typing a candidate ID (e.g. NP-CAN-000043), name, mobile, email, or client.'}
+              </div>
+            </div>
+          ) : filtered.length === 0 ? (
             <div className="py-12 text-center text-muted-foreground text-sm">
-              No matching candidates found for "{query}".
+              No matching candidates found for &quot;{query}&quot;.
             </div>
           ) : (
             filtered.map((c, i) => (

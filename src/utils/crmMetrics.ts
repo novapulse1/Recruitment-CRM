@@ -35,6 +35,7 @@ export interface InvoiceBreakdown {
   hasFee: boolean;
   feeType: string;
   feeValue: number | null;
+  feeModelLabel: string;
   baseAmount: number | null;
   gstPercent: number;
   gstAmount: number | null;
@@ -162,6 +163,15 @@ export function calculateInvoice(
     18;
 
   const isPercentage = String(feeType).toLowerCase().includes('percent') || String(feeType).includes('%');
+  const feeModelLabel =
+    feeValue !== null && feeValue > 0
+      ? isPercentage
+        ? `${feeValue}% of CTC`
+        : `Fixed ₹ ${Math.round(feeValue).toLocaleString('en-IN')}`
+      : fallbackInvoiceAmt !== null && fallbackInvoiceAmt > 0
+      ? `Fixed ₹ ${Math.round(fallbackInvoiceAmt).toLocaleString('en-IN')}`
+      : 'Fee not set';
+
   let baseAmount: number | null = null;
 
   if (feeValue !== null && feeValue > 0) {
@@ -183,6 +193,7 @@ export function calculateInvoice(
       hasFee: false,
       feeType,
       feeValue,
+      feeModelLabel,
       baseAmount: null,
       gstPercent,
       gstAmount: null,
@@ -200,6 +211,7 @@ export function calculateInvoice(
     hasFee: true,
     feeType,
     feeValue,
+    feeModelLabel,
     baseAmount,
     gstPercent,
     gstAmount,
@@ -211,30 +223,35 @@ export function calculateInvoice(
 }
 
 /**
- * Normalizes invoice status against explicit enum + due date.
+ * Normalizes invoice status against explicit enum + invoice number + due date.
+ * Draft / Not Raised invoices (with no invoice number) stay "Not Raised" and are never marked Overdue.
  */
 export function normalizeInvoiceStatus(
   rawStatus: string | null | undefined,
   dueDate: Date | null,
-  referenceNow: Date = new Date()
+  referenceNow: Date = new Date(),
+  invoiceNo?: string | null
 ): CanonicalInvoiceStatus {
   const s = String(rawStatus || '').trim().toLowerCase();
+  const hasInvoiceNo = Boolean(String(invoiceNo || '').trim());
+
   if (s === 'paid') return 'Paid';
-  if (s === 'invoiced' || s === 'raised' || s === 'sent') return 'Invoiced';
-  if (s === 'overdue') return 'Overdue';
   if (s === 'not raised' || s === 'draft' || s === '') {
-    if (dueDate && getDaysDifference(getTodayIST(referenceNow), dueDate) < 0) {
-      return 'Overdue';
-    }
     return 'Not Raised';
   }
-  if (s === 'pending') {
+  if (s === 'pending' && !hasInvoiceNo) {
+    return 'Not Raised';
+  }
+  if (s === 'overdue') {
+    return hasInvoiceNo ? 'Overdue' : 'Not Raised';
+  }
+  if (s === 'invoiced' || s === 'raised' || s === 'sent' || (s === 'pending' && hasInvoiceNo)) {
     if (dueDate && getDaysDifference(getTodayIST(referenceNow), dueDate) < 0) {
       return 'Overdue';
     }
-    return 'Pending';
+    return s === 'pending' ? 'Pending' : 'Invoiced';
   }
-  return 'Pending';
+  return hasInvoiceNo ? 'Pending' : 'Not Raised';
 }
 
 /**
@@ -250,7 +267,25 @@ export function enrichJoiningRecord(
 
   const currentToday = getTodayIST(referenceNow);
   const joiningDate = parseDateIST(joining.joiningDate);
-  const daysCompleted = joiningDate ? Math.max(0, getDaysDifference(joiningDate, currentToday)) : 0;
+  const empLower = String(joining.employmentStatus || '').trim().toLowerCase();
+  const isLeft = empLower === 'left' || empLower === 'exited' || empLower === 'dropped';
+  const exitDateObj = parseDateIST(joining.exitDate);
+  const storedDays = parseCurrency(joining.daysCompleted);
+
+  let daysCompleted = 0;
+  if (isLeft) {
+    if (joiningDate && exitDateObj) {
+      daysCompleted = Math.max(0, getDaysDifference(joiningDate, exitDateObj));
+    } else if (storedDays !== null && storedDays >= 0) {
+      daysCompleted = Math.round(storedDays);
+    } else if (joiningDate) {
+      daysCompleted = Math.max(0, getDaysDifference(joiningDate, currentToday));
+    }
+  } else if (joiningDate) {
+    daysCompleted = Math.max(0, getDaysDifference(joiningDate, currentToday));
+  } else if (storedDays !== null && storedDays >= 0) {
+    daysCompleted = Math.round(storedDays);
+  }
 
   // Replacement period: use client.replacementPeriodDays if configured, else 90 (or joining stored span)
   const clientRepDays = parseCurrency(client?.replacementPeriodDays);
@@ -273,7 +308,8 @@ export function enrichJoiningRecord(
     joining.joiningDate,
     repDaysForCalc,
     referenceNow,
-    joining.employmentStatus
+    joining.employmentStatus,
+    joining.exitDate
   );
 
   // Invoice Due Date: joiningDate + client.invoiceAfterDays when configured; otherwise stored due date or +30
@@ -288,10 +324,19 @@ export function enrichJoiningRecord(
   }
 
   const daysUntilInvoiceDue = dueDateObj ? getDaysDifference(currentToday, dueDateObj) : null;
-  const normalizedInvoiceStatus = normalizeInvoiceStatus(joining.invoiceStatus, dueDateObj, referenceNow);
+  const normalizedInvoiceStatus = normalizeInvoiceStatus(
+    joining.invoiceStatus,
+    dueDateObj,
+    referenceNow,
+    joining.invoiceNo
+  );
   const isPaid = normalizedInvoiceStatus === 'Paid';
-  const isInvoiceOverdue = !isPaid && daysUntilInvoiceDue !== null && daysUntilInvoiceDue < 0;
-  const isInvoiceDueSoon = !isPaid && daysUntilInvoiceDue !== null && daysUntilInvoiceDue >= 0 && daysUntilInvoiceDue <= 7;
+  const isNotRaised = normalizedInvoiceStatus === 'Not Raised';
+  const isInvoiceOverdue =
+    normalizedInvoiceStatus === 'Overdue' ||
+    (!isPaid && !isNotRaised && daysUntilInvoiceDue !== null && daysUntilInvoiceDue < 0);
+  const isInvoiceDueSoon =
+    !isPaid && !isNotRaised && daysUntilInvoiceDue !== null && daysUntilInvoiceDue >= 0 && daysUntilInvoiceDue <= 7;
 
   return {
     ...joining,
@@ -316,12 +361,14 @@ export function enrichJoiningRecord(
 
 /**
  * Shared Billing totals selector used across Dashboard, Reports, and Joinings & Billing.
+ * Keeps Draft / Not Raised invoices out of totalInvoiced and invoicedPending.
  */
 export function computeBillingSummary(enrichedJoinings: EnrichedJoining[]) {
   let totalInvoiced = 0;
   let realizedPaid = 0;
   let invoicedPending = 0;
   let notRaised = 0;
+  let notRaisedCount = 0;
   let dueSoonCount = 0;
   let overdueCount = 0;
   let activeGuarantees = 0;
@@ -329,15 +376,16 @@ export function computeBillingSummary(enrichedJoinings: EnrichedJoining[]) {
 
   for (const j of enrichedJoinings) {
     const amt = j.invoice.totalAmount || 0;
-    totalInvoiced += amt;
 
-    if (j.normalizedInvoiceStatus === 'Paid') {
-      realizedPaid += amt;
-    } else if (j.normalizedInvoiceStatus === 'Not Raised') {
+    if (j.normalizedInvoiceStatus === 'Not Raised') {
       notRaised += amt;
-      invoicedPending += amt;
+      notRaisedCount++;
+    } else if (j.normalizedInvoiceStatus === 'Paid') {
+      totalInvoiced += amt;
+      realizedPaid += amt;
     } else {
-      // Pending, Invoiced, Overdue
+      // Pending, Invoiced, Overdue (raised invoices awaiting collection)
+      totalInvoiced += amt;
       invoicedPending += amt;
     }
 
@@ -354,6 +402,7 @@ export function computeBillingSummary(enrichedJoinings: EnrichedJoining[]) {
     realizedPaid,
     invoicedPending,
     notRaised,
+    notRaisedCount,
     dueSoonCount,
     overdueCount,
     activeGuarantees,
@@ -372,25 +421,33 @@ export function buildNormalizedInterviews(
 ): NormalizedInterview[] {
   const candMap = new Map<string, Candidate>();
   (candidates || []).forEach((c) => {
-    if (c && c['Candidate ID'] && !isTestCandidate(c)) {
-      candMap.set(c['Candidate ID'], c);
+    const cid = String(c?.['Candidate ID'] || '').trim().toUpperCase();
+    if (c && cid && !isTestCandidate(c)) {
+      candMap.set(cid, c);
     }
   });
 
   const grouped = new Map<string, InterviewItem[]>();
   (interviews || []).forEach((item) => {
-    if (!item || !item.candidateId) return;
-    const cand = candMap.get(item.candidateId);
+    if (!item) return;
+    const rawId = String(item.candidateId || (item as any)['Candidate ID'] || '').trim();
+    if (!rawId) return;
+    const normKey = rawId.toUpperCase();
+    const cand = candMap.get(normKey);
     if (cand && isTestCandidate(cand)) return;
-    const list = grouped.get(item.candidateId) || [];
-    list.push(item);
-    grouped.set(item.candidateId, list);
+    const canonicalId = cand?.['Candidate ID'] || rawId;
+    const list = grouped.get(canonicalId) || [];
+    list.push({
+      ...item,
+      candidateId: canonicalId
+    });
+    grouped.set(canonicalId, list);
   });
 
   // Include candidates with Interview Scheduled / Interview Date who lack a doc in interviews collection
   (candidates || []).forEach((c) => {
     if (!c || isTestCandidate(c)) return;
-    const id = c['Candidate ID'];
+    const id = String(c['Candidate ID'] || '').trim();
     if (!id) return;
     const isInterviewStage =
       c['Pipeline Stage'] === 'Interview Scheduled' ||
@@ -416,7 +473,7 @@ export function buildNormalizedInterviews(
   const deduplicated: NormalizedInterview[] = [];
 
   grouped.forEach((items, candidateId) => {
-    const cand = candMap.get(candidateId);
+    const cand = candMap.get(candidateId.trim().toUpperCase());
 
     items.sort((a, b) => {
       const da = parseDateIST(a.interviewDate)?.getTime() || 0;
@@ -430,24 +487,28 @@ export function buildNormalizedInterviews(
       cand?.['Interview Date'] ||
       '';
 
+    const rawLatestClient = String(latest.clientName || (latest as any)['Client Name'] || '').trim();
     const effectiveClient =
-      (latest.clientName && latest.clientName !== 'Client not set' ? latest.clientName : '') ||
-      cand?.['Client Name'] ||
+      (rawLatestClient && rawLatestClient !== '-' && rawLatestClient !== 'Client not set' ? rawLatestClient : '') ||
+      String(cand?.['Client Name'] || '').trim() ||
       'Client not set';
 
+    const rawLatestRole = String(latest.designation || (latest as any)['Designation Applied'] || (latest as any)['Position / Role'] || '').trim();
     const effectiveDesignation =
-      (latest.designation && latest.designation !== 'General' ? latest.designation : '') ||
-      cand?.['Designation Applied'] ||
+      (rawLatestRole && rawLatestRole !== '-' && rawLatestRole !== 'General' ? rawLatestRole : '') ||
+      String(cand?.['Designation Applied'] || '').trim() ||
       'General';
 
+    const rawLatestMobile = String(latest.mobile || (latest as any)['Mobile Number'] || '').trim();
     const effectiveMobile =
-      (latest.mobile && latest.mobile !== '-' ? latest.mobile : '') ||
-      cand?.['Mobile Number'] ||
+      (rawLatestMobile && rawLatestMobile !== '-' ? rawLatestMobile : '') ||
+      String(cand?.['Mobile Number'] || '').trim() ||
       '';
 
+    const rawLatestHR = String(latest.assignedHR || (latest as any)['Assigned HR'] || '').trim();
     const effectiveHR =
-      (latest.assignedHR && latest.assignedHR !== 'Unassigned' ? latest.assignedHR : '') ||
-      cand?.['Assigned HR'] ||
+      (rawLatestHR && rawLatestHR !== '-' && rawLatestHR !== 'Unassigned' ? rawLatestHR : '') ||
+      String(cand?.['Assigned HR'] || '').trim() ||
       'Unassigned';
 
     const effectiveHREmail = latest.hrEmail || cand?.['HR Email'] || '';
@@ -497,12 +558,14 @@ export function computeClientLiveStats(
   clients: Client[],
   openings: Opening[],
   candidates: Candidate[],
-  joinings: JoiningRecord[]
+  joinings: JoiningRecord[],
+  interviews: InterviewItem[] = []
 ): ClientWithLiveStats[] {
   const safeClients = (clients || []).map(normalizeClientRecord);
   const safeOpenings = openings || [];
   const safeCandidates = (candidates || []).filter((c) => c && !isTestCandidate(c));
   const safeJoinings = joinings || [];
+  const normInterviews = buildNormalizedInterviews(interviews, safeCandidates);
 
   const matchesClient = (
     cl: Client,
@@ -526,31 +589,52 @@ export function computeClientLiveStats(
     const clientCands = safeCandidates.filter((c) =>
       matchesClient(cl, c.clientId, c['Client Name'])
     );
-
-    const linedUpCount = clientCands.filter(
-      (c) =>
-        (c['Interview Date'] && c['Interview Date'] !== '-') ||
-        c['Pipeline Stage'] === 'Interview Scheduled' ||
-        c['Sub-Disposition'] === 'Interview Schedule'
-    ).length;
-
-    const selectedCount = clientCands.filter(
-      (c) => c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined'
-    ).length;
-
+    const clientInterviews = normInterviews.filter((i) =>
+      matchesClient(cl, i.clientId, i.clientName)
+    );
     const clientPlacements = safeJoinings.filter((j) =>
-      matchesClient(cl, (j as any).clientId, j.clientName)
+      matchesClient(cl, j.clientId, j.clientName)
     );
 
-    const joinedFromCands = clientCands.filter((c) => c['Joining Status'] === 'Joined').length;
-    const joinedCount = Math.max(clientPlacements.length, joinedFromCands);
+    // Union by candidate ID so joined/interview records are counted toward Selected & Lined Up
+    const joinedIds = new Set<string>();
+    clientPlacements.forEach((j, idx) => {
+      joinedIds.add(String(j.candidateId || `join-${idx}`).trim());
+    });
+    clientCands.forEach((c) => {
+      if (c['Joining Status'] === 'Joined') {
+        joinedIds.add(String(c['Candidate ID']).trim());
+      }
+    });
+
+    const selectedIds = new Set<string>(joinedIds);
+    clientCands.forEach((c) => {
+      if (c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined') {
+        selectedIds.add(String(c['Candidate ID']).trim());
+      }
+    });
+
+    const linedUpIds = new Set<string>(selectedIds);
+    clientInterviews.forEach((i) => {
+      linedUpIds.add(String(i.candidateId).trim());
+    });
+    clientCands.forEach((c) => {
+      if (
+        (c['Interview Date'] && c['Interview Date'] !== '-') ||
+        c['Pipeline Stage'] === 'Interview Scheduled' ||
+        c['Pipeline Stage'] === 'Interview Attended' ||
+        c['Sub-Disposition'] === 'Interview Schedule'
+      ) {
+        linedUpIds.add(String(c['Candidate ID']).trim());
+      }
+    });
 
     return {
       ...cl,
       activeOpeningsCount,
-      linedUpCount,
-      selectedCount,
-      joinedCount,
+      linedUpCount: linedUpIds.size,
+      selectedCount: selectedIds.size,
+      joinedCount: joinedIds.size,
       clientOpenings,
       clientPlacements
     };
@@ -615,7 +699,7 @@ export function deduplicateHRRecords(hrs: HRRecord[], candidates: Candidate[] = 
  */
 export function getActiveRecruiterNames(
   hrs: HRRecord[] = [],
-  users: RBACUser[] = [],
+  users: Array<Partial<RBACUser> & { name?: string; email?: string; role?: string }> = [],
   candidates: Candidate[] = []
 ): string[] {
   const byEmail = new Map<string, string>();
@@ -645,7 +729,7 @@ export function getActiveRecruiterNames(
     const isRecruiter = u.role === 'HR_RECRUITER' || u.role === 'HR';
     const active = String(u.status || 'Active').toLowerCase() === 'active';
     if (isRecruiter) {
-      register(u.name.replace(/\s*\(Recruiter\)\s*/i, '').trim(), u.email, active);
+      register((u.name || '').replace(/\s*\(Recruiter\)\s*/i, '').trim(), u.email, active);
     }
   });
 
@@ -712,7 +796,10 @@ export function computeRecruiterScorecards(
       hrCands.filter((c) => c['Interview Status'] === 'Attended' || c['Pipeline Stage'] === 'Interview Attended').length,
       hrInts.filter((i) => String(i.interviewStatus || '').toLowerCase() === 'attended').length
     );
-    const selected = hrCands.filter((c) => c['Selection Status'] === 'Selected').length;
+    const selected = Math.max(
+      hrCands.filter((c) => c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined').length,
+      hrJoins.length
+    );
     const joined = Math.max(
       hrCands.filter((c) => c['Joining Status'] === 'Joined').length,
       hrJoins.length
@@ -769,7 +856,10 @@ export function computeDashboardMetricsFromCollections(
     safeCands.filter((c) => c['Interview Status'] === 'Attended' || c['Pipeline Stage'] === 'Interview Attended').length,
     normInterviews.filter((i) => String(i.interviewStatus || '').toLowerCase() === 'attended').length
   );
-  const selected = safeCands.filter((c) => c['Selection Status'] === 'Selected').length;
+  const selected = Math.max(
+    safeCands.filter((c) => c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined').length,
+    enrichedJoinings.length
+  );
   const joined = Math.max(
     safeCands.filter((c) => c['Joining Status'] === 'Joined').length,
     enrichedJoinings.length

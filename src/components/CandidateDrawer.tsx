@@ -148,7 +148,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
       setFormData(res?.candidate || {});
       setAudits(res?.audits || []);
       setInterviews(res?.interviews || []);
-      setReschedule(res?.reschedule || null);
+      setReschedule(null);
     } catch (e: any) {
       alert('Failed to load candidate: ' + e.message);
     } finally {

@@ -123,7 +123,9 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
         op['Opening ID']?.toLowerCase().includes(q) ||
         op['Position / Role']?.toLowerCase().includes(q) ||
         op['Client Name']?.toLowerCase().includes(q) ||
-        op['Skills Required']?.toLowerCase().includes(q)
+        op['Skills Required']?.toLowerCase().includes(q) ||
+        op['Job Location (City)']?.toLowerCase().includes(q) ||
+        op['Office / Interview Address']?.toLowerCase().includes(q)
       );
     }
     return true;

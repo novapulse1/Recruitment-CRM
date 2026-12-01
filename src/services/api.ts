@@ -23,13 +23,8 @@ import type {
   Candidate,
   Client,
   Opening,
-  JoiningRecord,
-  InterviewItem,
   LeadItem,
-  HRRecord,
   AuditLogEntry,
-  DuplicateLogEntry,
-  DropdownOption,
   DashboardMetrics,
   User,
   UserRole,
@@ -76,8 +71,8 @@ class ApiClient {
               (fbUser.email.toLowerCase() === 'novapulse739@gmail.com' ? 'SUPER_ADMIN' : 'HR_RECRUITER');
             const teamEmails =
               resolvedRole === 'RECRUITMENT_MANAGER'
-                ? await this.fetchManagerTeam(fbUser.email, profile?.teamRecruiterEmails)
-                : profile?.teamRecruiterEmails;
+                ? await this.fetchManagerTeam(fbUser.email, (profile as any)?.teamRecruiterEmails)
+                : (profile as any)?.teamRecruiterEmails;
 
             this.currentUser = {
               authenticated: true,
@@ -229,8 +224,8 @@ class ApiClient {
         profile?.role || (emailToUse === 'novapulse739@gmail.com' ? 'SUPER_ADMIN' : 'HR_RECRUITER');
       const teamEmails =
         role === 'RECRUITMENT_MANAGER'
-          ? await this.fetchManagerTeam(emailToUse, profile?.teamRecruiterEmails)
-          : profile?.teamRecruiterEmails;
+          ? await this.fetchManagerTeam(emailToUse, (profile as any)?.teamRecruiterEmails)
+          : (profile as any)?.teamRecruiterEmails;
 
       // Audit Log
       await firestoreService.logAuditEntry({
@@ -268,20 +263,23 @@ class ApiClient {
   }
 
   private async fetchManagerTeam(email: string, fallback?: string[]): Promise<string[]> {
-    if (!db) return fallback || ['hr@novapulse.co.in', 'gjigyasa11@gmail.com'];
+    const cleanFallback = Array.isArray(fallback)
+      ? fallback.map((e) => String(e).trim().toLowerCase()).filter(Boolean)
+      : [];
+    if (!db) return cleanFallback;
     try {
       const snap = await getDoc(doc(db, 'config', 'team_mappings'));
       if (snap.exists()) {
         const data = snap.data() as Record<string, string[]>;
         const mapped = data[email.toLowerCase()];
-        if (Array.isArray(mapped) && mapped.length > 0) {
-          return mapped.map((e) => String(e).toLowerCase());
+        if (Array.isArray(mapped)) {
+          return mapped.map((e) => String(e).trim().toLowerCase()).filter(Boolean);
         }
       }
     } catch {
-      // Fallback to default mapping
+      // Fall back to user profile mapping (no hardcoded emails)
     }
-    return fallback && fallback.length > 0 ? fallback : ['hr@novapulse.co.in', 'gjigyasa11@gmail.com'];
+    return cleanFallback;
   }
 
   private async fetchUserProfile(uid: string, email: string) {
@@ -300,8 +298,12 @@ class ApiClient {
 
     if (!querySnap.empty) {
       const data = querySnap.docs[0].data();
-      // Link document by uid for fast lookup and mark uid so duplicates can be deduplicated
-      await setDoc(userDocRef, { ...data, uid }, { merge: true });
+      // Link document by uid for fast lookup; ignore if security rules restrict client create
+      try {
+        await setDoc(userDocRef, { ...data, uid }, { merge: true });
+      } catch (linkErr) {
+        console.warn('Could not link user doc by UID (non-fatal):', linkErr);
+      }
       return { ...data, uid };
     }
 
@@ -527,27 +529,17 @@ class ApiClient {
     };
   }
 
-  async getCandidates(filters: Record<string, any> = {}) {
+  async pingBackend() {
+    return firestoreService.pingFirestoreHealth();
+  }
+
+  async getCandidates(_filters: Record<string, any> = {}) {
     const candidates = await firestoreService.getCandidatesFromFirestore(this.currentUser);
     return { candidates };
   }
 
   async getCandidate(candidateId: string) {
-    const candidates = await firestoreService.getCandidatesFromFirestore(this.currentUser);
-    const candidate = candidates.find((c) => c['Candidate ID'] === candidateId);
-    if (!candidate) {
-      throw new Error(`Candidate ${candidateId} not found`);
-    }
-    const audits = await firestoreService.getAuditsFromFirestore();
-    const candidateAudits = audits.filter((a) => a['Candidate ID'] === candidateId);
-    const interviews = await firestoreService.getInterviewsFromFirestore();
-    const candidateInterviews = interviews.filter((i) => i.candidateId === candidateId);
-
-    return {
-      candidate,
-      audits: candidateAudits,
-      interviews: candidateInterviews
-    };
+    return firestoreService.getCandidateByIdFromFirestore(candidateId, this.currentUser);
   }
 
   async createCandidate(candidateData: Partial<Candidate>, allowDuplicateOverride: boolean = false) {
@@ -697,10 +689,9 @@ class ApiClient {
   async addHR(hrData: { hrName: string; hrEmail: string }) {
     const created = await firestoreService.addHRToFirestore(
       {
-        name: hrData.hrName,
-        email: hrData.hrEmail,
-        status: 'Active',
-        role: 'HR'
+        'HR Name': hrData.hrName,
+        'HR Email': hrData.hrEmail,
+        'Active Status': 'Active'
       },
       this.currentUser
     );

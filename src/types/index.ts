@@ -155,6 +155,7 @@ export interface Client {
 export interface JoiningRecord {
   _rowIndex?: number;
   candidateId: string;
+  clientId?: string;
   candidateName: string;
   clientName: string;
   designation: string;
@@ -170,7 +171,7 @@ export interface JoiningRecord {
   employmentStatus: string;
   exitDate: string;
   earlyExitDecision: string;
-  invoiceStatus: 'Pending' | 'Invoiced' | 'Paid' | 'Overdue' | string;
+  invoiceStatus: 'Not Raised' | 'Pending' | 'Invoiced' | 'Paid' | 'Overdue' | string;
   invoiceNo: string;
   invoiceDate: string;
   paymentReceivedOn: string;
@@ -184,6 +185,8 @@ export interface JoiningRecord {
 }
 
 export interface InterviewItem {
+  interviewId?: string;
+  clientId?: string;
   candidateId: string;
   candidateName: string;
   mobile: string;

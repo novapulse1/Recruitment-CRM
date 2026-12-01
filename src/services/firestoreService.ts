@@ -14,7 +14,6 @@ import {
   setDoc,
   addDoc,
   updateDoc,
-  deleteDoc,
   query,
   where,
   orderBy,
@@ -49,6 +48,49 @@ function requireDb() {
     throw new Error('Cloud Firestore is not initialized. Please verify Firebase environment variables.');
   }
   return db;
+}
+
+const recentCallAttemptTimestamps = new Map<string, number>();
+const CALL_AUDIT_COOLDOWN_MS = 5000;
+
+export async function pingFirestoreHealth(): Promise<{
+  connected: boolean;
+  latencyMs: number;
+  error?: string;
+}> {
+  const started = Date.now();
+  try {
+    const firestore = requireDb();
+    await getDoc(doc(firestore, 'dropdowns', 'categories'));
+    return {
+      connected: true,
+      latencyMs: Date.now() - started
+    };
+  } catch (err: any) {
+    return {
+      connected: false,
+      latencyMs: Date.now() - started,
+      error: err?.message || err?.code || 'Unable to reach Cloud Firestore'
+    };
+  }
+}
+
+export async function getManagerTeamFromFirestore(managerEmail: string): Promise<string[]> {
+  if (!managerEmail) return [];
+  try {
+    const firestore = requireDb();
+    const snap = await getDoc(doc(firestore, 'config', 'team_mappings'));
+    if (snap.exists()) {
+      const data = snap.data() as Record<string, unknown>;
+      const list = data[managerEmail.trim().toLowerCase()];
+      if (Array.isArray(list)) {
+        return list.map((e) => String(e).trim().toLowerCase()).filter(Boolean);
+      }
+    }
+  } catch (err) {
+    console.warn('Failed to fetch manager team mapping from Firestore:', err);
+  }
+  return [];
 }
 
 // ==================== CANDIDATES ====================
@@ -101,11 +143,15 @@ export async function getCandidatesFromFirestore(user: User): Promise<Candidate[
     candidates.push(normalizeCandidateRecord(withId));
   });
 
-  // For managers: filter team recruiters in memory
+  // For managers: filter team recruiters using Firestore config/team_mappings
   if (user.role === 'RECRUITMENT_MANAGER') {
-    const team = (user.teamRecruiterEmails || ['hr@novapulse.co.in', 'gjigyasa11@gmail.com']).map((e) => e.toLowerCase());
+    const mappedTeam =
+      user.teamRecruiterEmails && user.teamRecruiterEmails.length > 0
+        ? user.teamRecruiterEmails
+        : await getManagerTeamFromFirestore(user.email);
+    const team = mappedTeam.map((e) => e.trim().toLowerCase()).filter(Boolean);
     return candidates.filter((c) => {
-      const cEmail = String(c['HR Email'] || '').toLowerCase();
+      const cEmail = String(c['HR Email'] || '').trim().toLowerCase();
       return team.includes(cEmail) || cEmail === user.email.toLowerCase();
     });
   }
@@ -114,10 +160,100 @@ export async function getCandidatesFromFirestore(user: User): Promise<Candidate[
 }
 
 /**
+ * Fetches a single candidate by document ID (or fallback Candidate ID query)
+ * along with candidate-scoped audits and interviews — avoids full collection downloads.
+ */
+export async function getCandidateByIdFromFirestore(
+  candidateId: string,
+  user: User
+): Promise<{
+  candidate: Candidate;
+  audits: AuditLogEntry[];
+  interviews: InterviewItem[];
+}> {
+  const firestore = requireDb();
+  const cleanId = String(candidateId || '').trim();
+  if (!cleanId) {
+    throw new Error('Candidate ID is required.');
+  }
+
+  const candRef = doc(firestore, 'candidates', cleanId);
+  const candSnap = await getDoc(candRef);
+
+  let rawCandidate: Candidate | null = null;
+  if (candSnap.exists()) {
+    const data = candSnap.data() as Candidate;
+    rawCandidate = !data['Candidate ID'] ? { ...data, 'Candidate ID': candSnap.id } : data;
+  } else {
+    const fallbackSnap = await getDocs(
+      query(collection(firestore, 'candidates'), where('Candidate ID', '==', cleanId), limit(1))
+    );
+    if (!fallbackSnap.empty) {
+      const first = fallbackSnap.docs[0];
+      const data = first.data() as Candidate;
+      rawCandidate = !data['Candidate ID'] ? { ...data, 'Candidate ID': cleanId } : data;
+    }
+  }
+
+  if (!rawCandidate) {
+    throw new Error(`Candidate ${cleanId} not found`);
+  }
+
+  const candidate = normalizeCandidateRecord(rawCandidate);
+  const candHrEmail = String(candidate['HR Email'] || '').trim().toLowerCase();
+  const userEmail = String(user.email || '').trim().toLowerCase();
+
+  if ((user.role === 'HR_RECRUITER' || user.role === 'HR') && candHrEmail !== userEmail) {
+    throw new Error(`You do not have permission to view candidate ${cleanId}.`);
+  }
+  if (user.role === 'RECRUITMENT_MANAGER') {
+    const team = (
+      user.teamRecruiterEmails && user.teamRecruiterEmails.length > 0
+        ? user.teamRecruiterEmails
+        : await getManagerTeamFromFirestore(user.email)
+    ).map((e) => e.trim().toLowerCase());
+    if (candHrEmail !== userEmail && !team.includes(candHrEmail)) {
+      throw new Error(`Candidate ${cleanId} is outside your mapped team scope.`);
+    }
+  }
+
+  const [auditsResult, interviewsResult] = await Promise.allSettled([
+    getDocs(query(collection(firestore, 'audits'), where('Candidate ID', '==', cleanId), limit(100))),
+    getDocs(query(collection(firestore, 'interviews'), where('candidateId', '==', cleanId), limit(50)))
+  ]);
+
+  const audits: (AuditLogEntry & { _sortMs?: number })[] = [];
+  if (auditsResult.status === 'fulfilled') {
+    auditsResult.value.forEach((d) => {
+      const data = d.data() as any;
+      const parsedTime = parseAnyTimestamp(data.createdAt) || parseAnyTimestamp(data.Timestamp);
+      audits.push({
+        ...data,
+        Timestamp: parsedTime ? formatDateTimeIST(parsedTime) : String(data.Timestamp || '-'),
+        _sortMs: parsedTime ? parsedTime.getTime() : 0
+      });
+    });
+    audits.sort((a, b) => (b._sortMs || 0) - (a._sortMs || 0));
+  }
+
+  const interviews: InterviewItem[] = [];
+  if (interviewsResult.status === 'fulfilled') {
+    interviewsResult.value.forEach((d) => {
+      interviews.push(d.data() as InterviewItem);
+    });
+  }
+
+  return {
+    candidate,
+    audits: audits.map(({ _sortMs, ...rest }) => rest as AuditLogEntry),
+    interviews
+  };
+}
+
+/**
  * Atomically reserves a block of `count` sequential Candidate IDs.
- * Retries up to 3 times with exponential backoff on transaction contention.
- * Never falls back to a random timestamp.
- * Ensures the counter starts at or above the historical maximum (1158).
+ * Verifies against both `candidates` and `joinings` collections so collided/imported IDs
+ * can never be re-issued. Retries up to 8 times advancing past any existing IDs.
  */
 export async function reserveCandidateIds(count: number = 1, userEmail?: string): Promise<string[]> {
   const firestore = requireDb();
@@ -125,15 +261,16 @@ export async function reserveCandidateIds(count: number = 1, userEmail?: string)
   const HISTORICAL_MAX_ID_NUM = 1158;
 
   let attempts = 0;
-  const maxAttempts = 3;
+  const maxAttempts = 8;
   let lastError: any = null;
+  let minFloor = HISTORICAL_MAX_ID_NUM;
 
   while (attempts < maxAttempts) {
     attempts++;
     try {
       const allocatedIds = await runTransaction(firestore, async (transaction) => {
         const counterSnap = await transaction.get(counterRef);
-        let currentMax = HISTORICAL_MAX_ID_NUM;
+        let currentMax = minFloor;
         if (counterSnap.exists()) {
           const data = counterSnap.data();
           const storedNum = Number(data?.lastCandidateNum);
@@ -163,10 +300,16 @@ export async function reserveCandidateIds(count: number = 1, userEmail?: string)
         return ids;
       });
 
-      // Verify that the allocated IDs do not already exist in Firestore (collision check)
+      // Verify none of the allocated IDs already exist in candidates or joinings
       for (const id of allocatedIds) {
-        const existing = await getDoc(doc(firestore, 'candidates', id));
-        if (existing.exists()) {
+        const [candDocSnap, joinDocSnap, candFieldSnap] = await Promise.all([
+          getDoc(doc(firestore, 'candidates', id)),
+          getDoc(doc(firestore, 'joinings', id)),
+          getDocs(query(collection(firestore, 'candidates'), where('Candidate ID', '==', id), limit(1)))
+        ]);
+        if (candDocSnap.exists() || joinDocSnap.exists() || !candFieldSnap.empty) {
+          const parsedNum = Number(id.replace(/\D/g, '')) || 0;
+          if (parsedNum > minFloor) minFloor = parsedNum;
           throw new Error(`Candidate ID collision detected for ${id}. Advancing counter.`);
         }
       }
@@ -176,7 +319,7 @@ export async function reserveCandidateIds(count: number = 1, userEmail?: string)
       lastError = err;
       console.warn(`[reserveCandidateIds] Attempt ${attempts} failed:`, err.message);
       if (attempts < maxAttempts) {
-        await new Promise((res) => setTimeout(res, 150 * Math.pow(2, attempts)));
+        await new Promise((res) => setTimeout(res, 150 * Math.pow(2, Math.min(attempts, 4))));
       }
     }
   }
@@ -186,15 +329,17 @@ export async function reserveCandidateIds(count: number = 1, userEmail?: string)
 
 export async function addCandidateToFirestore(candidate: Partial<Candidate>, user: User): Promise<Candidate> {
   const firestore = requireDb();
-  let candidateId = candidate['Candidate ID'];
+  let candidateId = String(candidate['Candidate ID'] || '').trim();
 
   if (!candidateId) {
     const [allocatedId] = await reserveCandidateIds(1, user.email);
     candidateId = allocatedId;
   } else {
-    // Check if ID already exists
-    const existingSnap = await getDoc(doc(firestore, 'candidates', candidateId));
-    if (existingSnap.exists()) {
+    const [existingDoc, existingQuery] = await Promise.all([
+      getDoc(doc(firestore, 'candidates', candidateId)),
+      getDocs(query(collection(firestore, 'candidates'), where('Candidate ID', '==', candidateId), limit(1)))
+    ]);
+    if (existingDoc.exists() || !existingQuery.empty) {
       throw new Error(`Candidate with ID ${candidateId} already exists in Firestore. Duplicate IDs are not permitted.`);
     }
   }
@@ -212,7 +357,15 @@ export async function addCandidateToFirestore(candidate: Partial<Candidate>, use
     'Record Version': 1
   } as Candidate;
 
-  await setDoc(doc(firestore, 'candidates', candidateId), newCandidate);
+  // Atomic non-overwriting write to prevent race-condition duplicates
+  const candRef = doc(firestore, 'candidates', candidateId);
+  await runTransaction(firestore, async (transaction) => {
+    const snap = await transaction.get(candRef);
+    if (snap.exists()) {
+      throw new Error(`Candidate with ID ${candidateId} already exists in Firestore. Duplicate IDs are not permitted.`);
+    }
+    transaction.set(candRef, newCandidate);
+  });
 
   // Audit Log
   await logAuditEntry({
@@ -268,7 +421,7 @@ export async function updateCandidateInFirestore(
     'Candidate ID': candidateId,
     'Last Updated': nowStr,
     'Last Updated By': user.email,
-    'Record Version': (existing['Record Version'] || 1) + 1
+    'Record Version': (Number(existing['Record Version']) || 1) + 1
   };
 
   await setDoc(docRef, merged, { merge: true });
@@ -735,6 +888,16 @@ export async function updateHRInFirestore(hrId: string, updates: Partial<HRRecor
 
 export async function logAuditEntry(entry: Partial<AuditLogEntry>): Promise<void> {
   try {
+    if (entry.Action === 'CALL_ATTEMPT') {
+      const candKey = `${String(entry['Candidate ID'] || '').trim()}|${String(entry['Updated By'] || '').trim().toLowerCase()}`;
+      const now = Date.now();
+      const prevAt = recentCallAttemptTimestamps.get(candKey) || 0;
+      if (now - prevAt < CALL_AUDIT_COOLDOWN_MS) {
+        return;
+      }
+      recentCallAttemptTimestamps.set(candKey, now);
+    }
+
     const firestore = requireDb();
     await addDoc(collection(firestore, 'audits'), {
       ...entry,
@@ -919,7 +1082,7 @@ export async function getRBACOverviewFromFirestore(user: User): Promise<RBACOver
   const rawTeamMapping: Record<string, string[]> =
     teamMapSnap && teamMapSnap.exists()
       ? (teamMapSnap.data() as Record<string, string[]>)
-      : { 'manager@novapulse.co.in': ['hr@novapulse.co.in', 'gjigyasa11@gmail.com'] };
+      : {};
 
   const teamMapping: Record<string, string[]> = {};
   Object.entries(rawTeamMapping).forEach(([mgr, list]) => {
@@ -984,7 +1147,7 @@ export async function getRBACOverviewFromFirestore(user: User): Promise<RBACOver
     const defaultTeamUsers: RBACUser[] = [
       { user_id: 'superadmin', email: 'novapulse739@gmail.com', name: 'Super Administrator', role: 'SUPER_ADMIN', status: 'Active' },
       { user_id: 'admin', email: 'admin@novapulse.co.in', name: 'Recruitment Admin', role: 'ADMIN', status: 'Active' },
-      { user_id: 'manager', email: 'manager@novapulse.co.in', name: 'Recruitment Manager', role: 'RECRUITMENT_MANAGER', status: 'Active', teamRecruiterEmails: teamMapping['manager@novapulse.co.in'] || ['hr@novapulse.co.in', 'gjigyasa11@gmail.com'] },
+      { user_id: 'manager', email: 'manager@novapulse.co.in', name: 'Recruitment Manager', role: 'RECRUITMENT_MANAGER', status: 'Active', teamRecruiterEmails: teamMapping['manager@novapulse.co.in'] || [] },
       { user_id: 'anshu', email: 'hr@novapulse.co.in', name: 'Anshu', role: 'HR_RECRUITER', status: 'Active' },
       { user_id: 'jigyasa', email: 'gjigyasa11@gmail.com', name: 'Jigyasha', role: 'HR_RECRUITER', status: 'Active' },
       { user_id: 'finance', email: 'finance@novapulse.co.in', name: 'Finance Officer', role: 'FINANCE', status: 'Active' }

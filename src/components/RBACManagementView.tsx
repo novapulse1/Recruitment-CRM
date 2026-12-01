@@ -57,7 +57,7 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
 
   // Team mapping editing state
   const [selectedManager, setSelectedManager] = useState<string>('manager@novapulse.co.in');
-  const [selectedTeamRecruiters, setSelectedTeamRecruiters] = useState<string[]>(['hr@novapulse.co.in', 'gjigyasa11@gmail.com']);
+  const [selectedTeamRecruiters, setSelectedTeamRecruiters] = useState<string[]>([]);
   const [savingTeam, setSavingTeam] = useState<boolean>(false);
 
   // Security logs
@@ -956,8 +956,9 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
               </div>
 
               <div className="space-y-1.5">
-                <label className="text-xs font-medium text-gray-700">Recruitment Manager Email</label>
+                <label htmlFor="rbac-manager-select" className="text-xs font-medium text-gray-700">Recruitment Manager Email</label>
                 <select
+                  id="rbac-manager-select"
                   aria-label="Recruitment Manager Email"
                   value={selectedManager}
                   onChange={(e) => {
@@ -967,34 +968,55 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
                   }}
                   className="w-full text-xs border border-gray-300 rounded-lg p-2.5 focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
                 >
-                  <option value="manager@novapulse.co.in">manager@novapulse.co.in (Default Manager)</option>
+                  {(() => {
+                    const managers = (overview?.users || []).filter(
+                      (u) => u.role === 'RECRUITMENT_MANAGER' && u.email
+                    );
+                    if (managers.length === 0) {
+                      return <option value={selectedManager}>{selectedManager}</option>;
+                    }
+                    return managers.map((m) => (
+                      <option key={m.email} value={m.email.toLowerCase()}>
+                        {m.email} ({m.name || 'Manager'})
+                      </option>
+                    ));
+                  })()}
                 </select>
               </div>
 
               <div className="space-y-2">
-                <label className="text-xs font-medium text-gray-700">Mapped Recruiters (Team Members)</label>
+                <span className="text-xs font-medium text-gray-700 block">Mapped Recruiters (Team Members)</span>
                 <div className="space-y-2 border border-gray-200 rounded-lg p-3 max-h-48 overflow-y-auto">
-                  {['hr@novapulse.co.in', 'gjigyasa11@gmail.com'].map((email) => {
-                    const isChecked = selectedTeamRecruiters.includes(email);
-                    return (
-                      <label key={email} className="flex items-center gap-2 text-xs text-gray-800 cursor-pointer hover:bg-gray-50 p-1.5 rounded">
-                        <input
-                          type="checkbox"
-                          checked={isChecked}
-                          onChange={(e) => {
-                            if (e.target.checked) {
-                              setSelectedTeamRecruiters([...selectedTeamRecruiters, email]);
-                            } else {
-                              setSelectedTeamRecruiters(selectedTeamRecruiters.filter(e => e !== email));
-                            }
-                          }}
-                          className="rounded text-purple-600 focus:ring-purple-500"
-                        />
-                        <span className="font-medium font-mono">{email}</span>
-                        <span className="text-[11px] text-gray-400">({email === 'hr@novapulse.co.in' ? 'Anshu' : 'Jigyasha'})</span>
-                      </label>
+                  {(() => {
+                    const recruiterUsers = (overview?.users || []).filter(
+                      (u) => (u.role === 'HR_RECRUITER' || u.role === 'HR') && u.email
                     );
-                  })}
+                    if (recruiterUsers.length === 0) {
+                      return <div className="text-xs text-gray-400">No HR Recruiter users found in RBAC directory.</div>;
+                    }
+                    return recruiterUsers.map((rec) => {
+                      const email = rec.email.toLowerCase();
+                      const isChecked = selectedTeamRecruiters.includes(email);
+                      return (
+                        <label key={email} className="flex items-center gap-2 text-xs text-gray-800 cursor-pointer hover:bg-gray-50 p-1.5 rounded">
+                          <input
+                            type="checkbox"
+                            checked={isChecked}
+                            onChange={(e) => {
+                              if (e.target.checked) {
+                                setSelectedTeamRecruiters([...selectedTeamRecruiters, email]);
+                              } else {
+                                setSelectedTeamRecruiters(selectedTeamRecruiters.filter((em) => em !== email));
+                              }
+                            }}
+                            className="rounded text-purple-600 focus:ring-purple-500"
+                          />
+                          <span className="font-medium font-mono">{email}</span>
+                          {rec.name && <span className="text-[11px] text-gray-400">({rec.name})</span>}
+                        </label>
+                      );
+                    });
+                  })()}
                 </div>
               </div>
 
@@ -1022,12 +1044,15 @@ export const RBACManagementView: React.FC<RBACManagementViewProps> = ({ currentU
                 </div>
                 <div className="text-xs text-gray-600">Assigned Recruiter Pipeline Scope:</div>
                 <div className="flex flex-wrap gap-1.5">
-                  {(selectedTeamRecruiters.length > 0 ? selectedTeamRecruiters : ['hr@novapulse.co.in', 'gjigyasa11@gmail.com']).map((m) => (
+                  {(selectedTeamRecruiters.length > 0 ? selectedTeamRecruiters : []).map((m) => (
                     <span key={m} className="px-2 py-1 rounded bg-blue-50 border border-blue-200 text-blue-700 font-mono text-[11px] flex items-center gap-1">
                       <Check className="w-3 h-3 text-blue-500" />
                       {m}
                     </span>
                   ))}
+                  {selectedTeamRecruiters.length === 0 && (
+                    <span className="text-xs text-gray-400 italic">No recruiters mapped to {selectedManager}.</span>
+                  )}
                 </div>
                 <div className="text-[11px] text-gray-500 pt-2 border-t border-gray-100">
                   Total Managed Candidates: <strong>512+</strong> (Anshu + Jigyasha combined)

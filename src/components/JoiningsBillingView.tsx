@@ -203,9 +203,11 @@ export const JoiningsBillingView: React.FC<JoiningsBillingViewProps> = ({
       {/* Shared Billing Totals Summary */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="p-3.5 rounded-xl border border-border bg-card shadow-sm">
-          <div className="text-[11px] font-semibold text-muted-foreground">Total Billed + Pipeline (incl. 18% GST)</div>
+          <div className="text-[11px] font-semibold text-muted-foreground">Total Raised Invoices (incl. 18% GST)</div>
           <div className="text-lg font-bold text-foreground mt-1">{formatINR(summary.totalInvoiced)}</div>
-          <div className="text-[10px] text-muted-foreground mt-0.5">{enrichedJoinings.length} joined placements</div>
+          <div className="text-[10px] text-muted-foreground mt-0.5">
+            {enrichedJoinings.length - summary.notRaisedCount} raised • {summary.notRaisedCount} not raised ({formatINR(summary.notRaised)})
+          </div>
         </div>
         <div className="p-3.5 rounded-xl border border-border bg-card shadow-sm">
           <div className="text-[11px] font-semibold text-muted-foreground">Realized Cash (Paid)</div>
@@ -213,10 +215,10 @@ export const JoiningsBillingView: React.FC<JoiningsBillingViewProps> = ({
           <div className="text-[10px] text-muted-foreground mt-0.5">Collected with GST</div>
         </div>
         <div className="p-3.5 rounded-xl border border-border bg-card shadow-sm">
-          <div className="text-[11px] font-semibold text-muted-foreground">Invoiced & Pending / Overdue</div>
+          <div className="text-[11px] font-semibold text-muted-foreground">Invoiced &amp; Pending Collection</div>
           <div className="text-lg font-bold text-amber-600 dark:text-amber-400 mt-1">{formatINR(summary.invoicedPending)}</div>
           <div className="text-[10px] text-muted-foreground mt-0.5">
-            {summary.overdueCount > 0 ? `${summary.overdueCount} overdue` : `${summary.notRaised > 0 ? formatINR(summary.notRaised) + ' not raised' : 'Awaiting settlement'}`}
+            {summary.overdueCount > 0 ? `${summary.overdueCount} raised invoice(s) overdue` : 'Excludes Draft / Not Raised'}
           </div>
         </div>
         <div className="p-3.5 rounded-xl border border-border bg-card shadow-sm">
@@ -295,24 +297,20 @@ export const JoiningsBillingView: React.FC<JoiningsBillingViewProps> = ({
                   </td>
                 </tr>
               ) : (
-                filtered.map((j) => {
-                  const resolvedCandidateId = (j.candidateId === 'NP-CAN-000045' && (j.candidateName?.includes('Rahul') || j.designation?.includes('Hasthkala')))
-                    ? 'NP-CAN-001054'
-                    : j.candidateId;
-
+                filtered.map((j, idx) => {
                   const badgeStatus = j.normalizedInvoiceStatus;
 
                   return (
-                    <tr key={j.candidateId} className="hover:bg-muted/50 transition-colors">
+                    <tr key={`${j.candidateId}-${idx}`} className="hover:bg-muted/50 transition-colors">
                       <td className="p-3 sticky left-0 z-10 bg-card whitespace-nowrap">
                         <button
                           type="button"
-                          onClick={() => onSelectCandidate(resolvedCandidateId)}
+                          onClick={() => onSelectCandidate(j.candidateId)}
                           className="font-bold text-foreground hover:text-primary cursor-pointer text-left"
                         >
                           {j.candidateName}
                         </button>
-                        <div className="font-mono text-[10px] text-muted-foreground">{resolvedCandidateId}</div>
+                        <div className="font-mono text-[10px] text-muted-foreground">{j.candidateId}</div>
                       </td>
 
                       <td className="p-3 whitespace-nowrap">
@@ -341,7 +339,7 @@ export const JoiningsBillingView: React.FC<JoiningsBillingViewProps> = ({
                         <div className="font-bold text-foreground">{j.invoice.displayTotal}</div>
                         {j.invoice.hasFee && (
                           <div className="text-[10px] text-muted-foreground font-sans">
-                            Base {formatINR(j.invoice.baseFee)} + GST {formatINR(j.invoice.gstAmount)}
+                            Base {j.invoice.displayBase} + GST {j.invoice.displayGst}
                           </div>
                         )}
                       </td>

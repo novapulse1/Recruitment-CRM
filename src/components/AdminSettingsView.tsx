@@ -1,23 +1,18 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import {
   Settings,
   Users,
   ListFilter,
   History,
-  Copy,
-  Server,
-  ShieldCheck,
   Plus,
-  Power,
   RefreshCw,
-  ExternalLink,
   CheckCircle2,
   AlertTriangle,
   Database
 } from 'lucide-react';
 import type { Candidate, HRRecord, DropdownOption, User } from '../types';
 import { api } from '../services/api';
-import { firebaseConfig } from '../services/firebase';
+import { firebaseConfig, isFirebaseConfigured } from '../services/firebase';
 import { formatDateTimeIST } from '../utils/formatters';
 import { deduplicateHRRecords } from '../utils/crmMetrics';
 
@@ -25,6 +20,7 @@ interface AdminSettingsViewProps {
   currentUser: User;
   candidates?: Candidate[];
   initialHrs?: HRRecord[];
+  loadErrors?: string[];
   onRefresh: () => void;
 }
 
@@ -32,6 +28,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   currentUser,
   candidates = [],
   initialHrs = [],
+  loadErrors = [],
   onRefresh
 }) => {
   const [activeSection, setActiveSection] = useState<'hrs' | 'dropdowns' | 'logs' | 'connection'>('hrs');
@@ -40,6 +37,12 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   const [logs, setLogs] = useState<any[]>([]);
   const [selectedLogType, setSelectedLogType] = useState('AUDIT_LOG');
   const [loading, setLoading] = useState(false);
+  const [backendHealth, setBackendHealth] = useState<{
+    checked: boolean;
+    connected: boolean;
+    latencyMs?: number;
+    error?: string;
+  }>({ checked: false, connected: false });
 
   // New HR Modal
   const [isAddHROpen, setIsAddHROpen] = useState(false);
@@ -53,9 +56,38 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   const [newParentDisp, setNewParentDisp] = useState('');
   const [newCallStatus, setNewCallStatus] = useState('');
 
+  const loadSectionData = useCallback(async () => {
+    setLoading(true);
+    try {
+      if (activeSection === 'hrs') {
+        const res = await api.getHRs();
+        const rawHrs = (res.hrs && res.hrs.length > 0 ? res.hrs : initialHrs) || [];
+        setHrs(deduplicateHRRecords(rawHrs, candidates));
+      } else if (activeSection === 'dropdowns') {
+        const res = await api.getDropdowns();
+        const grouped = res.dropdowns || {};
+        setDropdowns(Object.values(grouped).flat());
+      } else if (activeSection === 'logs') {
+        const res = await api.getLogs(selectedLogType, 50);
+        setLogs(res.logs || []);
+      } else if (activeSection === 'connection') {
+        const health = await api.pingBackend();
+        setBackendHealth({ checked: true, ...health });
+      }
+    } catch (e: any) {
+      if (activeSection === 'connection') {
+        setBackendHealth({ checked: true, connected: false, error: e?.message || 'Connection test failed' });
+      } else {
+        alert('Failed to load settings data: ' + e.message);
+      }
+    } finally {
+      setLoading(false);
+    }
+  }, [activeSection, selectedLogType, initialHrs, candidates]);
+
   useEffect(() => {
     loadSectionData();
-  }, [activeSection, selectedLogType]);
+  }, [loadSectionData]);
 
   useEffect(() => {
     if (!isAddHROpen && !isAddOptionOpen) return;
@@ -68,29 +100,6 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     window.addEventListener('keydown', handleEsc);
     return () => window.removeEventListener('keydown', handleEsc);
   }, [isAddHROpen, isAddOptionOpen]);
-
-  const loadSectionData = async () => {
-    setLoading(true);
-    try {
-      if (activeSection === 'hrs') {
-        const res = await api.getHRs();
-        const rawHrs = (res.hrs && res.hrs.length > 0 ? res.hrs : initialHrs) || [];
-        setHrs(deduplicateHRRecords(rawHrs, candidates));
-      } else if (activeSection === 'dropdowns') {
-        const res = await api.getDropdowns();
-        const grouped = res.dropdowns || {};
-        const flat = res.all && res.all.length > 0 ? res.all : Object.values(grouped).flat();
-        setDropdowns(flat);
-      } else if (activeSection === 'logs') {
-        const res = await api.getLogs(selectedLogType, 50);
-        setLogs(res.logs || []);
-      }
-    } catch (e: any) {
-      alert('Failed to load settings data: ' + e.message);
-    } finally {
-      setLoading(false);
-    }
-  };
 
   const handleToggleHR = async (hr: HRRecord) => {
     const nextStatus = hr['Active Status'] === 'Active' ? 'Inactive' : 'Active';
@@ -430,50 +439,111 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       )}
 
       {/* CLOUD FIRESTORE DATABASE STATUS */}
-      {activeSection === 'connection' && (
-        <div className="space-y-6 max-w-3xl">
-          <div className="p-5 rounded-2xl bg-card border border-border shadow-sm space-y-4">
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-bold text-foreground flex items-center gap-2">
-                <Database className="h-5 w-5 text-indigo-500" /> Cloud Firestore Connection Status
-              </h2>
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
-                <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
-                Connected
-              </span>
-            </div>
-            <p className="text-xs text-muted-foreground leading-relaxed">
-              NovaPulse CRM communicates directly with Google Cloud Firestore with real-time synchronization and secure role-based access control.
-            </p>
+      {activeSection === 'connection' && (() => {
+        const configured = isFirebaseConfigured();
+        const isLiveOk = configured && backendHealth.checked && backendHealth.connected && loadErrors.length === 0;
+        const isDegraded = configured && (!backendHealth.checked || (backendHealth.connected && loadErrors.length > 0));
+        return (
+          <div className="space-y-6 max-w-3xl">
+            <div className="p-5 rounded-2xl bg-card border border-border shadow-sm space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-bold text-foreground flex items-center gap-2">
+                  <Database className="h-5 w-5 text-indigo-500" /> Cloud Firestore Connection Status
+                </h2>
+                <div className="flex items-center gap-2">
+                  {!configured || (backendHealth.checked && !backendHealth.connected) ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20">
+                      <span className="w-2 h-2 rounded-full bg-red-500"></span>
+                      Disconnected
+                    </span>
+                  ) : isLiveOk ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
+                      <span className="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                      Connected{backendHealth.latencyMs !== undefined ? ` (${backendHealth.latencyMs}ms)` : ''}
+                    </span>
+                  ) : isDegraded && backendHealth.checked ? (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-500/10 text-amber-700 dark:text-amber-300 border border-amber-500/20">
+                      <span className="w-2 h-2 rounded-full bg-amber-500"></span>
+                      Degraded ({loadErrors.length} alert{loadErrors.length === 1 ? '' : 's'})
+                    </span>
+                  ) : (
+                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-semibold bg-muted text-muted-foreground border border-border">
+                      Checking...
+                    </span>
+                  )}
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-muted/20 p-4 rounded-xl border border-border">
-              <div>
-                <span className="text-muted-foreground">Firebase Project ID:</span>
-                <div className="font-mono font-bold text-foreground truncate mt-0.5">{firebaseConfig.projectId || 'novapulse-crm'}</div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      loadSectionData();
+                      onRefresh();
+                    }}
+                    disabled={loading}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-border text-xs font-semibold hover:bg-muted disabled:opacity-50"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+                    Test Connection
+                  </button>
+                </div>
               </div>
-              <div>
-                <span className="text-muted-foreground">Auth Domain:</span>
-                <div className="font-mono font-bold text-foreground truncate mt-0.5">{firebaseConfig.authDomain || 'novapulse-crm.firebaseapp.com'}</div>
-              </div>
-              <div>
-                <span className="text-muted-foreground">Signed-In Administrator:</span>
-                <div className="font-mono font-bold text-primary truncate mt-0.5">{currentUser.email} ({currentUser.role})</div>
-              </div>
-              <div>
-                <span className="text-muted-foreground">Storage Engine:</span>
-                <div className="font-mono font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">Google Cloud Firestore</div>
-              </div>
-            </div>
+              <p className="text-xs text-muted-foreground leading-relaxed">
+                NovaPulse CRM communicates directly with Google Cloud Firestore with real-time synchronization and secure role-based access control.
+              </p>
 
-            <div className="p-3.5 rounded-xl bg-indigo-500/5 border border-indigo-500/15 text-xs text-muted-foreground flex items-start gap-2.5">
-              <CheckCircle2 className="w-4 h-4 text-indigo-500 shrink-0 mt-0.5" />
-              <span>
-                All core collections (candidates, openings, clients, joinings, interviews, and audits) are managed directly through Cloud Firestore security rules. Legacy Google Apps Script Web App endpoints have been fully decommissioned.
-              </span>
+              {backendHealth.checked && !backendHealth.connected && (
+                <div className="p-3 rounded-xl bg-red-50 dark:bg-red-950/50 border border-red-200 dark:border-red-900 text-xs text-red-700 dark:text-red-200 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                  <div>
+                    <strong>Connection Error:</strong> {backendHealth.error || 'Could not reach Cloud Firestore.'}
+                  </div>
+                </div>
+              )}
+
+              {loadErrors.length > 0 && (
+                <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900 text-xs text-amber-900 dark:text-amber-200 space-y-1">
+                  <div className="font-bold flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+                    Data Load Warnings / Collection Issues
+                  </div>
+                  <ul className="list-disc list-inside space-y-0.5">
+                    {loadErrors.map((err, idx) => (
+                      <li key={idx}>{err}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs bg-muted/20 p-4 rounded-xl border border-border">
+                <div>
+                  <span className="text-muted-foreground">Firebase Project ID:</span>
+                  <div className="font-mono font-bold text-foreground truncate mt-0.5">{firebaseConfig.projectId || 'Not configured'}</div>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Auth Domain:</span>
+                  <div className="font-mono font-bold text-foreground truncate mt-0.5">{firebaseConfig.authDomain || 'Not configured'}</div>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Signed-In Administrator:</span>
+                  <div className="font-mono font-bold text-primary truncate mt-0.5">{currentUser.email} ({currentUser.role})</div>
+                </div>
+                <div>
+                  <span className="text-muted-foreground">Loaded Records Snapshot:</span>
+                  <div className="font-mono font-bold text-foreground mt-0.5">
+                    {candidates.length} candidates • {hrs.length} HRs
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-3.5 rounded-xl bg-indigo-500/5 border border-indigo-500/15 text-xs text-muted-foreground flex items-start gap-2.5">
+                <CheckCircle2 className="w-4 h-4 text-indigo-500 shrink-0 mt-0.5" />
+                <span>
+                  All core collections (candidates, openings, clients, joinings, interviews, and audits) are managed directly through Cloud Firestore security rules. Legacy Google Apps Script Web App endpoints have been fully decommissioned.
+                </span>
+              </div>
             </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Add HR Modal */}
       {isAddHROpen && (

@@ -316,7 +316,8 @@ export function getReplacementMetrics(
   joiningDateStr: string | null | undefined,
   replacementDays: number | string = 90,
   referenceNow: Date = new Date(),
-  employmentStatus?: string
+  employmentStatus?: string,
+  exitDateStr?: string | null
 ) {
   const joiningDate = parseDateIST(joiningDateStr);
   const repDays = parseCurrency(replacementDays) || 90;
@@ -337,16 +338,19 @@ export function getReplacementMetrics(
   const remainingDays = getDaysDifference(currentToday, replacementEndDate);
   const empLower = String(employmentStatus || '').trim().toLowerCase();
   const isLeft = empLower === 'left' || empLower === 'exited' || empLower === 'dropped';
-  const replacementOwed = isLeft && remainingDays >= 0;
+  const exitDateObj = parseDateIST(exitDateStr);
+  const checkDate = isLeft && exitDateObj ? exitDateObj : currentToday;
+  const remainingAtExitOrToday = getDaysDifference(checkDate, replacementEndDate);
+  const replacementOwed = isLeft && remainingAtExitOrToday >= 0;
 
   if (replacementOwed) {
     return {
       replacementEndDate,
       replacementEndStr: formatDateIST(replacementEndDate),
       remainingDays,
-      isExpired: false,
+      isExpired: remainingDays < 0,
       replacementOwed: true,
-      statusLabel: `Replacement owed (${remainingDays}d left)`,
+      statusLabel: remainingDays < 0 ? 'Replacement owed' : `Replacement owed (${remainingDays}d left)`,
       badgeClass: 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300 border border-red-300 dark:border-red-800'
     };
   }

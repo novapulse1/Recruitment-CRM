@@ -85,8 +85,8 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
     try {
       setProcessing(true);
       if (actionType === 'APPROVE') {
-        const res = await api.approveLead(selectedLead['Lead ID'], targetHR || undefined, adminNote);
-        alert(`Lead ${selectedLead['Lead ID']} approved! Candidate ID ${res.candidateId} generated.`);
+        await api.approveLead(selectedLead['Lead ID'], targetHR || undefined, adminNote);
+        alert(`Lead ${selectedLead['Lead ID']} approved!`);
       } else if (actionType === 'REJECT') {
         await api.rejectLead(selectedLead['Lead ID'], adminNote);
         alert(`Lead ${selectedLead['Lead ID']} rejected.`);

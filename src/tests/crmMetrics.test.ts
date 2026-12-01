@@ -81,7 +81,7 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
   });
 
   describe('enrichJoiningRecord (Replacement & Invoice Due on 01-Dec-2026)', () => {
-    it('Joined 20-Nov-2026, 30-day replacement -> ends 20-Dec-2026, 19 days left, due 27-Nov-2026 (Overdue)', () => {
+    it('Joined 20-Nov-2026, 30-day replacement -> ends 20-Dec-2026, 19 days left; Draft Not Raised stays Not Raised and raised INV past due becomes Overdue', () => {
       const joining = {
         candidateId: 'NP-CAN-001100',
         candidateName: 'Rahul Verma',
@@ -115,25 +115,49 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       assert.strictEqual(enriched.replacementRemainingDays, 19);
       assert.strictEqual(enriched.replacementBadgeLabel, '19d left');
       assert.strictEqual(enriched.computedInvoiceDueDate, '27-Nov-2026');
-      assert.strictEqual(enriched.isInvoiceOverdue, true);
-      assert.strictEqual(enriched.normalizedInvoiceStatus, 'Overdue');
+      assert.strictEqual(enriched.normalizedInvoiceStatus, 'Not Raised');
+      assert.strictEqual(enriched.isInvoiceOverdue, false);
+      assert.strictEqual(enriched.invoice.baseAmount, 5500);
+      assert.strictEqual(enriched.invoice.displayBase, '₹ 5,500');
       assert.strictEqual(enriched.invoice.totalAmount, 6490);
+
+      // Raised invoice with invoiceNo past due date IS Overdue & included in totalInvoiced
+      const raisedOverdue = enrichJoiningRecord(
+        { ...joining, invoiceNo: 'INV-2026-009', invoiceStatus: 'Invoiced' },
+        [basecopClient as Client],
+        DEC_01_2026
+      );
+      assert.strictEqual(raisedOverdue.normalizedInvoiceStatus, 'Overdue');
+      assert.strictEqual(raisedOverdue.isInvoiceOverdue, true);
     });
 
-    it('flags Expired when replacement end < today and Replacement owed when Left inside window', () => {
+    it('stops Days Completed at exitDate when Left, flags Expired/Replacement owed, and excludes Not Raised from Invoiced totals', () => {
       const shalu = {
         candidateId: 'NP-CAN-000053',
         candidateName: 'Shalu',
         clientName: 'Ramfirncop',
         joiningDate: '12-Oct-2026',
         employmentStatus: 'Left',
-        invoiceStatus: 'Not Raised'
+        exitDate: '20-Nov-2026',
+        invoiceStatus: 'Not Raised',
+        invoiceNo: ''
       } as JoiningRecord;
       const shaluEnriched = enrichJoiningRecord(shalu, [ramfirncopClient as Client], DEC_01_2026);
+      assert.strictEqual(shaluEnriched.daysCompleted, 39);
       assert.strictEqual(shaluEnriched.replacementEndStr, '26-Nov-2026');
       assert.strictEqual(shaluEnriched.isReplacementExpired, true);
-      assert.strictEqual(shaluEnriched.replacementBadgeLabel, 'Expired');
-      assert.strictEqual(shaluEnriched.replacementOwed, false);
+      assert.strictEqual(shaluEnriched.replacementBadgeLabel, 'Replacement owed');
+      assert.strictEqual(shaluEnriched.replacementOwed, true); // Left on 20-Nov before 26-Nov expiry
+      assert.strictEqual(shaluEnriched.normalizedInvoiceStatus, 'Not Raised');
+
+      const postWindowExit = enrichJoiningRecord(
+        { ...shalu, exitDate: '29-Nov-2026' },
+        [ramfirncopClient as Client],
+        DEC_01_2026
+      );
+      assert.strictEqual(postWindowExit.isReplacementExpired, true);
+      assert.strictEqual(postWindowExit.replacementOwed, false);
+      assert.strictEqual(postWindowExit.replacementBadgeLabel, 'Expired');
 
       const deepak = {
         candidateId: 'NP-CAN-000043',
@@ -141,18 +165,23 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
         clientName: 'Ramfirncop',
         joiningDate: '14-Nov-2026',
         employmentStatus: 'Left',
-        invoiceStatus: 'Not Raised'
+        exitDate: '',
+        daysCompleted: 12,
+        invoiceStatus: 'Invoiced',
+        invoiceNo: 'INV-043'
       } as JoiningRecord;
       const deepakEnriched = enrichJoiningRecord(deepak, [ramfirncopClient as Client], DEC_01_2026);
-      assert.strictEqual(deepakEnriched.daysCompleted, 17);
+      assert.strictEqual(deepakEnriched.daysCompleted, 12);
       assert.strictEqual(deepakEnriched.replacementEndStr, '29-Dec-2026');
       assert.strictEqual(deepakEnriched.replacementRemainingDays, 28);
       assert.strictEqual(deepakEnriched.replacementOwed, true);
       assert.ok(deepakEnriched.replacementBadgeLabel.includes('Replacement owed'));
 
       const summary = computeBillingSummary([shaluEnriched, deepakEnriched]);
-      assert.strictEqual(summary.totalInvoiced, 4720);
-      assert.strictEqual(summary.replacementOwedCount, 1);
+      assert.strictEqual(summary.totalInvoiced, 2360); // Only raised invoice (Deepak), excludes Shalu's Not Raised
+      assert.strictEqual(summary.notRaised, 2360);
+      assert.strictEqual(summary.notRaisedCount, 1);
+      assert.strictEqual(summary.replacementOwedCount, 2);
       assert.strictEqual(summary.activeGuarantees, 0);
     });
   });
@@ -225,6 +254,18 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       assert.strictEqual(stats[0].activeOpeningsCount, 0);
       assert.strictEqual(stats[0].linedUpCount, 0);
       assert.strictEqual(stats[1].activeOpeningsCount, 2);
+
+      // Joinings and interviews also roll up into Lined Up & Selected
+      const statsWithJoinings = computeClientLiveStats(
+        [ramfirncopClient as Client],
+        [],
+        [],
+        [{ candidateId: 'NP-CAN-000043', clientName: 'Ramfirncop' } as JoiningRecord],
+        [{ candidateId: 'NP-CAN-000099', clientName: 'Ramfirncop', interviewDate: '01-Dec-2026' } as InterviewItem]
+      );
+      assert.strictEqual(statsWithJoinings[0].joinedCount, 1);
+      assert.strictEqual(statsWithJoinings[0].selectedCount, 1);
+      assert.strictEqual(statsWithJoinings[0].linedUpCount, 2);
     });
 
     it('deduplicates HR records by email and recalculates assigned candidate count', () => {
