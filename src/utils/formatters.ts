@@ -194,6 +194,34 @@ export function formatPhoneLinkTel(phone: string | number | null | undefined): s
 }
 
 /**
+ * Calculates a percentage rate rounded to 1 decimal place (e.g. "29.9%").
+ * Returns "—" if denominator is 0, negative, or non-finite. Never returns NaN or Infinity.
+ */
+export function calcRate(numerator: number, denominator: number): string {
+  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) {
+    return '—';
+  }
+  const pct = (numerator / denominator) * 100;
+  if (!Number.isFinite(pct)) return '—';
+  return `${pct.toFixed(1)}%`;
+}
+
+/**
+ * Returns Tailwind text color class for a percentage rate:
+ * green >= 50%, amber 25–49.9%, red < 25%, muted if denominator <= 0.
+ */
+export function getRateColorClass(numerator: number, denominator: number): string {
+  if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) {
+    return 'text-muted-foreground';
+  }
+  const pct = (numerator / denominator) * 100;
+  if (!Number.isFinite(pct)) return 'text-muted-foreground';
+  if (pct >= 50) return 'text-emerald-600 dark:text-emerald-400';
+  if (pct >= 25) return 'text-amber-600 dark:text-amber-400';
+  return 'text-red-600 dark:text-red-400';
+}
+
+/**
  * Calculates interview time bucket using Asia/Kolkata (IST).
  */
 export function calculateInterviewTimeBucket(

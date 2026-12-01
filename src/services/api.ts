@@ -573,6 +573,15 @@ class ApiClient {
     return { success: true, interview: created };
   }
 
+  async updateInterview(interviewId: string, interviewData: Record<string, any>) {
+    const updated = await firestoreService.updateInterviewInFirestore(
+      interviewId,
+      interviewData,
+      this.currentUser
+    );
+    return { success: true, interview: updated };
+  }
+
   async getJoinings() {
     const joinings = await firestoreService.getJoiningsFromFirestore();
     return { joinings };

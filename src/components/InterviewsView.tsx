@@ -1,23 +1,34 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   Calendar as CalendarIcon,
-  Clock,
   AlertTriangle,
   CheckCircle2,
-  XCircle,
   RotateCcw,
   Phone,
-  User,
   Building,
   Briefcase,
   Search,
-  Filter,
-  ExternalLink,
-  Download
+  Download,
+  LayoutGrid,
+  Table as TableIcon,
+  MessageCircle,
+  ArrowUpDown,
+  ArrowUp,
+  ArrowDown,
+  X,
+  Edit3
 } from 'lucide-react';
 import type { Candidate, InterviewItem, User as AuthUser } from '../types';
-import { calculateInterviewTimeBucket, parseDateIST } from '../utils/formatters';
+import {
+  calculateInterviewTimeBucket,
+  formatPhoneLinkTel,
+  normalizePhoneNumber,
+  parseDateIST
+} from '../utils/formatters';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
+import { api } from '../services/api';
+
+const INTERVIEWS_VIEW_STORAGE_KEY = 'novapulse_interviews_view_mode';
 
 const INTERVIEW_CSV_COLUMNS: CSVColumn<InterviewItem>[] = [
   { key: 'candidateId', label: 'Candidate ID', format: 'text' },
@@ -33,12 +44,74 @@ const INTERVIEW_CSV_COLUMNS: CSVColumn<InterviewItem>[] = [
   { key: 'hrEmail', label: 'HR Email' }
 ];
 
+const QUICK_INTERVIEW_STATUSES = [
+  'Scheduled',
+  'Pending',
+  'Attended',
+  'No Show',
+  'Rescheduled',
+  'Drop After Lineup',
+  'Other'
+] as const;
+
+type ProcessedInterview = InterviewItem & {
+  interviewId?: string;
+  attemptCount: number;
+  earlierAttempts: string[];
+  recordVersion?: string | number;
+};
+
+type SortField =
+  | 'candidateId'
+  | 'candidateName'
+  | 'designation'
+  | 'clientName'
+  | 'interviewDate'
+  | 'assignedHR'
+  | 'interviewStatus'
+  | 'attempts';
+
 interface InterviewsViewProps {
   interviews: InterviewItem[];
   candidates?: Candidate[];
   currentUser: AuthUser;
   onSelectCandidate: (candidateId: string) => void;
   onRefresh: () => void;
+}
+
+function getInterviewAttempts(item: { attemptCount?: number; rescheduleCount?: number }): number {
+  return Math.max(
+    item.attemptCount || 1,
+    (item.rescheduleCount || 0) >= 2 ? item.rescheduleCount || 1 : 1
+  );
+}
+
+function getStatusBadgeClass(status: string): string {
+  const s = (status || '').toLowerCase();
+  if (s === 'attended') {
+    return 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800';
+  }
+  if (s === 'no show' || s === 'drop after lineup') {
+    return 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300 border-red-200 dark:border-red-800';
+  }
+  if (s === 'rescheduled') {
+    return 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border-amber-200 dark:border-amber-800';
+  }
+  if (s === 'scheduled' || s === 'pending') {
+    return 'bg-blue-100 text-blue-800 dark:bg-blue-950/60 dark:text-blue-300 border-blue-200 dark:border-blue-800';
+  }
+  return 'bg-muted text-muted-foreground border-border';
+}
+
+function toHtmlDateInput(dateStr: string | undefined): string {
+  if (!dateStr || dateStr === '-' || dateStr === 'Date missing') return '';
+  if (/^\d{4}-\d{2}-\d{2}/.test(dateStr)) return dateStr.slice(0, 10);
+  const parsed = parseDateIST(dateStr);
+  if (!parsed || isNaN(parsed.getTime())) return '';
+  const y = parsed.getUTCFullYear();
+  const m = String(parsed.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(parsed.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
 }
 
 export const InterviewsView: React.FC<InterviewsViewProps> = ({
@@ -51,17 +124,56 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
   const [activeBucket, setActiveBucket] = useState<'All' | 'Today' | 'Tomorrow' | 'This Week' | 'Overdue'>('All');
   const [search, setSearch] = useState('');
 
+  const [viewMode, setViewMode] = useState<'cards' | 'grid'>(() => {
+    try {
+      const saved = localStorage.getItem(INTERVIEWS_VIEW_STORAGE_KEY);
+      return saved === 'grid' ? 'grid' : 'cards';
+    } catch {
+      return 'cards';
+    }
+  });
+
+  const [sortConfig, setSortConfig] = useState<{ field: SortField; direction: 'asc' | 'desc' } | null>(null);
+  const [currentPage, setCurrentPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
+  const [actionNotice, setActionNotice] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+
+  // Quick Reschedule Modal state
+  const [rescheduleTarget, setRescheduleTarget] = useState<ProcessedInterview | null>(null);
+  const [rescheduleDate, setRescheduleDate] = useState('');
+  const [rescheduleNote, setRescheduleNote] = useState('');
+
+  // Quick Status Update Modal state
+  const [statusTarget, setStatusTarget] = useState<ProcessedInterview | null>(null);
+  const [newInterviewStatus, setNewInterviewStatus] = useState('Scheduled');
+  const [statusNote, setStatusNote] = useState('');
+
+  const [actionSaving, setActionSaving] = useState(false);
+
+  const handleViewModeChange = (mode: 'cards' | 'grid') => {
+    setViewMode(mode);
+    try {
+      localStorage.setItem(INTERVIEWS_VIEW_STORAGE_KEY, mode);
+    } catch {
+      // Ignore storage failures (private mode / restricted storage)
+    }
+  };
+
+  useEffect(() => {
+    setCurrentPage(1);
+  }, [activeBucket, search, sortConfig]);
+
   const processedInterviews = useMemo(() => {
     // 1. Map candidates by candidateId for lookup
     const candMap = new Map<string, Candidate>();
     (candidates || []).forEach((c) => {
-      if (c['Candidate ID']) candMap.set(c['Candidate ID'], c);
+      if (c && c['Candidate ID']) candMap.set(c['Candidate ID'], c);
     });
 
     // 2. Group raw interviews by candidateId
     const grouped = new Map<string, InterviewItem[]>();
     (interviews || []).forEach((item) => {
-      if (!item.candidateId) return;
+      if (!item || !item.candidateId) return;
       const list = grouped.get(item.candidateId) || [];
       list.push(item);
       grouped.set(item.candidateId, list);
@@ -69,6 +181,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
 
     // 3. Also include candidates in "Interview Scheduled" stage who might not be in interviews collection
     (candidates || []).forEach((c) => {
+      if (!c) return;
       const id = c['Candidate ID'];
       if (!id) return;
       const isInterviewStage =
@@ -93,10 +206,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
     });
 
     // 4. Collapse each candidate's interviews to single record with reschedule history
-    const deduplicated: (InterviewItem & {
-      attemptCount: number;
-      earlierAttempts: string[];
-    })[] = [];
+    const deduplicated: ProcessedInterview[] = [];
 
     grouped.forEach((items, candidateId) => {
       const cand = candMap.get(candidateId);
@@ -120,8 +230,13 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
           : cand?.['Designation Applied'] || 'General';
       const effectiveMobile = latest.mobile || cand?.['Mobile Number'] || '';
       const effectiveHR = latest.assignedHR || cand?.['Assigned HR'] || 'Unassigned';
+      const effectiveHREmail = latest.hrEmail || cand?.['HR Email'] || '';
+      const effectiveStatus =
+        cand?.['Interview Status'] && cand['Interview Status'] !== 'Pending' && latest.interviewStatus === 'Pending'
+          ? cand['Interview Status']
+          : latest.interviewStatus || cand?.['Interview Status'] || 'Pending';
 
-      const timeBucket = calculateInterviewTimeBucket(effectiveInterviewDate, latest.interviewStatus);
+      const timeBucket = calculateInterviewTimeBucket(effectiveInterviewDate, effectiveStatus);
       const earlierAttempts = items.slice(0, -1).map((i) => i.interviewDate).filter(Boolean);
 
       deduplicated.push({
@@ -131,40 +246,261 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
         designation: effectiveDesignation,
         mobile: effectiveMobile,
         assignedHR: effectiveHR,
+        hrEmail: effectiveHREmail,
         interviewDate: effectiveInterviewDate || 'Date missing',
+        interviewStatus: effectiveStatus,
         timeBucket,
         attemptCount: items.length,
         earlierAttempts,
         rescheduleFlag: items.length >= 2 ? 'HIGH RESCHEDULE' : latest.rescheduleFlag,
-        rescheduleCount: items.length - 1
+        rescheduleCount: Math.max(items.length - 1, latest.rescheduleCount || 0),
+        recordVersion: cand?.['Record Version'] || 1
       });
     });
 
     return deduplicated;
   }, [interviews, candidates]);
 
-  const filtered = processedInterviews.filter((item) => {
-    if (activeBucket !== 'All' && item.timeBucket !== activeBucket) return false;
-    if (search.trim()) {
-      const q = search.toLowerCase();
-      return (
-        item.candidateName?.toLowerCase().includes(q) ||
-        item.candidateId?.toLowerCase().includes(q) ||
-        item.clientName?.toLowerCase().includes(q) ||
-        item.designation?.toLowerCase().includes(q)
-      );
-    }
-    return true;
-  });
+  const filtered = useMemo(() => {
+    return processedInterviews.filter((item) => {
+      if (activeBucket !== 'All' && item.timeBucket !== activeBucket) return false;
+      if (search.trim()) {
+        const q = search.toLowerCase();
+        return (
+          item.candidateName?.toLowerCase().includes(q) ||
+          item.candidateId?.toLowerCase().includes(q) ||
+          item.clientName?.toLowerCase().includes(q) ||
+          item.designation?.toLowerCase().includes(q)
+        );
+      }
+      return true;
+    });
+  }, [processedInterviews, activeBucket, search]);
 
-  const bucketCounts = {
-    Today: processedInterviews.filter((i) => i.timeBucket === 'Today').length,
-    Tomorrow: processedInterviews.filter((i) => i.timeBucket === 'Tomorrow').length,
-    'This Week': processedInterviews.filter((i) => i.timeBucket === 'This Week').length,
-    Overdue: processedInterviews.filter((i) => i.timeBucket === 'Overdue').length
-  };
+  const sortedFiltered = useMemo(() => {
+    if (!sortConfig) return filtered;
+    const { field, direction } = sortConfig;
+    const mult = direction === 'asc' ? 1 : -1;
+
+    return [...filtered].sort((a, b) => {
+      if (field === 'interviewDate') {
+        const da = parseDateIST(a.interviewDate)?.getTime() || 0;
+        const db = parseDateIST(b.interviewDate)?.getTime() || 0;
+        return (da - db) * mult;
+      }
+      if (field === 'attempts') {
+        const aa = getInterviewAttempts(a);
+        const ab = getInterviewAttempts(b);
+        return (aa - ab) * mult;
+      }
+      const va = String(a[field] || '').toLowerCase();
+      const vb = String(b[field] || '').toLowerCase();
+      return va.localeCompare(vb) * mult;
+    });
+  }, [filtered, sortConfig]);
+
+  const totalItems = sortedFiltered.length;
+  const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+  const validCurrentPage = Math.min(currentPage, totalPages);
+
+  const paginatedRows = useMemo(() => {
+    const start = (validCurrentPage - 1) * pageSize;
+    return sortedFiltered.slice(start, start + pageSize);
+  }, [sortedFiltered, validCurrentPage, pageSize]);
+
+  const bucketCounts = useMemo(
+    () => ({
+      Today: processedInterviews.filter((i) => i.timeBucket === 'Today').length,
+      Tomorrow: processedInterviews.filter((i) => i.timeBucket === 'Tomorrow').length,
+      'This Week': processedInterviews.filter((i) => i.timeBucket === 'This Week').length,
+      Overdue: processedInterviews.filter((i) => i.timeBucket === 'Overdue').length
+    }),
+    [processedInterviews]
+  );
 
   const isAdmin = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN';
+
+  const canEditInterview = (item: ProcessedInterview) => {
+    if (isAdmin) return true;
+    const itemHrEmail = String(item.hrEmail || '').toLowerCase();
+    const userEmail = String(currentUser.email || '').toLowerCase();
+    if (currentUser.role === 'HR_RECRUITER' || currentUser.role === 'HR') {
+      return itemHrEmail === userEmail;
+    }
+    if (currentUser.role === 'RECRUITMENT_MANAGER') {
+      const team = (currentUser.teamRecruiterEmails || []).map((e) => e.toLowerCase());
+      return team.includes(itemHrEmail) || itemHrEmail === userEmail;
+    }
+    return false;
+  };
+
+  const handleSort = (field: SortField) => {
+    setSortConfig((prev) => {
+      if (!prev || prev.field !== field) return { field, direction: 'asc' };
+      if (prev.direction === 'asc') return { field, direction: 'desc' };
+      return null;
+    });
+  };
+
+  const renderSortIcon = (field: SortField) => {
+    if (!sortConfig || sortConfig.field !== field) {
+      return <ArrowUpDown className="h-3 w-3 opacity-40 inline ml-1" />;
+    }
+    return sortConfig.direction === 'asc' ? (
+      <ArrowUp className="h-3 w-3 text-primary inline ml-1" />
+    ) : (
+      <ArrowDown className="h-3 w-3 text-primary inline ml-1" />
+    );
+  };
+
+  const showNotice = (type: 'error' | 'success', text: string) => {
+    setActionNotice({ type, text });
+    setTimeout(() => setActionNotice(null), 3500);
+  };
+
+  const handleCall = (item: ProcessedInterview, e: React.MouseEvent) => {
+    e.stopPropagation();
+    e.preventDefault();
+    try {
+      const telUri = formatPhoneLinkTel(item.mobile);
+      if (!telUri) {
+        showNotice('error', `Invalid or missing 10-digit mobile number for ${item.candidateName}.`);
+        return;
+      }
+
+      const digits = normalizePhoneNumber(item.mobile);
+      api
+        .logAuditEntry({
+          Timestamp: new Date().toLocaleString('en-GB'),
+          'Candidate ID': item.candidateId,
+          'Candidate Name': item.candidateName,
+          Action: 'CALL_ATTEMPT',
+          'Action Type': 'CALL',
+          'Previous Value': item.interviewStatus || 'Scheduled',
+          'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
+          'Updated By': currentUser.email,
+          'HR Name': currentUser.name,
+          'Source Spreadsheet': 'INTERVIEWS'
+        })
+        .catch((err) => console.warn('Audit log failed non-critically:', err));
+
+      const link = document.createElement('a');
+      link.href = telUri;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+    } catch (err: any) {
+      showNotice('error', err?.message || 'Could not initiate phone call.');
+    }
+  };
+
+  const openRescheduleModal = (item: ProcessedInterview, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setRescheduleTarget(item);
+    setRescheduleDate(toHtmlDateInput(item.interviewDate));
+    setRescheduleNote('');
+  };
+
+  const handleSaveReschedule = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!rescheduleTarget) return;
+    if (!rescheduleDate) {
+      showNotice('error', 'Please select a new interview date.');
+      return;
+    }
+
+    try {
+      setActionSaving(true);
+      const patch: Partial<Candidate> = {
+        'Interview Date': rescheduleDate,
+        'Interview Status': 'Rescheduled',
+        'Pipeline Stage': 'Interview Scheduled'
+      };
+      if (rescheduleNote.trim()) {
+        patch.Remarks = rescheduleNote.trim();
+      }
+
+      await api.updateCandidate(
+        rescheduleTarget.candidateId,
+        patch,
+        rescheduleTarget.recordVersion || 1
+      );
+
+      await api.scheduleInterview(rescheduleTarget.candidateId, {
+        candidateName: rescheduleTarget.candidateName,
+        mobile: rescheduleTarget.mobile,
+        designation: rescheduleTarget.designation,
+        clientName: rescheduleTarget.clientName,
+        assignedHR: rescheduleTarget.assignedHR,
+        hrEmail: rescheduleTarget.hrEmail,
+        interviewDate: rescheduleDate,
+        interviewStatus: 'Rescheduled',
+        rescheduleCount: (rescheduleTarget.rescheduleCount || 0) + 1,
+        ...(rescheduleNote.trim() ? { remarks: rescheduleNote.trim() } : {})
+      });
+
+      const name = rescheduleTarget.candidateName;
+      setRescheduleTarget(null);
+      showNotice('success', `Interview rescheduled for ${name} to ${rescheduleDate}.`);
+      onRefresh();
+    } catch (err: any) {
+      showNotice('error', 'Failed to reschedule: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setActionSaving(false);
+    }
+  };
+
+  const openStatusModal = (item: ProcessedInterview, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setStatusTarget(item);
+    setNewInterviewStatus(item.interviewStatus || 'Scheduled');
+    setStatusNote('');
+  };
+
+  const handleSaveStatus = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!statusTarget) return;
+
+    try {
+      setActionSaving(true);
+      const patch: Partial<Candidate> = {
+        'Interview Status': newInterviewStatus
+      };
+      if (newInterviewStatus === 'Attended') {
+        patch['Pipeline Stage'] = 'Interview Attended';
+      } else if (newInterviewStatus === 'No Show') {
+        patch['Pipeline Stage'] = 'Interview No Show';
+      } else if (newInterviewStatus === 'Drop After Lineup') {
+        patch['Pipeline Stage'] = 'Dropped / Not Joined';
+      } else if (newInterviewStatus === 'Scheduled' || newInterviewStatus === 'Rescheduled') {
+        patch['Pipeline Stage'] = 'Interview Scheduled';
+      }
+      if (statusNote.trim()) {
+        patch.Remarks = statusNote.trim();
+      }
+
+      await api.updateCandidate(
+        statusTarget.candidateId,
+        patch,
+        statusTarget.recordVersion || 1
+      );
+
+      if (statusTarget.interviewId) {
+        await api.updateInterview(statusTarget.interviewId, {
+          interviewStatus: newInterviewStatus
+        });
+      }
+
+      const name = statusTarget.candidateName;
+      setStatusTarget(null);
+      showNotice('success', `Interview status for ${name} updated to ${newInterviewStatus}.`);
+      onRefresh();
+    } catch (err: any) {
+      showNotice('error', 'Failed to update status: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setActionSaving(false);
+    }
+  };
 
   const handleExportInterviews = async () => {
     if (!isAdmin) return;
@@ -173,7 +509,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
     await downloadCSV({
       filename: `NovaPulse_Interviews_${bucketSuffix}_${nowStamp}.csv`,
       columns: INTERVIEW_CSV_COLUMNS,
-      data: filtered,
+      data: sortedFiltered,
       moduleName: 'Interviews',
       currentUserEmail: currentUser.email
     });
@@ -186,16 +522,16 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
         <div>
           <h1 className="text-xl font-bold text-foreground flex items-center gap-2">
             <CalendarIcon className="h-5 w-5 text-primary" />
-            Interview Schedule & Pipeline
+            Interview Schedule &amp; Pipeline
           </h1>
           <p className="text-xs text-muted-foreground">
-            Track upcoming lineups, client interviews, and reschedule flags
+            Track upcoming lineups, client interviews, and reschedule flags ({totalItems} shown)
           </p>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
           {/* Time Bucket Tabs */}
-          <div className="flex items-center gap-1 bg-muted/40 p-1 rounded-xl border border-border">
+          <div className="flex items-center gap-1 bg-muted/40 p-1 rounded-xl border border-border flex-wrap">
             {(['All', 'Today', 'Tomorrow', 'This Week', 'Overdue'] as const).map((b) => (
               <button
                 key={b}
@@ -222,6 +558,32 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
             ))}
           </div>
 
+          {/* View Toggle: Cards | Grid */}
+          <div className="flex items-center rounded-lg border border-border p-0.5 bg-muted/40">
+            <button
+              type="button"
+              onClick={() => handleViewModeChange('cards')}
+              className={`p-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                viewMode === 'cards' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
+              }`}
+              title="Cards View"
+            >
+              <LayoutGrid className="h-4 w-4" />
+              <span className="hidden sm:inline">Cards</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleViewModeChange('grid')}
+              className={`p-1.5 rounded-md text-xs font-medium flex items-center gap-1.5 transition-colors ${
+                viewMode === 'grid' ? 'bg-card text-foreground shadow-sm' : 'text-muted-foreground hover:text-foreground'
+              }`}
+              title="Table Grid View"
+            >
+              <TableIcon className="h-4 w-4" />
+              <span className="hidden sm:inline">Grid</span>
+            </button>
+          </div>
+
           {/* Export Interviews Button (Admin only) */}
           {isAdmin && (
             <button
@@ -235,6 +597,22 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
           )}
         </div>
       </div>
+
+      {/* Action Feedback Banner */}
+      {actionNotice && (
+        <div
+          className={`p-3 rounded-xl border text-xs flex items-center justify-between gap-2 ${
+            actionNotice.type === 'error'
+              ? 'bg-red-50 dark:bg-red-950/50 border-red-200 dark:border-red-900 text-red-700 dark:text-red-200'
+              : 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-900 text-emerald-700 dark:text-emerald-200'
+          }`}
+        >
+          <span>{actionNotice.text}</span>
+          <button onClick={() => setActionNotice(null)} className="hover:opacity-70">
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Overdue Warning Alert */}
       {bucketCounts.Overdue > 0 && activeBucket === 'Overdue' && (
@@ -261,81 +639,524 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
         </div>
       </div>
 
-      {/* Interviews Grid / Cards */}
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-        {filtered.length === 0 ? (
-          <div className="col-span-full py-16 text-center text-muted-foreground text-sm">
-            No interviews found in this view.
-          </div>
-        ) : (
-          filtered.map((item) => (
-            <div
-              key={item.candidateId}
-              onClick={() => onSelectCandidate(item.candidateId)}
-              className="p-5 rounded-2xl border border-border bg-card shadow-sm hover:shadow-md transition-all cursor-pointer flex flex-col justify-between space-y-3 group"
-            >
-              <div>
-                <div className="flex items-start justify-between">
-                  <div>
-                    <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-muted text-muted-foreground font-semibold">
-                      {item.candidateId}
+      {/* CARDS VIEW (Default) */}
+      {viewMode === 'cards' && (
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
+          {filtered.length === 0 ? (
+            <div className="col-span-full py-16 text-center text-muted-foreground text-sm">
+              No interviews found in this view.
+            </div>
+          ) : (
+            filtered.map((item) => (
+              <div
+                key={item.candidateId}
+                onClick={() => onSelectCandidate(item.candidateId)}
+                className="p-5 rounded-2xl border border-border bg-card shadow-sm hover:shadow-md transition-all cursor-pointer flex flex-col justify-between space-y-3 group"
+              >
+                <div>
+                  <div className="flex items-start justify-between">
+                    <div>
+                      <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-muted text-muted-foreground font-semibold">
+                        {item.candidateId}
+                      </span>
+                      <h3 className="font-bold text-base text-foreground mt-1 group-hover:text-primary transition-colors">
+                        {item.candidateName}
+                      </h3>
+                      <div className="text-xs text-muted-foreground flex items-center gap-1 mt-0.5">
+                        <Briefcase className="h-3.5 w-3.5" /> {item.designation || 'General'}
+                      </div>
+                    </div>
+
+                    <span
+                      className={`text-[10px] font-bold px-2.5 py-1 rounded-full ${
+                        item.timeBucket === 'Today'
+                          ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                          : item.timeBucket === 'Tomorrow'
+                          ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'
+                          : item.timeBucket === 'Overdue'
+                          ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300'
+                          : 'bg-muted text-muted-foreground'
+                      }`}
+                    >
+                      {item.timeBucket}
                     </span>
-                    <h3 className="font-bold text-base text-foreground mt-1 group-hover:text-primary transition-colors">
-                      {item.candidateName}
-                    </h3>
-                    <div className="text-xs text-muted-foreground flex items-center gap-1 mt-0.5">
-                      <Briefcase className="h-3.5 w-3.5" /> {item.designation || 'General'}
+                  </div>
+
+                  {/* Reschedule Alert Tag */}
+                  {item.attemptCount > 1 && (
+                    <div className="mt-2 text-[10px] font-semibold px-2 py-1 rounded bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
+                      <RotateCcw className="h-3 w-3 text-amber-600 shrink-0" />
+                      <span>
+                        Attempt {item.attemptCount} of {item.attemptCount}
+                        {item.earlierAttempts.length > 0 && ` — Rescheduled from ${item.earlierAttempts[item.earlierAttempts.length - 1]}`}
+                      </span>
+                    </div>
+                  )}
+
+                  {/* Details */}
+                  <div className="mt-3 text-xs space-y-1.5 text-muted-foreground">
+                    <div className="flex items-center gap-1.5 font-semibold text-foreground">
+                      <Building className="h-3.5 w-3.5 text-primary" /> {item.clientName || 'Client not set'}
+                    </div>
+                    <div className="flex items-center gap-1.5 font-mono text-primary font-bold">
+                      <CalendarIcon className="h-3.5 w-3.5" /> {item.interviewDate}
+                    </div>
+                    <div className="flex items-center gap-1.5 font-mono">
+                      <Phone className="h-3.5 w-3.5" /> {item.mobile}
                     </div>
                   </div>
-
-                  <span
-                    className={`text-[10px] font-bold px-2.5 py-1 rounded-full ${
-                      item.timeBucket === 'Today'
-                        ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
-                        : item.timeBucket === 'Tomorrow'
-                        ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'
-                        : item.timeBucket === 'Overdue'
-                        ? 'bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300'
-                        : 'bg-muted text-muted-foreground'
-                    }`}
-                  >
-                    {item.timeBucket}
-                  </span>
                 </div>
 
-                {/* Reschedule Alert Tag */}
-                {item.attemptCount > 1 && (
-                  <div className="mt-2 text-[10px] font-semibold px-2 py-1 rounded bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
-                    <RotateCcw className="h-3 w-3 text-amber-600 shrink-0" />
-                    <span>
-                      Attempt {item.attemptCount} of {item.attemptCount}
-                      {item.earlierAttempts.length > 0 && ` — Rescheduled from ${item.earlierAttempts[item.earlierAttempts.length - 1]}`}
-                    </span>
-                  </div>
-                )}
-
-                {/* Details */}
-                <div className="mt-3 text-xs space-y-1.5 text-muted-foreground">
-                  <div className="flex items-center gap-1.5 font-semibold text-foreground">
-                    <Building className="h-3.5 w-3.5 text-primary" /> {item.clientName || 'Client not set'}
-                  </div>
-                  <div className="flex items-center gap-1.5 font-mono text-primary font-bold">
-                    <CalendarIcon className="h-3.5 w-3.5" /> {item.interviewDate}
-                  </div>
-                  <div className="flex items-center gap-1.5 font-mono">
-                    <Phone className="h-3.5 w-3.5" /> {item.mobile}
-                  </div>
+                <div className="pt-3 border-t border-border flex items-center justify-between text-xs">
+                  <span className="text-muted-foreground">HR: {item.assignedHR}</span>
+                  <span className="font-semibold text-primary group-hover:underline">View Profile →</span>
                 </div>
               </div>
+            ))
+          )}
+        </div>
+      )}
 
-              <div className="pt-3 border-t border-border flex items-center justify-between text-xs">
-                <span className="text-muted-foreground">HR: {item.assignedHR}</span>
-                <span className="font-semibold text-primary group-hover:underline">View Profile →</span>
+      {/* GRID VIEW (Compact Table) */}
+      {viewMode === 'grid' && (
+        <div className="rounded-xl border border-border bg-card shadow-sm overflow-hidden">
+          <div className="overflow-x-auto max-h-[68vh] overflow-y-auto">
+            <table className="w-full text-left border-collapse text-xs">
+              <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur-xs border-b border-border font-semibold text-muted-foreground uppercase text-[10px] tracking-wider shadow-2xs">
+                <tr>
+                  <th
+                    onClick={() => handleSort('candidateId')}
+                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                  >
+                    Candidate ID {renderSortIcon('candidateId')}
+                  </th>
+                  <th
+                    onClick={() => handleSort('candidateName')}
+                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                  >
+                    Candidate Name {renderSortIcon('candidateName')}
+                  </th>
+                  <th
+                    onClick={() => handleSort('designation')}
+                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                  >
+                    Role {renderSortIcon('designation')}
+                  </th>
+                  <th
+                    onClick={() => handleSort('clientName')}
+                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                  >
+                    Client {renderSortIcon('clientName')}
+                  </th>
+                  <th
+                    onClick={() => handleSort('interviewDate')}
+                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                  >
+                    Interview Date {renderSortIcon('interviewDate')}
+                  </th>
+                  <th className="p-3 whitespace-nowrap">Phone</th>
+                  <th
+                    onClick={() => handleSort('assignedHR')}
+                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                  >
+                    Recruiter {renderSortIcon('assignedHR')}
+                  </th>
+                  <th
+                    onClick={() => handleSort('interviewStatus')}
+                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                  >
+                    Interview Status {renderSortIcon('interviewStatus')}
+                  </th>
+                  <th
+                    onClick={() => handleSort('attempts')}
+                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                  >
+                    Reschedule Attempts {renderSortIcon('attempts')}
+                  </th>
+                  <th className="p-3 whitespace-nowrap">Overdue</th>
+                  <th className="p-3 whitespace-nowrap text-right">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-border">
+                {paginatedRows.length === 0 ? (
+                  <tr>
+                    <td colSpan={11} className="py-12 text-center text-muted-foreground">
+                      No interviews found matching the active filters.
+                    </td>
+                  </tr>
+                ) : (
+                  paginatedRows.map((item) => {
+                    const isOverdue = item.timeBucket === 'Overdue';
+                    const attempts = getInterviewAttempts(item);
+                    const hasHighReschedule = attempts >= 2 || (item.rescheduleCount || 0) >= 2;
+                    const cleanDigits = normalizePhoneNumber(item.mobile);
+                    const hasValidPhone = cleanDigits.length === 10;
+                    const editable = canEditInterview(item);
+
+                    return (
+                      <tr
+                        key={item.candidateId}
+                        onClick={() => onSelectCandidate(item.candidateId)}
+                        className={`cursor-pointer transition-colors ${
+                          isOverdue
+                            ? 'bg-red-50/70 hover:bg-red-100/70 dark:bg-red-950/25 dark:hover:bg-red-950/40'
+                            : 'hover:bg-muted/50'
+                        }`}
+                      >
+                        <td className="p-3 font-mono font-medium text-foreground whitespace-nowrap">
+                          {item.candidateId}
+                        </td>
+                        <td className="p-3 font-semibold text-foreground whitespace-nowrap">
+                          {item.candidateName}
+                        </td>
+                        <td className="p-3 text-foreground whitespace-nowrap">
+                          {item.designation || 'General'}
+                        </td>
+                        <td className="p-3 text-foreground whitespace-nowrap">
+                          {item.clientName || 'Client not set'}
+                        </td>
+                        <td className="p-3 font-mono font-semibold text-primary whitespace-nowrap">
+                          {item.interviewDate}
+                        </td>
+                        <td className="p-3 font-mono text-muted-foreground whitespace-nowrap">
+                          {item.mobile || '-'}
+                        </td>
+                        <td className="p-3 text-muted-foreground whitespace-nowrap">
+                          {item.assignedHR || 'Unassigned'}
+                        </td>
+                        <td className="p-3 whitespace-nowrap">
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border ${getStatusBadgeClass(
+                              item.interviewStatus
+                            )}`}
+                          >
+                            {item.interviewStatus || 'Scheduled'}
+                          </span>
+                        </td>
+                        <td className="p-3 whitespace-nowrap">
+                          {hasHighReschedule ? (
+                            <span
+                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/70 dark:text-amber-300 border border-amber-200 dark:border-amber-800"
+                              title={
+                                item.earlierAttempts.length > 0
+                                  ? `Earlier attempts: ${item.earlierAttempts.join(', ')}`
+                                  : 'Multiple reschedule attempts'
+                              }
+                            >
+                              <RotateCcw className="h-3 w-3 shrink-0" />
+                              {attempts} of {attempts}
+                            </span>
+                          ) : (
+                            <span className="font-mono text-[11px] text-muted-foreground">
+                              {attempts} of {attempts}
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-3 whitespace-nowrap">
+                          {isOverdue ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-red-100 text-red-700 dark:bg-red-950 dark:text-red-300 border border-red-200 dark:border-red-800">
+                              <AlertTriangle className="h-3 w-3 shrink-0" />
+                              Overdue
+                            </span>
+                          ) : (
+                            <span
+                              className={`text-[10px] font-semibold px-2 py-0.5 rounded-full ${
+                                item.timeBucket === 'Today'
+                                  ? 'bg-blue-100 text-blue-700 dark:bg-blue-950 dark:text-blue-300'
+                                  : item.timeBucket === 'Tomorrow'
+                                  ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300'
+                                  : 'bg-muted text-muted-foreground'
+                              }`}
+                            >
+                              {item.timeBucket}
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-3 whitespace-nowrap text-right" onClick={(e) => e.stopPropagation()}>
+                          <div className="inline-flex items-center gap-1.5">
+                            {/* Call */}
+                            <button
+                              type="button"
+                              onClick={(e) => handleCall(item, e)}
+                              disabled={!hasValidPhone}
+                              title={
+                                hasValidPhone
+                                  ? 'Calls via Phone Link – set Phone Link as default app for TEL in Windows Settings'
+                                  : 'Missing valid 10-digit phone number'
+                              }
+                              className="p-1.5 rounded-md bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900 border border-emerald-200 dark:border-emerald-800 transition-colors disabled:opacity-40 disabled:cursor-not-allowed"
+                            >
+                              <Phone className="h-3.5 w-3.5" />
+                            </button>
+
+                            {/* WhatsApp */}
+                            {hasValidPhone ? (
+                              <a
+                                href={`https://wa.me/91${cleanDigits}?text=${encodeURIComponent(
+                                  `Hello ${item.candidateName}, following up regarding your interview with ${item.clientName} (${item.designation}) scheduled for ${item.interviewDate}.`
+                                )}`}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                title="Message on WhatsApp"
+                                className="p-1.5 rounded-md bg-green-50 text-green-700 hover:bg-green-100 dark:bg-green-950/60 dark:text-green-300 dark:hover:bg-green-900 border border-green-200 dark:border-green-800 transition-colors"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                              </a>
+                            ) : (
+                              <span
+                                title="Missing valid 10-digit phone number"
+                                className="p-1.5 rounded-md bg-muted text-muted-foreground opacity-40 cursor-not-allowed border border-border"
+                              >
+                                <MessageCircle className="h-3.5 w-3.5" />
+                              </span>
+                            )}
+
+                            {/* Reschedule */}
+                            {editable && (
+                              <button
+                                type="button"
+                                onClick={(e) => openRescheduleModal(item, e)}
+                                title="Reschedule Interview"
+                                className="p-1.5 rounded-md bg-amber-50 text-amber-700 hover:bg-amber-100 dark:bg-amber-950/60 dark:text-amber-300 dark:hover:bg-amber-900 border border-amber-200 dark:border-amber-800 transition-colors"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+
+                            {/* Update Status */}
+                            {editable && (
+                              <button
+                                type="button"
+                                onClick={(e) => openStatusModal(item, e)}
+                                title="Update Interview Status"
+                                className="p-1.5 rounded-md bg-blue-50 text-blue-700 hover:bg-blue-100 dark:bg-blue-950/60 dark:text-blue-300 dark:hover:bg-blue-900 border border-blue-200 dark:border-blue-800 transition-colors"
+                              >
+                                <Edit3 className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          {/* Pagination Controls */}
+          {totalItems > 0 && (
+            <div className="p-3 border-t border-border flex flex-col sm:flex-row items-center justify-between gap-3 text-xs bg-card">
+              <div className="text-muted-foreground">
+                Showing <strong className="text-foreground">{(validCurrentPage - 1) * pageSize + 1}</strong> to{' '}
+                <strong className="text-foreground">{Math.min(validCurrentPage * pageSize, totalItems)}</strong> of{' '}
+                <strong className="text-foreground">{totalItems}</strong> interviews
+              </div>
+
+              <div className="flex items-center gap-2">
+                <div className="flex items-center gap-1.5 mr-2">
+                  <span className="text-muted-foreground text-[11px]">Rows per page:</span>
+                  <select
+                    value={pageSize}
+                    onChange={(e) => {
+                      setPageSize(Number(e.target.value));
+                      setCurrentPage(1);
+                    }}
+                    className="px-2 py-1 rounded border border-border bg-background text-xs font-semibold text-foreground outline-none"
+                  >
+                    <option value={25}>25</option>
+                    <option value={50}>50</option>
+                    <option value={100}>100</option>
+                  </select>
+                </div>
+
+                <button
+                  onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+                  disabled={validCurrentPage <= 1}
+                  className="px-2.5 py-1 rounded border border-border text-foreground font-medium hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  Previous
+                </button>
+
+                <div className="flex items-center gap-1 font-semibold text-xs">
+                  <span className="px-2 py-1 rounded bg-primary/10 text-primary font-bold">{validCurrentPage}</span>
+                  <span className="text-muted-foreground">of</span>
+                  <span className="text-muted-foreground">{totalPages}</span>
+                </div>
+
+                <button
+                  onClick={() => setCurrentPage((p) => Math.min(totalPages, p + 1))}
+                  disabled={validCurrentPage >= totalPages}
+                  className="px-2.5 py-1 rounded border border-border text-foreground font-medium hover:bg-muted disabled:opacity-40 disabled:cursor-not-allowed transition-colors"
+                >
+                  Next
+                </button>
               </div>
             </div>
-          ))
-        )}
-      </div>
+          )}
+        </div>
+      )}
+
+      {/* Quick Reschedule Modal */}
+      {rescheduleTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !actionSaving && setRescheduleTarget(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-border bg-card shadow-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
+                  <RotateCcw className="h-4 w-4 text-amber-500" />
+                  Reschedule Interview
+                </h3>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  {rescheduleTarget.candidateName} ({rescheduleTarget.candidateId}) • {rescheduleTarget.clientName}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !actionSaving && setRescheduleTarget(null)}
+                className="p-1 rounded-lg text-muted-foreground hover:bg-muted"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveReschedule} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-foreground mb-1">
+                  New Interview Date *
+                </label>
+                <input
+                  type="date"
+                  required
+                  value={rescheduleDate}
+                  onChange={(e) => setRescheduleDate(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-foreground mb-1">
+                  Reason / Remarks (Optional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={rescheduleNote}
+                  onChange={(e) => setRescheduleNote(e.target.value)}
+                  placeholder="e.g., Candidate requested afternoon slot..."
+                  className="w-full px-3 py-2 rounded-lg border border-border bg-background text-xs text-foreground outline-none resize-none"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={actionSaving}
+                  onClick={() => setRescheduleTarget(null)}
+                  className="px-3 py-1.5 rounded-lg border border-border text-xs font-medium text-foreground hover:bg-muted"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionSaving}
+                  className="px-4 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold disabled:opacity-50"
+                >
+                  {actionSaving ? 'Saving...' : 'Save Reschedule'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Quick Update Status Modal */}
+      {statusTarget && (
+        <div
+          className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !actionSaving && setStatusTarget(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl border border-border bg-card shadow-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-sm font-bold text-foreground flex items-center gap-2">
+                  <CheckCircle2 className="h-4 w-4 text-primary" />
+                  Update Interview Status
+                </h3>
+                <p className="text-xs text-muted-foreground mt-0.5">
+                  {statusTarget.candidateName} ({statusTarget.candidateId}) • {statusTarget.interviewDate}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => !actionSaving && setStatusTarget(null)}
+                className="p-1 rounded-lg text-muted-foreground hover:bg-muted"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveStatus} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-foreground mb-1">
+                  Interview Status
+                </label>
+                <select
+                  value={newInterviewStatus}
+                  onChange={(e) => setNewInterviewStatus(e.target.value)}
+                  className="w-full px-3 py-2 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+                >
+                  {QUICK_INTERVIEW_STATUSES.map((st) => (
+                    <option key={st} value={st}>
+                      {st}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-foreground mb-1">
+                  Notes / Feedback (Optional)
+                </label>
+                <textarea
+                  rows={2}
+                  value={statusNote}
+                  onChange={(e) => setStatusNote(e.target.value)}
+                  placeholder="Optional outcome remarks..."
+                  className="w-full px-3 py-2 rounded-lg border border-border bg-background text-xs text-foreground outline-none resize-none"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2">
+                <button
+                  type="button"
+                  disabled={actionSaving}
+                  onClick={() => setStatusTarget(null)}
+                  className="px-3 py-1.5 rounded-lg border border-border text-xs font-medium text-foreground hover:bg-muted"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={actionSaving}
+                  className="px-4 py-1.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold disabled:opacity-50"
+                >
+                  {actionSaving ? 'Updating...' : 'Update Status'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

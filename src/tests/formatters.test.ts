@@ -9,6 +9,8 @@ import {
   getDaysDifference,
   normalizePhoneNumber,
   formatPhoneLinkTel,
+  calcRate,
+  getRateColorClass,
   calculateInterviewTimeBucket
 } from '../utils/formatters.ts';
 
@@ -110,6 +112,36 @@ describe('Formatters & Normalizers', () => {
 
       const nullBucket = calculateInterviewTimeBucket(null);
       assert.strictEqual(nullBucket, 'Overdue');
+    });
+  });
+
+  describe('calcRate & getRateColorClass', () => {
+    it('calculates rates to 1 decimal place matching funnel sanity checks', () => {
+      assert.strictEqual(calcRate(314, 1051), '29.9%');
+      assert.strictEqual(calcRate(234, 314), '74.5%');
+      assert.strictEqual(calcRate(229, 234), '97.9%');
+      assert.strictEqual(calcRate(59, 229), '25.8%');
+      assert.strictEqual(calcRate(23, 59), '39.0%');
+      assert.strictEqual(calcRate(12, 23), '52.2%');
+      assert.strictEqual(calcRate(12, 1051), '1.1%');
+    });
+
+    it('returns "—" safely when denominator is 0 or non-finite', () => {
+      assert.strictEqual(calcRate(0, 0), '—');
+      assert.strictEqual(calcRate(15, 0), '—');
+      assert.strictEqual(calcRate(10, -5), '—');
+      assert.strictEqual(calcRate(NaN, 10), '—');
+      assert.strictEqual(calcRate(10, NaN), '—');
+      assert.strictEqual(calcRate(Infinity, 10), '—');
+    });
+
+    it('assigns green >= 50%, amber 25-49%, red < 25% color classes', () => {
+      assert.ok(getRateColorClass(234, 314).includes('emerald'));
+      assert.ok(getRateColorClass(50, 100).includes('emerald'));
+      assert.ok(getRateColorClass(314, 1051).includes('amber'));
+      assert.ok(getRateColorClass(25, 100).includes('amber'));
+      assert.ok(getRateColorClass(12, 1051).includes('red'));
+      assert.ok(getRateColorClass(0, 0).includes('muted'));
     });
   });
 });

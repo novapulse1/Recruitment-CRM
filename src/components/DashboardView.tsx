@@ -19,7 +19,9 @@ import {
   PieChart as PieIcon,
   Filter,
   ShieldCheck,
-  UserCheck
+  UserCheck,
+  ChevronRight,
+  ThumbsUp
 } from 'lucide-react';
 import {
   ResponsiveContainer,
@@ -34,7 +36,7 @@ import {
   Legend
 } from 'recharts';
 import type { DashboardMetrics, Candidate, InterviewItem, JoiningRecord, Client, User } from '../types';
-import { formatINR, parseCurrency } from '../utils/formatters';
+import { formatINR, parseCurrency, calcRate, getRateColorClass } from '../utils/formatters';
 
 interface DashboardViewProps {
   metrics: DashboardMetrics | null;
@@ -227,7 +229,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         c['Interview Status'] === 'Drop After Lineup'
     ).length;
     const highRescheduled = safeInterviews.filter((i) => (i?.rescheduleCount || 0) >= 2);
-    const attendanceRate = totalLineups ? Math.round((attended / totalLineups) * 100) : 0;
+    const attendanceRate = calcRate(attended, totalLineups);
 
     return { totalLineups, attended, pending, dropped, highRescheduled, attendanceRate };
   }, [filteredCandidates, safeInterviews]);
@@ -371,95 +373,251 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         </div>
       </div>
 
-      {/* Primary KPI Header Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
-        <div
-          onClick={() => drillDown('candidates', {})}
-          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-primary/60 hover:shadow-md cursor-pointer transition-all group"
-          title="Click to view all matching candidates in Candidate Master"
-        >
-          <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold group-hover:text-primary transition-colors">Candidates</span>
-            <Users className="h-4 w-4 text-blue-500" />
+      {/* Primary KPI Funnel Row (5 Stages) */}
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3 lg:gap-5">
+        {/* 1. Candidates */}
+        <div className="relative flex flex-col">
+          <div
+            onClick={() => drillDown('candidates', {})}
+            className="flex-1 p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-primary/60 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
+            title="Click to view all matching candidates in Candidate Master"
+          >
+            <div className="flex items-center justify-between gap-1.5 text-muted-foreground">
+              <span className="text-xs font-semibold group-hover:text-primary transition-colors">Candidates</span>
+              <Users className="h-4 w-4 text-blue-500 shrink-0" />
+            </div>
+            <div className="text-2xl font-bold text-foreground mt-2">{funnel.sourced}</div>
+            <div className="text-[11px] text-muted-foreground mt-1">Active in portfolio →</div>
           </div>
-          <div className="text-2xl font-bold text-foreground mt-2">{funnel.sourced}</div>
-          <div className="text-[10px] text-muted-foreground mt-0.5">Active in portfolio →</div>
-        </div>
-
-        <div
-          onClick={() => drillDown('candidates', { connectStatus: 'Connect' })}
-          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-emerald-500/60 hover:shadow-md cursor-pointer transition-all group"
-          title="Click to view connected candidates (Connect Status = Connect)"
-        >
-          <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold group-hover:text-emerald-600 transition-colors">Connected</span>
-            <PhoneCall className="h-4 w-4 text-emerald-500" />
-          </div>
-          <div className="text-2xl font-bold text-foreground mt-2">{funnel.connected}</div>
-          <div className="text-[10px] text-emerald-600 font-semibold mt-0.5">
-            {funnel.sourced ? Math.round((funnel.connected / funnel.sourced) * 100) : 0}% outreach rate →
+          <div
+            aria-hidden="true"
+            className="hidden lg:flex absolute -right-5 top-1/2 -translate-y-1/2 z-10 h-5 w-5 items-center justify-center rounded-full bg-card border border-border shadow-sm text-muted-foreground pointer-events-none"
+          >
+            <ChevronRight className="h-3 w-3" />
           </div>
         </div>
 
-        <div
-          onClick={() => drillDown('candidates', { interviewScheduled: 'true' })}
-          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-purple-500/60 hover:shadow-md cursor-pointer transition-all group"
-          title="Click to view scheduled interview lineups in Candidate Master"
-        >
-          <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold group-hover:text-purple-600 transition-colors">Scheduled Lineups</span>
-            <Calendar className="h-4 w-4 text-purple-500" />
+        {/* 2. Connected */}
+        <div className="relative flex flex-col">
+          <div
+            onClick={() => drillDown('candidates', { connectStatus: 'Connect' })}
+            className="flex-1 p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-emerald-500/60 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
+            title="Click to view connected candidates (Connect Status = Connect)"
+          >
+            <div className="flex items-center justify-between gap-1.5 text-muted-foreground">
+              <span className="text-xs font-semibold group-hover:text-emerald-600 transition-colors">Connected</span>
+              <PhoneCall className="h-4 w-4 text-emerald-500 shrink-0" />
+            </div>
+            <div className="text-2xl font-bold text-foreground mt-2">{funnel.connected}</div>
+            <div
+              className="text-[11px] text-muted-foreground mt-1"
+              title={`Connected ${funnel.connected} ÷ Candidates ${funnel.sourced}`}
+            >
+              <span className={`font-bold ${getRateColorClass(funnel.connected, funnel.sourced)}`}>
+                {calcRate(funnel.connected, funnel.sourced)}
+              </span>{' '}
+              Outreach / Connectivity rate →
+            </div>
           </div>
-          <div className="text-2xl font-bold text-foreground mt-2">{funnel.interviewScheduled}</div>
-          <div className="text-[10px] text-purple-600 font-semibold mt-0.5">
-            {funnel.interviewAttended} attended →
+          <div
+            aria-hidden="true"
+            className="hidden lg:flex absolute -right-5 top-1/2 -translate-y-1/2 z-10 h-5 w-5 items-center justify-center rounded-full bg-card border border-border shadow-sm text-muted-foreground pointer-events-none"
+          >
+            <ChevronRight className="h-3 w-3" />
           </div>
         </div>
 
-        <div
-          onClick={() => drillDown('candidates', { selectionStatus: 'Selected' })}
-          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-amber-500/60 hover:shadow-md cursor-pointer transition-all group"
-          title="Click to view selected candidates (Selection Status = Selected)"
-        >
-          <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold group-hover:text-amber-600 transition-colors">Selections</span>
+        {/* 3. Interested */}
+        <div className="relative flex flex-col">
+          <div
+            onClick={() => drillDown('candidates', { disposition: 'Interested' })}
+            className="flex-1 p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-cyan-500/60 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
+            title="Click to view interested candidates (Calling Disposition = Interested)"
+          >
+            <div className="flex items-center justify-between gap-1.5 text-muted-foreground">
+              <span className="text-xs font-semibold group-hover:text-cyan-600 transition-colors">Interested</span>
+              <ThumbsUp className="h-4 w-4 text-cyan-500 shrink-0" />
+            </div>
+            <div className="text-2xl font-bold text-foreground mt-2">{funnel.interested}</div>
+            <div
+              className="text-[11px] text-muted-foreground mt-1"
+              title={`Interested ${funnel.interested} ÷ Connected ${funnel.connected}`}
+            >
+              <span className={`font-bold ${getRateColorClass(funnel.interested, funnel.connected)}`}>
+                {calcRate(funnel.interested, funnel.connected)}
+              </span>{' '}
+              of connected →
+            </div>
+          </div>
+          <div
+            aria-hidden="true"
+            className="hidden lg:flex absolute -right-5 top-1/2 -translate-y-1/2 z-10 h-5 w-5 items-center justify-center rounded-full bg-card border border-border shadow-sm text-muted-foreground pointer-events-none"
+          >
+            <ChevronRight className="h-3 w-3" />
+          </div>
+        </div>
+
+        {/* 4. Lineups / Interview Scheduled */}
+        <div className="relative flex flex-col">
+          <div
+            onClick={() => drillDown('candidates', { interviewScheduled: 'true' })}
+            className="flex-1 p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-purple-500/60 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
+            title="Lineups / Interview Scheduled — Click to view scheduled interview lineups in Candidate Master"
+          >
+            <div className="flex items-center justify-between gap-1.5 text-muted-foreground">
+              <span className="text-xs font-semibold group-hover:text-purple-600 transition-colors">Lineups / Scheduled</span>
+              <Calendar className="h-4 w-4 text-purple-500 shrink-0" />
+            </div>
+            <div className="text-2xl font-bold text-foreground mt-2">{funnel.interviewScheduled}</div>
+            <div
+              className="text-[11px] text-muted-foreground mt-1"
+              title={`Lineups ${funnel.interviewScheduled} ÷ Interested ${funnel.interested}`}
+            >
+              <span className={`font-bold ${getRateColorClass(funnel.interviewScheduled, funnel.interested)}`}>
+                {calcRate(funnel.interviewScheduled, funnel.interested)}
+              </span>{' '}
+              of interested →
+            </div>
+          </div>
+          <div
+            aria-hidden="true"
+            className="hidden lg:flex absolute -right-5 top-1/2 -translate-y-1/2 z-10 h-5 w-5 items-center justify-center rounded-full bg-card border border-border shadow-sm text-muted-foreground pointer-events-none"
+          >
+            <ChevronRight className="h-3 w-3" />
+          </div>
+        </div>
+
+        {/* 5. Attended */}
+        <div className="relative flex flex-col">
+          <div
+            onClick={() => drillDown('candidates', { interviewStatus: 'Attended' })}
+            className="flex-1 p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-indigo-500/60 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
+            title="Click to view candidates who attended interviews (Interview Status = Attended)"
+          >
+            <div className="flex items-center justify-between gap-1.5 text-muted-foreground">
+              <span className="text-xs font-semibold group-hover:text-indigo-600 transition-colors">Attended</span>
+              <UserCheck className="h-4 w-4 text-indigo-500 shrink-0" />
+            </div>
+            <div className="text-2xl font-bold text-foreground mt-2">{funnel.interviewAttended}</div>
+            <div
+              className="text-[11px] text-muted-foreground mt-1"
+              title={`Attended ${funnel.interviewAttended} ÷ Lineups ${funnel.interviewScheduled}`}
+            >
+              <span className={`font-bold ${getRateColorClass(funnel.interviewAttended, funnel.interviewScheduled)}`}>
+                {calcRate(funnel.interviewAttended, funnel.interviewScheduled)}
+              </span>{' '}
+              attendance rate (of lineups) →
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Selections & Placements Module */}
+      <div className="space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="text-sm font-bold text-foreground flex items-center gap-2">
             <Award className="h-4 w-4 text-amber-500" />
-          </div>
-          <div className="text-2xl font-bold text-foreground mt-2">{funnel.selected}</div>
-          <div className="text-[10px] text-muted-foreground mt-0.5">Client offers extended →</div>
+            Selections &amp; Placements
+          </h2>
+          <span className="text-[11px] text-muted-foreground">Post-interview conversion &amp; joining yield</span>
         </div>
 
-        <div
-          onClick={() => drillDown('candidates', { joiningStatus: 'Joined' })}
-          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-green-500/60 hover:shadow-md cursor-pointer transition-all group"
-          title="Click to view joined candidates (Joining Status = Joined)"
-        >
-          <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold group-hover:text-green-600 transition-colors">Joined Placements</span>
-            <CheckCircle2 className="h-4 w-4 text-green-500" />
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 lg:gap-5">
+          {/* Selections */}
+          <div className="relative flex flex-col">
+            <div
+              onClick={() => drillDown('candidates', { selectionStatus: 'Selected' })}
+              className="flex-1 p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-amber-500/60 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
+              title="Click to view selected candidates (Selection Status = Selected)"
+            >
+              <div className="flex items-center justify-between gap-1.5 text-muted-foreground">
+                <span className="text-xs font-semibold group-hover:text-amber-600 transition-colors">Selections</span>
+                <Award className="h-4 w-4 text-amber-500 shrink-0" />
+              </div>
+              <div className="text-2xl font-bold text-foreground mt-2">{funnel.selected}</div>
+              <div className="mt-1 space-y-0.5">
+                <div
+                  className="text-[11px] text-muted-foreground"
+                  title={`Selections ${funnel.selected} ÷ Attended ${funnel.interviewAttended}`}
+                >
+                  <span className={`font-bold ${getRateColorClass(funnel.selected, funnel.interviewAttended)}`}>
+                    {calcRate(funnel.selected, funnel.interviewAttended)}
+                  </span>{' '}
+                  selection rate (of attended)
+                </div>
+                <div className="text-[10px] text-muted-foreground">Client offers extended →</div>
+              </div>
+            </div>
+            <div
+              aria-hidden="true"
+              className="hidden sm:flex absolute -right-4 lg:-right-5 top-1/2 -translate-y-1/2 z-10 h-5 w-5 items-center justify-center rounded-full bg-card border border-border shadow-sm text-muted-foreground pointer-events-none"
+            >
+              <ChevronRight className="h-3 w-3" />
+            </div>
           </div>
-          <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 mt-2">{funnel.joined}</div>
-          <div className="text-[10px] text-muted-foreground mt-0.5">Under guarantee window →</div>
-        </div>
 
-        <div
-          onClick={() => drillDown(isAdmin ? 'joinings' : 'candidates', isAdmin ? {} : { joiningStatus: 'Joined' })}
-          className="p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-indigo-500/60 hover:shadow-md cursor-pointer transition-all group"
-          title={isAdmin ? "Click to view commercial invoices in Joinings & Billing" : "Click to view joined placements"}
-        >
-          <div className="flex items-center justify-between text-muted-foreground">
-            <span className="text-xs font-semibold group-hover:text-indigo-600 transition-colors">
-              {isAdmin ? 'Invoiced Revenue' : 'Sourced → Joined'}
-            </span>
-            <IndianRupee className="h-4 w-4 text-indigo-500" />
+          {/* Joined Placements */}
+          <div className="relative flex flex-col">
+            <div
+              onClick={() => drillDown('candidates', { joiningStatus: 'Joined' })}
+              className="flex-1 p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-green-500/60 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
+              title="Click to view joined candidates (Joining Status = Joined)"
+            >
+              <div className="flex items-center justify-between gap-1.5 text-muted-foreground">
+                <span className="text-xs font-semibold group-hover:text-green-600 transition-colors">Joined Placements</span>
+                <CheckCircle2 className="h-4 w-4 text-green-500 shrink-0" />
+              </div>
+              <div className="text-2xl font-bold text-emerald-600 dark:text-emerald-400 mt-2">{funnel.joined}</div>
+              <div className="mt-1 space-y-0.5">
+                <div
+                  className="text-[11px] text-muted-foreground"
+                  title={`Joined ${funnel.joined} ÷ Selections ${funnel.selected}`}
+                >
+                  <span className={`font-bold ${getRateColorClass(funnel.joined, funnel.selected)}`}>
+                    {calcRate(funnel.joined, funnel.selected)}
+                  </span>{' '}
+                  joining rate (of selections)
+                </div>
+                <div className="text-[10px] text-muted-foreground">Under guarantee window →</div>
+              </div>
+            </div>
+            <div
+              aria-hidden="true"
+              className="hidden sm:flex absolute -right-4 lg:-right-5 top-1/2 -translate-y-1/2 z-10 h-5 w-5 items-center justify-center rounded-full bg-card border border-border shadow-sm text-muted-foreground pointer-events-none"
+            >
+              <ChevronRight className="h-3 w-3" />
+            </div>
           </div>
-          <div className="text-2xl font-bold text-foreground mt-2">
-            {isAdmin
-              ? `₹ ${Number(commercialHealth.totalInvoiced).toLocaleString('en-IN')}`
-              : `${funnel.sourced ? Math.round((funnel.joined / funnel.sourced) * 100) : 0}%`}
-          </div>
-          <div className="text-[10px] text-muted-foreground mt-0.5">
-            {isAdmin ? 'Total billed placements →' : 'Full conversion yield →'}
+
+          {/* Overall Conversion */}
+          <div className="relative flex flex-col">
+            <div
+              onClick={() => drillDown('candidates', { joiningStatus: 'Joined' })}
+              className="flex-1 p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-primary/60 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
+              title={`Joined ${funnel.joined} ÷ Candidates ${funnel.sourced} — Click to view joined candidates`}
+            >
+              <div className="flex items-center justify-between gap-1.5 text-muted-foreground">
+                <span className="text-xs font-semibold group-hover:text-primary transition-colors">Overall Conversion</span>
+                <Target className="h-4 w-4 text-primary shrink-0" />
+              </div>
+              <div
+                className={`text-2xl font-bold mt-2 ${getRateColorClass(funnel.joined, funnel.sourced)}`}
+                title={`Joined ${funnel.joined} ÷ Candidates ${funnel.sourced}`}
+              >
+                {calcRate(funnel.joined, funnel.sourced)}
+              </div>
+              <div className="mt-1 space-y-0.5">
+                <div className="text-[11px] text-muted-foreground font-medium">
+                  Overall Conversion:{' '}
+                  <span className={`font-bold ${getRateColorClass(funnel.joined, funnel.sourced)}`}>
+                    {calcRate(funnel.joined, funnel.sourced)}
+                  </span>
+                </div>
+                <div className="text-[10px] text-muted-foreground">
+                  Sourced → Joined ({funnel.joined} of {funnel.sourced}) →
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
@@ -616,8 +774,11 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                 <RotateCcw className="h-4 w-4 text-purple-600" />
                 Interview Attendance & Velocity
               </h3>
-              <span className="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300">
-                {interviewMetrics.attendanceRate}% Attended
+              <span
+                className="text-[10px] font-bold px-2 py-0.5 rounded bg-purple-100 text-purple-800 dark:bg-purple-950 dark:text-purple-300"
+                title={`Attended ${interviewMetrics.attended} ÷ Lineups ${interviewMetrics.totalLineups}`}
+              >
+                {interviewMetrics.attendanceRate} Attended
               </span>
             </div>
             <p className="text-xs text-muted-foreground mt-1">
