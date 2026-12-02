@@ -11,6 +11,11 @@ export interface StandardFieldDef {
 
 export const STANDARD_FIELDS: StandardFieldDef[] = [
   {
+    key: 'Candidate ID',
+    label: 'Candidate ID (Preserve / Upsert)',
+    aliases: ['candidateid', 'cand_id', 'npid', 'recordid', 'id']
+  },
+  {
     key: 'Candidate Name',
     label: 'Candidate Name',
     required: true,
@@ -81,6 +86,21 @@ export const STANDARD_FIELDS: StandardFieldDef[] = [
     key: 'Pipeline Stage',
     label: 'Pipeline Stage',
     aliases: ['pipelinestage', 'stage', 'status', 'candidatestatus', 'pipelinestatus']
+  },
+  {
+    key: 'Connect Status',
+    label: 'Connect Status',
+    aliases: ['connectstatus', 'connect']
+  },
+  {
+    key: 'Interview Date',
+    label: 'Interview Date',
+    aliases: ['interviewdate', 'lineupdate']
+  },
+  {
+    key: 'Joining Date',
+    label: 'Joining Date',
+    aliases: ['joiningdate', 'doj']
   },
   {
     key: 'Remarks',

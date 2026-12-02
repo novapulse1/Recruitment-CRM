@@ -231,16 +231,52 @@ export function formatDateTimeIST(val: any): string {
 }
 
 /**
- * Extracts `MMM-YYYY` key (e.g. `Dec-2026`) from a date string.
+ * Extracts `MMM-YYYY` key (e.g. `Dec-2026`) from a Firestore Timestamp, Date, or date string.
  */
-export function extractMonthKey(dateStr: string | null | undefined): string | null {
-  const d = parseDateIST(dateStr);
+export function extractMonthKey(val: any): string | null {
+  const d = parseAnyTimestamp(val);
   if (!d) return null;
-  return `${MONTH_NAMES[d.getUTCMonth()]}-${d.getUTCFullYear()}`;
+  const ist = new Date(d.getTime() + 330 * 60 * 1000);
+  return `${MONTH_NAMES[ist.getUTCMonth()]}-${ist.getUTCFullYear()}`;
+}
+
+/**
+ * Checks whether a record matches a `MMM-YYYY` month filter using Firestore Timestamps first,
+ * falling back to legacy formatted string fields.
+ */
+export function matchesMonthFilter(record: Record<string, any> | null | undefined, targetMonth: string): boolean {
+  if (!targetMonth || targetMonth === 'All') return true;
+  if (!record) return false;
+
+  const targetLower = targetMonth.trim().toLowerCase();
+  const candidatesFields = [
+    record.updatedAt,
+    record.entryDate,
+    record.interviewDate,
+    record.joiningDate,
+    record.createdAt,
+    record['Last Updated'],
+    record['Interview Date'],
+    record['Joining Date'],
+    record['Entry Date']
+  ];
+
+  for (const val of candidatesFields) {
+    if (!val || val === '-') continue;
+    const key = extractMonthKey(val);
+    if (key && key.toLowerCase() === targetLower) return true;
+  }
+
+  const targetNorm = targetLower.replace('-', '');
+  const fallbackStr = `${record['Last Updated'] || ''} ${record['Interview Date'] || ''} ${record['Joining Date'] || ''} ${record['Entry Date'] || ''}`
+    .toLowerCase()
+    .replace(/-/g, '');
+  return fallbackStr.includes(targetNorm);
 }
 
 /**
  * Generates dynamic month filter options (`MMM-YYYY`) from candidate records + current month, newest first.
+ * Prefers Firestore Timestamp fields (updatedAt, entryDate, interviewDate, joiningDate) and falls back to strings.
  */
 export function getAvailableMonthOptions(
   candidates: Array<Record<string, any>>,
@@ -248,11 +284,12 @@ export function getAvailableMonthOptions(
 ): { value: string; label: string }[] {
   const monthSet = new Map<string, number>();
 
-  const addDate = (str: string | undefined) => {
-    const d = parseDateIST(str);
+  const addDate = (val: any) => {
+    const d = parseAnyTimestamp(val);
     if (!d) return;
-    const key = `${MONTH_NAMES[d.getUTCMonth()]}-${d.getUTCFullYear()}`;
-    const sortVal = d.getUTCFullYear() * 12 + d.getUTCMonth();
+    const ist = new Date(d.getTime() + 330 * 60 * 1000);
+    const key = `${MONTH_NAMES[ist.getUTCMonth()]}-${ist.getUTCFullYear()}`;
+    const sortVal = ist.getUTCFullYear() * 12 + ist.getUTCMonth();
     if (!monthSet.has(key)) {
       monthSet.set(key, sortVal);
     }
@@ -265,10 +302,11 @@ export function getAvailableMonthOptions(
 
   (candidates || []).forEach((c) => {
     if (!c) return;
-    addDate(c['Last Updated']);
-    addDate(c['Interview Date']);
-    addDate(c['Joining Date']);
-    addDate(c['Entry Date']);
+    addDate(c.updatedAt ?? c['Last Updated']);
+    addDate(c.interviewDate ?? c['Interview Date']);
+    addDate(c.joiningDate ?? c['Joining Date']);
+    addDate(c.entryDate ?? c['Entry Date']);
+    addDate(c.createdAt);
   });
 
   const FULL_MONTHS: Record<string, string> = {
@@ -297,16 +335,70 @@ export function getDaysDifference(fromDate: string | Date | null | undefined, to
 }
 
 /**
- * Normalizes a candidate name: trims whitespace and applies Title Case cleanly.
+ * Normalizes a person name: trims whitespace, strips stray punctuation (e.g. "Kour.(" -> "Kour"),
+ * and applies clean Title Case.
  */
 export function normalizePersonName(name: string | null | undefined): string {
   if (!name) return '';
   return String(name)
+    .replace(/[()[\]{}"'`;!?*]+/g, ' ')
     .trim()
     .replace(/\s+/g, ' ')
     .split(' ')
-    .map((word) => word ? word.charAt(0).toUpperCase() + word.slice(1).toLowerCase() : '')
+    .map((rawWord) => {
+      const cleaned = rawWord.replace(/^[.,\-:/\\]+|[.,\-:/\\]+$/g, '');
+      if (!cleaned) return '';
+      return cleaned.charAt(0).toUpperCase() + cleaned.slice(1).toLowerCase();
+    })
+    .filter(Boolean)
     .join(' ');
+}
+
+/**
+ * Normalizes Connect Status across drawer, filters, dashboard, and migrations
+ * into the canonical enum ('Connect' | 'Not Connect' | 'Pending').
+ */
+export function normalizeConnectStatus(val: string | null | undefined): 'Connect' | 'Not Connect' | 'Pending' {
+  const s = String(val || '').trim().toLowerCase().replace(/[_-]+/g, ' ');
+  if (s === 'connect' || s === 'connected') return 'Connect';
+  if (s === 'not connect' || s === 'not connected' || s === 'disconnected' || s === 'no connect') {
+    return 'Not Connect';
+  }
+  return 'Pending';
+}
+
+/**
+ * Validates Candidate ID strictly matches NP-CAN-XXXXXX.
+ */
+export function isValidCandidateId(id: string | null | undefined): boolean {
+  return /^NP-CAN-\d{6}$/.test(String(id || '').trim());
+}
+
+/**
+ * Extracts numeric sequence from a Candidate ID (e.g. NP-CAN-000123 -> 123).
+ */
+export function parseCandidateIdNumber(id: string | null | undefined): number | null {
+  const m = /^NP-CAN-(\d{6})$/.exec(String(id || '').trim());
+  if (!m) return null;
+  const num = parseInt(m[1], 10);
+  return Number.isFinite(num) ? num : null;
+}
+
+/**
+ * Checks whether an email address matches a valid format.
+ */
+export function isValidEmail(email: string | null | undefined): boolean {
+  const s = String(email || '').trim();
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s);
+}
+
+/**
+ * Checks whether a Firestore record has been soft-deleted.
+ */
+export function isSoftDeletedRecord(record: Record<string, any> | null | undefined): boolean {
+  if (!record) return false;
+  const status = String(record['Record Status'] ?? record.recordStatus ?? '').trim().toLowerCase();
+  return status === 'deleted';
 }
 
 /**
@@ -418,14 +510,15 @@ export function formatPhoneLinkTel(phone: string | number | null | undefined): s
 
 /**
  * Calculates a percentage rate rounded to 1 decimal place (e.g. "29.9%").
- * Returns "—" if denominator is 0, negative, or non-finite. Never returns NaN or Infinity.
+ * Caps display at 100% by default (capAt100 = true) and returns "—" if denominator <= 0 or non-finite.
  */
-export function calcRate(numerator: number, denominator: number): string {
+export function calcRate(numerator: number, denominator: number, capAt100: boolean = true): string {
   if (!Number.isFinite(numerator) || !Number.isFinite(denominator) || denominator <= 0) {
     return '—';
   }
-  const pct = (numerator / denominator) * 100;
-  if (!Number.isFinite(pct)) return '—';
+  const rawPct = Math.max(0, (numerator / denominator) * 100);
+  if (!Number.isFinite(rawPct)) return '—';
+  const pct = capAt100 ? Math.min(100, rawPct) : rawPct;
   return `${pct.toFixed(1)}%`;
 }
 

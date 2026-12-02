@@ -24,11 +24,24 @@ import {
   X
 } from 'lucide-react';
 import type { Candidate, Client, DropdownOption, HRRecord, Opening, RBACUser, User } from '../types';
-import { PIPELINE_STAGES, STAGE_DEFINITIONS, DEFAULT_CALLING_DISPOSITIONS, DEFAULT_SUB_DISPOSITIONS, DEFAULT_INTERVIEW_STATUSES, type PipelineStage } from '../config';
+import {
+  PIPELINE_STAGES,
+  STAGE_DEFINITIONS,
+  DEFAULT_CALLING_DISPOSITIONS,
+  DEFAULT_SUB_DISPOSITIONS,
+  DEFAULT_INTERVIEW_STATUSES,
+  CONNECT_STATUS_OPTIONS,
+  type PipelineStage
+} from '../config';
 import { api } from '../services/api';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
-import { formatPhoneLinkTel, getAvailableMonthOptions } from '../utils/formatters';
-import { getActiveRecruiterNames, isTestCandidate } from '../utils/crmMetrics';
+import {
+  formatPhoneLinkTel,
+  getAvailableMonthOptions,
+  matchesMonthFilter,
+  normalizeConnectStatus
+} from '../utils/formatters';
+import { getActiveRecruiterNames, isActiveCandidate } from '../utils/crmMetrics';
 import { CsvImportModal } from './CsvImportModal';
 
 const CANDIDATE_CSV_COLUMNS: CSVColumn<Candidate>[] = [
@@ -166,9 +179,9 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
-  // Filtered dataset (excludes test records)
+  // Filtered dataset (excludes test & soft-deleted records)
   const nonTestCandidates = useMemo(
-    () => (candidates || []).filter((c) => c && !isTestCandidate(c)),
+    () => (candidates || []).filter((c) => c && isActiveCandidate(c)),
     [candidates]
   );
 
@@ -183,8 +196,8 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
           return false;
         }
       } else if (currentUser?.role === 'RECRUITMENT_MANAGER') {
-        const team = currentUser?.teamRecruiterEmails || ['hr@novapulse.co.in', 'gjigyasa11@gmail.com'];
-        const candHREmail = String(c['HR Email'] || '').toLowerCase();
+        const team = (currentUser?.teamRecruiterEmails || []).map((e) => e.trim().toLowerCase());
+        const candHREmail = String(c['HR Email'] || '').trim().toLowerCase();
         if (!team.includes(candHREmail) && candHREmail !== (currentUser?.email || '').toLowerCase()) {
           return false;
         }
@@ -209,20 +222,15 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
       if (filterDisposition && c['Calling Disposition'] !== filterDisposition) return false;
       if (filterSubDisposition && c['Sub-Disposition'] !== filterSubDisposition) return false;
       if (filterStage && c['Pipeline Stage'] !== filterStage) return false;
-      if (filterConnectStatus && c['Connect Status'] !== filterConnectStatus) return false;
+      if (filterConnectStatus && normalizeConnectStatus(c['Connect Status']) !== filterConnectStatus) return false;
       if (filterInterviewStatus && c['Interview Status'] !== filterInterviewStatus) return false;
       if (filterSelectionStatus && c['Selection Status'] !== filterSelectionStatus) return false;
       if (filterJoiningStatus && c['Joining Status'] !== filterJoiningStatus) return false;
       if (filterIndustry && (c['Industry'] || 'Other') !== filterIndustry) return false;
 
-      // Month filter: matches Last Updated or Interview Date or Created By
+      // Month filter: Timestamp-aware (updatedAt, entryDate, interviewDate, joiningDate, createdAt + string fallbacks)
       if (filterMonth && filterMonth !== 'All') {
-        const lastUpdated = c['Last Updated'] || '';
-        const interviewDate = c['Interview Date'] || '';
-        const joiningDate = c['Joining Date'] || '';
-        const targetNorm = filterMonth.toLowerCase().replace('-', '');
-        const dateStr = `${lastUpdated} ${interviewDate} ${joiningDate}`.toLowerCase().replace('-', '');
-        if (!dateStr.includes(targetNorm) && !dateStr.includes(filterMonth.toLowerCase())) {
+        if (!matchesMonthFilter(c, filterMonth)) {
           return false;
         }
       }
@@ -960,9 +968,11 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
           className="px-2.5 py-1.5 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
         >
           <option value="">Connect Status</option>
-          <option value="Connect">Connect</option>
-          <option value="Not Connect">Not Connect</option>
-          <option value="Pending">Pending</option>
+          {CONNECT_STATUS_OPTIONS.map((opt) => (
+            <option key={opt} value={opt}>
+              {opt}
+            </option>
+          ))}
         </select>
 
         {/* Interview Status Filter */}
@@ -1428,6 +1438,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
           currentUser={currentUser}
           existingCandidates={candidates}
           clients={clients}
+          dropdowns={dropdowns}
           uniqueHRs={uniqueHRs}
           onSuccess={onRefresh}
         />

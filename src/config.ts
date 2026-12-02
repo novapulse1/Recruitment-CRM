@@ -461,3 +461,51 @@ export const DEFAULT_INTERVIEW_STATUSES = [
 ] as const;
 
 export type InterviewStatus = typeof DEFAULT_INTERVIEW_STATUSES[number];
+
+export const CONNECT_STATUS = {
+  CONNECT: 'Connect',
+  NOT_CONNECT: 'Not Connect',
+  PENDING: 'Pending'
+} as const;
+
+export type ConnectStatus = typeof CONNECT_STATUS[keyof typeof CONNECT_STATUS];
+
+export const CONNECT_STATUS_OPTIONS: readonly ConnectStatus[] = [
+  CONNECT_STATUS.PENDING,
+  CONNECT_STATUS.CONNECT,
+  CONNECT_STATUS.NOT_CONNECT
+] as const;
+
+export const ROLE_SYNONYM_MAP: Record<string, string> = {
+  hr: 'HR Recruiter',
+  'hr recruiter': 'HR Recruiter',
+  recruiter: 'HR Recruiter',
+  telecaller: 'Telecalling / Inside Sales',
+  'tele caller': 'Telecalling / Inside Sales',
+  telecalling: 'Telecalling / Inside Sales',
+  'inside sales': 'Telecalling / Inside Sales',
+  telesales: 'Telecalling / Inside Sales',
+  mis: 'MIS Executive',
+  'mis executive': 'MIS Executive',
+  sales: 'Field Sales',
+  'field sales': 'Field Sales',
+  bde: 'Business Development Executive',
+  bda: 'Business Development Associate',
+  'customer support': 'Customer Support',
+  'cust support': 'Customer Support',
+  'customer care': 'Customer Support',
+  bpo: 'Customer Support',
+  seo: 'SEO Executive',
+  'seo executive': 'SEO Executive',
+  accountant: 'Accountant',
+  accounts: 'Accountant',
+  inventory: 'Inventory / Stock Manager',
+  inventry: 'Inventory / Stock Manager',
+  'stock manager': 'Inventory / Stock Manager',
+  supervisor: 'Supervisor',
+  supervisior: 'Supervisor',
+  helper: 'Helper',
+  ea: 'Executive Assistant',
+  'executive assistant': 'Executive Assistant',
+  'back office': 'Back Office Executive'
+};

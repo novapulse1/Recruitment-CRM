@@ -28,7 +28,9 @@ import { can, canAccessModule } from './services/permissions';
 import {
   buildNormalizedInterviews,
   computeDashboardMetricsFromCollections,
-  isTestCandidate
+  detectDataIntegrityIssues,
+  isActiveCandidate,
+  type DataIntegrityReport
 } from './utils/crmMetrics';
 import type {
   Candidate,
@@ -114,6 +116,11 @@ export const App: React.FC = () => {
   const [dropdowns, setDropdowns] = useState<Record<string, DropdownOption[]>>({});
   const [loading, setLoading] = useState(false);
   const [loadErrors, setLoadErrors] = useState<string[]>([]);
+  const [integrityReport, setIntegrityReport] = useState<DataIntegrityReport | null>(null);
+  const [isOrphanRepairOpen, setIsOrphanRepairOpen] = useState(false);
+  const [relinkTargets, setRelinkTargets] = useState<Record<string, string>>({});
+  const [relinkingId, setRelinkingId] = useState<string | null>(null);
+  const [livePendingLeadsCount, setLivePendingLeadsCount] = useState<number | null>(null);
   const inFlightLoadRef = useRef(false);
   const loadedUserKeyRef = useRef<string>('');
 
@@ -228,7 +235,10 @@ export const App: React.FC = () => {
           }
         ];
 
-        const results = await Promise.allSettled(tasks.map((t) => t.promise));
+        const [results, healthConfig] = await Promise.all([
+          Promise.allSettled(tasks.map((t) => t.promise)),
+          api.getHealthConfig()
+        ]);
         const errors: string[] = [];
 
         results.forEach((res, idx) => {
@@ -268,19 +278,46 @@ export const App: React.FC = () => {
         if (results[7].status === 'fulfilled') setHrs(loadedHrs);
         if (results[8].status === 'fulfilled') setRbacUsers(loadedRbacUsers);
 
-        // Detect collections that returned 0 records even though related CRM records reference them
-        const totalHrAssigned = loadedHrs.reduce(
-          (sum, h) => sum + (parseInt(String(h?.['Assigned Candidate Count'] || '0'), 10) || 0),
-          0
-        );
+        // Integrity Guard: >20% candidate drop check vs config/health + orphan interviews/joinings
+        const activeCount = loadedCandidates.filter((c) => isActiveCandidate(c)).length;
+        const lastKnownCandCount = Number(healthConfig?.lastKnownCounts?.candidates || 0) || undefined;
+        const integrity = can(currentUser, 'candidates.view') && results[1].status === 'fulfilled'
+          ? detectDataIntegrityIssues({
+              currentCandidateCount: activeCount,
+              lastKnownCandidateCount: lastKnownCandCount,
+              candidates: loadedCandidates,
+              interviews: loadedInterviews,
+              joinings: loadedJoinings
+            })
+          : null;
+        setIntegrityReport(integrity);
+
+        if (integrity?.candidateDropAlert?.triggered) {
+          errors.push(
+            `Data Integrity Warning: Candidate count dropped by ${integrity.candidateDropAlert.dropPercent}% (${integrity.candidateDropAlert.currentCount} vs ${integrity.candidateDropAlert.previousCount} baseline). Verify Firestore or restore from backup before modifying baselines.`
+          );
+        } else if (
+          (currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN' || currentUser.role === 'RECRUITMENT_MANAGER') &&
+          results[1].status === 'fulfilled' &&
+          activeCount > 0
+        ) {
+          // Safe baseline update (blocked automatically inside firestoreService if count dropped >20%)
+          api.updateHealthLastKnownCounts({
+            candidates: activeCount,
+            interviews: loadedInterviews.length,
+            joinings: loadedJoinings.length,
+            hrs: loadedHrs.length
+          });
+        }
+
         if (
           can(currentUser, 'candidates.view') &&
           results[1].status === 'fulfilled' &&
           loadedCandidates.length === 0 &&
-          (loadedInterviews.length > 0 || loadedJoinings.length > 0 || totalHrAssigned > 0)
+          (loadedInterviews.length > 0 || loadedJoinings.length > 0)
         ) {
           errors.push(
-            `Candidates: Cloud Firestore returned 0 documents (${loadedInterviews.length} interviews, ${loadedJoinings.length} joinings, and ${totalHrAssigned} HR-assigned candidates reference existing data). Verify the "candidates" collection in Firebase Console.`
+            `Candidates: Cloud Firestore returned 0 documents (${loadedInterviews.length} interviews and ${loadedJoinings.length} joinings reference candidate IDs).`
           );
         }
         if (
@@ -328,6 +365,35 @@ export const App: React.FC = () => {
     }
   }, [currentUser, loadAllData]);
 
+  // Real-time listeners ONLY for pending leads count & config/health integrity
+  useEffect(() => {
+    if (!currentUser.authenticated) {
+      setLivePendingLeadsCount(null);
+      return;
+    }
+    const unsubLeads = can(currentUser, 'leads.view')
+      ? api.subscribeToPendingLeadsCount((count) => setLivePendingLeadsCount(count))
+      : () => {};
+    const unsubHealth = api.subscribeToHealthConfig((healthDoc) => {
+      const lastCand = Number(healthDoc?.lastKnownCounts?.candidates || 0) || undefined;
+      const activeCount = candidates.filter((c) => isActiveCandidate(c)).length;
+      if (lastCand && candidates.length > 0) {
+        const nextReport = detectDataIntegrityIssues({
+          currentCandidateCount: activeCount,
+          lastKnownCandidateCount: lastCand,
+          candidates,
+          interviews,
+          joinings
+        });
+        setIntegrityReport(nextReport);
+      }
+    });
+    return () => {
+      unsubLeads();
+      unsubHealth();
+    };
+  }, [currentUser, candidates, interviews, joinings]);
+
   // Single centralized metrics calculation shared across views (eliminates duplicate Firestore reads)
   const dashboardMetrics = useMemo(() => {
     if (!currentUser.authenticated || currentUser.role === 'FINANCE') return null;
@@ -335,12 +401,12 @@ export const App: React.FC = () => {
   }, [currentUser.authenticated, currentUser.role, candidates, interviews, joinings, clients, hrs, rbacUsers]);
 
   const normalizedInterviewsForBadge = useMemo(
-    () => buildNormalizedInterviews(interviews, candidates),
-    [interviews, candidates]
+    () => buildNormalizedInterviews(interviews, candidates, new Date(), openings),
+    [interviews, candidates, openings]
   );
 
   const activeCandidatesCount = useMemo(
-    () => candidates.filter((c) => !isTestCandidate(c)).length,
+    () => candidates.filter((c) => isActiveCandidate(c)).length,
     [candidates]
   );
 
@@ -438,7 +504,9 @@ export const App: React.FC = () => {
           candidates: activeCandidatesCount,
           openings: openings.filter((o) => String(o.Status || '').toLowerCase() === 'open').length,
           clients: clients.length,
-          pendingLeads: leads.filter((l) => (l.Status || 'Pending') === 'Pending').length,
+          pendingLeads:
+            livePendingLeadsCount ??
+            leads.filter((l) => (l.Status || 'Pending') === 'Pending').length,
           interviewsToday: normalizedInterviewsForBadge.filter((i) => i.timeBucket === 'Today' || i.isOverdue).length
         }}
         mobileOpen={mobileOpen}
@@ -463,6 +531,34 @@ export const App: React.FC = () => {
         {/* View Content Body */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 scrollbar-thin">
           <div className="max-w-7xl mx-auto w-full space-y-4">
+            {integrityReport && integrityReport.totalOrphans > 0 && (
+              <div
+                role="status"
+                className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3 shadow-sm"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div>
+                    <div className="font-bold">
+                      Orphan Records Detected ({integrityReport.totalOrphans})
+                    </div>
+                    <p className="mt-0.5 text-[11px]">
+                      {integrityReport.orphanInterviews.length} interview(s) and {integrityReport.orphanJoinings.length} joining(s) reference a missing Candidate ID.
+                    </p>
+                  </div>
+                </div>
+                {(currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN') && (
+                  <button
+                    type="button"
+                    onClick={() => setIsOrphanRepairOpen(true)}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs"
+                  >
+                    Repair Orphans
+                  </button>
+                )}
+              </div>
+            )}
+
             {loadErrors.length > 0 && (
               <div
                 role="alert"
@@ -520,6 +616,7 @@ export const App: React.FC = () => {
                     metrics={dashboardMetrics}
                     currentUser={currentUser}
                     candidates={candidates}
+                    openings={openings}
                     interviews={interviews}
                     joinings={joinings}
                     clients={clients}
@@ -675,6 +772,89 @@ export const App: React.FC = () => {
         onClose={() => setIsChangePasswordOpen(false)}
         onSuccess={() => setCurrentUser(api.getCurrentUser())}
       />
+
+      {/* Orphan Record Repair Modal */}
+      {isOrphanRepairOpen && integrityReport && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm">
+          <div className="w-full max-w-2xl rounded-2xl border border-border bg-card shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
+            <div className="flex items-center justify-between px-5 py-4 border-b border-border bg-muted/40">
+              <div>
+                <h3 className="text-sm font-bold text-foreground">Repair Orphan Interviews &amp; Joinings</h3>
+                <p className="text-[11px] text-muted-foreground">
+                  Re-link orphaned records to an existing Candidate ID (<span className="font-mono">NP-CAN-000123</span>).
+                </p>
+              </div>
+              <button
+                onClick={() => setIsOrphanRepairOpen(false)}
+                className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-5 space-y-3 text-xs">
+              {[
+                ...integrityReport.orphanInterviews.map((o, idx) => ({
+                  key: `interview:${o.interviewId || o.candidateId || idx}`,
+                  type: 'interview' as const,
+                  recordId: o.interviewId || o.candidateId,
+                  label: o.candidateName || o.candidateId,
+                  missingId: o.candidateId
+                })),
+                ...integrityReport.orphanJoinings.map((o, idx) => ({
+                  key: `joining:${o.candidateId || idx}`,
+                  type: 'joining' as const,
+                  recordId: o.candidateId,
+                  label: o.candidateName || o.candidateId,
+                  missingId: o.candidateId
+                }))
+              ].map((item) => (
+                <div
+                  key={item.key}
+                  className="p-3 rounded-xl border border-border bg-muted/20 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                >
+                  <div>
+                    <div className="font-semibold text-foreground">
+                      [{item.type.toUpperCase()}] {item.recordId} — {item.label}
+                    </div>
+                    <div className="text-[11px] text-amber-700 dark:text-amber-300 font-mono">
+                      Missing candidateId: {item.missingId}
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <input
+                      type="text"
+                      placeholder="NP-CAN-000123"
+                      value={relinkTargets[item.key] || ''}
+                      onChange={(e) =>
+                        setRelinkTargets((prev) => ({ ...prev, [item.key]: e.target.value.toUpperCase() }))
+                      }
+                      className="w-36 px-2.5 py-1.5 rounded-lg border border-border bg-background font-mono text-xs"
+                    />
+                    <button
+                      type="button"
+                      disabled={!relinkTargets[item.key]?.trim() || relinkingId === item.key}
+                      onClick={async () => {
+                        try {
+                          setRelinkingId(item.key);
+                          await api.relinkOrphanRecord(item.type, item.recordId, relinkTargets[item.key].trim());
+                          await loadAllData(true);
+                        } catch (err: any) {
+                          alert(err?.message || 'Failed to relink orphan record');
+                        } finally {
+                          setRelinkingId(null);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-primary text-primary-foreground font-semibold disabled:opacity-50"
+                    >
+                      {relinkingId === item.key ? 'Saving...' : 'Relink'}
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

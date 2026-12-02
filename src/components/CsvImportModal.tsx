@@ -14,11 +14,16 @@ import {
   RefreshCw,
   AlertCircle
 } from 'lucide-react';
-import type { Candidate, Client, User } from '../types';
-import { PIPELINE_STAGES, type PipelineStage } from '../config';
+import type { Candidate, Client, DropdownOption, User } from '../types';
 import { api } from '../services/api';
-import { normalizePhoneNumber } from '../utils/formatters';
+import { parseCandidateIdNumber, isValidCandidateId } from '../utils/formatters';
 import { STANDARD_FIELDS, type StandardFieldDef } from '../utils/csvImportSchema';
+import {
+  validateAndNormalizeCsvRows,
+  buildCsvImportPlan,
+  type CsvValidationRow,
+  type DuplicateStrategy
+} from '../utils/csvImportEngine';
 
 export interface CsvImportModalProps {
   isOpen: boolean;
@@ -26,25 +31,12 @@ export interface CsvImportModalProps {
   currentUser: User;
   existingCandidates: Candidate[];
   clients?: Client[];
+  dropdowns?: Record<string, DropdownOption[]>;
   uniqueHRs?: string[];
   onSuccess: () => void;
 }
 
 type ImportStep = 'upload' | 'mapping' | 'preview' | 'importing' | 'complete';
-type DuplicateStrategy = 'skip' | 'update' | 'hold';
-
-interface ParsedRowValidation {
-  rowIndex: number;
-  raw: Record<string, any>;
-  extracted: Partial<Candidate>;
-  normalizedPhone: string;
-  status: 'Ready' | 'Duplicate' | 'Error';
-  errorMessages: string[];
-  duplicateMatch?: Candidate;
-  duplicateReason?: string;
-  unknownClient?: string;
-  unknownHR?: string;
-}
 
 export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   isOpen,
@@ -52,6 +44,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   currentUser,
   existingCandidates = [],
   clients = [],
+  dropdowns = {},
   uniqueHRs = [],
   onSuccess
 }) => {
@@ -61,10 +54,13 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   const [csvRawData, setCsvRawData] = useState<Record<string, any>[]>([]);
   const [columnMapping, setColumnMapping] = useState<Record<string, string>>({}); // CSV Header -> Standard Field Key
   const [duplicateStrategy, setDuplicateStrategy] = useState<DuplicateStrategy>('skip');
+  const [upsertById, setUpsertById] = useState<boolean>(false);
+  const [remoteExistingIds, setRemoteExistingIds] = useState<Set<string>>(new Set());
+  const [checkingRemoteIds, setCheckingRemoteIds] = useState<boolean>(false);
   const [clientRemaps, setClientRemaps] = useState<Record<string, string>>({}); // Unknown Client Name -> Master Client Name / ''
 
   // Preview filtering & search
-  const [previewFilter, setPreviewFilter] = useState<'all' | 'ready' | 'duplicate' | 'error'>('all');
+  const [previewFilter, setPreviewFilter] = useState<'all' | 'ready' | 'upsert' | 'duplicate' | 'error'>('all');
   const [previewSearch, setPreviewSearch] = useState('');
 
   // Execution & Progress
@@ -79,6 +75,8 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
     skippedCount: number;
     failedCount: number;
     errors: { id?: string; error: string }[];
+    failedCreate?: Candidate[];
+    failedUpdate?: { candidateId: string; patch: Partial<Candidate> }[];
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -92,6 +90,9 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
       setCsvRawData([]);
       setColumnMapping({});
       setDuplicateStrategy('skip');
+      setUpsertById(false);
+      setRemoteExistingIds(new Set());
+      setCheckingRemoteIds(false);
       setClientRemaps({});
       setPreviewFilter('all');
       setPreviewSearch('');
@@ -122,19 +123,65 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
 
   // Available client names for validation and dropdowns
   const availableClientNames = useMemo(() => {
-    return Array.from(new Set(clients.map((c) => c.clientName).filter(Boolean))).sort();
+    return Array.from(new Set(clients.map((c) => c.clientName || c['Client Name']).filter(Boolean))).sort();
   }, [clients]);
 
-  // Client ID lookup map
-  const clientNameToIdMap = useMemo(() => {
-    const map = new Map<string, string>();
-    clients.forEach((c) => {
-      if (c.clientName) {
-        map.set(c.clientName.toLowerCase().trim(), c.clientId);
-      }
-    });
-    return map;
-  }, [clients]);
+  // Allowed role names from dropdown configuration for role synonym normalization
+  const allowedRoles = useMemo(() => {
+    const roleOpts = [
+      ...(dropdowns['Designation Applied'] || []),
+      ...(dropdowns['Roles'] || []),
+      ...(dropdowns['Role'] || [])
+    ];
+    return Array.from(
+      new Set(
+        roleOpts
+          .filter((o) => !o.Active || o.Active === 'Yes' || o.Active === 'Active')
+          .map((o) => String(o.Option || '').trim())
+          .filter(Boolean)
+      )
+    );
+  }, [dropdowns]);
+
+  // Batch-check any Candidate IDs present in the CSV against Firestore (30 IDs per `in` query)
+  useEffect(() => {
+    if (step !== 'preview') return;
+    const idCol = Object.entries(columnMapping).find(([, std]) => std === 'Candidate ID')?.[0];
+    if (!idCol) {
+      setRemoteExistingIds(new Set());
+      return;
+    }
+
+    const csvIds = Array.from(
+      new Set(
+        csvRawData
+          .map((r) => String(r[idCol] || '').trim().toUpperCase())
+          .filter((id) => isValidCandidateId(id))
+      )
+    );
+    if (csvIds.length === 0) {
+      setRemoteExistingIds(new Set());
+      return;
+    }
+
+    let cancelled = false;
+    setCheckingRemoteIds(true);
+    api
+      .batchCheckExistingCandidateIds(csvIds)
+      .then((found) => {
+        if (!cancelled) setRemoteExistingIds(found);
+      })
+      .catch((err) => {
+        console.warn('[CsvImportModal] Failed batched ID collision check:', err);
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingRemoteIds(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [step, columnMapping, csvRawData]);
 
   // Download Sample CSV Template with UTF-8 BOM
   const handleDownloadTemplate = () => {
@@ -275,173 +322,51 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   }, [columnMapping]);
 
   // Preview & Row Validation Computation
-  const validatedRows: ParsedRowValidation[] = useMemo(() => {
+  const validatedRows: CsvValidationRow[] = useMemo(() => {
     if (step !== 'preview' && step !== 'importing' && step !== 'complete') {
       return [];
     }
 
-    // Lookup caches for duplicate detection
-    const phoneMap = new Map<string, Candidate>();
-    const emailMap = new Map<string, Candidate>();
-
-    existingCandidates.forEach((c) => {
-      const p1 = normalizePhoneNumber(c['Mobile Number']);
-      if (p1 && p1.length === 10) phoneMap.set(p1, c);
-
-      const p2 = normalizePhoneNumber(c['Alternate Mobile']);
-      if (p2 && p2.length === 10) phoneMap.set(p2, c);
-
-      const em = c['Email ID']?.toLowerCase().trim();
-      if (em) emailMap.set(em, c);
-    });
-
-    // In-file duplicate trackers
-    const seenFilePhones = new Map<string, number>();
-    const seenFileEmails = new Map<string, number>();
-
-    return csvRawData.map((rawRow, idx) => {
-      const extracted: Partial<Candidate> = {};
-      Object.entries(columnMapping).forEach(([csvCol, stdField]) => {
-        if (stdField && stdField !== '__SKIP__') {
-          const val = rawRow[csvCol];
-          if (val !== undefined && val !== null) {
-            extracted[stdField as keyof Candidate] = String(val).trim();
-          }
-        }
-      });
-
-      const errors: string[] = [];
-      const candName = extracted['Candidate Name'] || '';
-      const rawMobile = extracted['Mobile Number'] || '';
-      const rawAltMobile = extracted['Alternate Mobile'] || '';
-      const rawEmail = (extracted['Email ID'] || '').toLowerCase().trim();
-
-      // 1. Required field: Candidate Name
-      if (!candName.trim()) {
-        errors.push('Missing Candidate Name');
-      }
-
-      // 2. Required field: Mobile Number & 10-digit validation
-      const normMobile = normalizePhoneNumber(rawMobile);
-      if (!rawMobile.trim()) {
-        errors.push('Missing Mobile Number');
-      } else if (normMobile.length !== 10 || !/^[6-9]\d{9}$/.test(normMobile)) {
-        errors.push(`Invalid 10-digit Mobile: "${rawMobile}"`);
-      }
-
-      // 3. Alternate Mobile validation (if provided)
-      const normAltMobile = normalizePhoneNumber(rawAltMobile);
-      if (rawAltMobile.trim() && (normAltMobile.length !== 10 || !/^[6-9]\d{9}$/.test(normAltMobile))) {
-        errors.push(`Invalid 10-digit Alternate Mobile: "${rawAltMobile}"`);
-      }
-
-      // 4. Duplicate Check (Existing DB + In-file)
-      let duplicateMatch: Candidate | undefined = undefined;
-      let duplicateReason: string | undefined = undefined;
-
-      if (normMobile.length === 10) {
-        if (phoneMap.has(normMobile)) {
-          duplicateMatch = phoneMap.get(normMobile);
-          duplicateReason = `Mobile matches existing candidate ${duplicateMatch?.['Candidate ID']} (${duplicateMatch?.['Candidate Name']})`;
-        } else if (seenFilePhones.has(normMobile)) {
-          duplicateReason = `Duplicate mobile inside uploaded file (same as row #${seenFilePhones.get(normMobile)! + 1})`;
-        }
-      }
-
-      if (!duplicateMatch && rawEmail) {
-        if (emailMap.has(rawEmail)) {
-          duplicateMatch = emailMap.get(rawEmail);
-          duplicateReason = `Email matches existing candidate ${duplicateMatch?.['Candidate ID']} (${duplicateMatch?.['Candidate Name']})`;
-        } else if (seenFileEmails.has(rawEmail)) {
-          duplicateReason = `Duplicate email inside uploaded file (same as row #${seenFileEmails.get(rawEmail)! + 1})`;
-        }
-      }
-
-      // Track in-file phones & emails
-      if (normMobile.length === 10 && !seenFilePhones.has(normMobile)) {
-        seenFilePhones.set(normMobile, idx);
-      }
-      if (rawEmail && !seenFileEmails.has(rawEmail)) {
-        seenFileEmails.set(rawEmail, idx);
-      }
-
-      // 5. Client validation & remap check
-      let rawClient = extracted['Client Name'] || '';
-      let unknownClient: string | undefined = undefined;
-      if (rawClient) {
-        const remapped = clientRemaps[rawClient];
-        if (remapped !== undefined) {
-          rawClient = remapped;
-          extracted['Client Name'] = remapped;
-        }
-
-        if (rawClient && !availableClientNames.includes(rawClient)) {
-          unknownClient = rawClient;
-        }
-      }
-
-      // 6. HR validation
-      const rawHR = extracted['Assigned HR'] || '';
-      let unknownHR: string | undefined = undefined;
-      if (rawHR && uniqueHRs.length > 0 && !uniqueHRs.includes(rawHR)) {
-        unknownHR = rawHR;
-      }
-
-      // 7. Pipeline Stage resolution
-      let stage = extracted['Pipeline Stage'];
-      if (!stage || !PIPELINE_STAGES.includes(stage as PipelineStage)) {
-        if (rawHR) {
-          stage = 'Assigned – Not Called';
-        } else {
-          stage = 'Unassigned';
-        }
-      }
-      extracted['Pipeline Stage'] = stage;
-
-      // Determine Status
-      let status: 'Ready' | 'Duplicate' | 'Error' = 'Ready';
-      if (errors.length > 0) {
-        status = 'Error';
-      } else if (duplicateMatch || duplicateReason) {
-        status = 'Duplicate';
-      }
-
-      return {
-        rowIndex: idx,
-        raw: rawRow,
-        extracted,
-        normalizedPhone: normMobile,
-        status,
-        errorMessages: errors,
-        duplicateMatch,
-        duplicateReason,
-        unknownClient,
-        unknownHR
-      };
+    return validateAndNormalizeCsvRows({
+      rawRows: csvRawData,
+      columnMapping,
+      existingCandidates,
+      remoteExistingIds,
+      availableClientNames,
+      clientRemaps,
+      uniqueHRs,
+      allowedRoles,
+      upsertById
     });
   }, [
     step,
     csvRawData,
     columnMapping,
     existingCandidates,
+    remoteExistingIds,
     availableClientNames,
     uniqueHRs,
+    allowedRoles,
+    upsertById,
     clientRemaps
   ]);
 
   // Statistics
   const counts = useMemo(() => {
     let ready = 0;
+    let upsert = 0;
     let duplicate = 0;
     let error = 0;
     validatedRows.forEach((r) => {
       if (r.status === 'Ready') ready++;
+      else if (r.status === 'UpsertUpdate') upsert++;
       else if (r.status === 'Duplicate') duplicate++;
       else if (r.status === 'Error') error++;
     });
     return {
       total: validatedRows.length,
       ready,
+      upsert,
       duplicate,
       error
     };
@@ -460,16 +385,18 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   const displayedRows = useMemo(() => {
     return validatedRows.filter((r) => {
       if (previewFilter === 'ready' && r.status !== 'Ready') return false;
+      if (previewFilter === 'upsert' && r.status !== 'UpsertUpdate') return false;
       if (previewFilter === 'duplicate' && r.status !== 'Duplicate') return false;
       if (previewFilter === 'error' && r.status !== 'Error') return false;
 
       if (previewSearch.trim()) {
         const q = previewSearch.toLowerCase();
+        const cid = (r.extracted['Candidate ID'] || '').toLowerCase();
         const name = (r.extracted['Candidate Name'] || '').toLowerCase();
         const phone = (r.extracted['Mobile Number'] || '').toLowerCase();
         const email = (r.extracted['Email ID'] || '').toLowerCase();
         const client = (r.extracted['Client Name'] || '').toLowerCase();
-        if (!name.includes(q) && !phone.includes(q) && !email.includes(q) && !client.includes(q)) {
+        if (!cid.includes(q) && !name.includes(q) && !phone.includes(q) && !email.includes(q) && !client.includes(q)) {
           return false;
         }
       }
@@ -480,94 +407,13 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
 
   // Calculate import plan
   const importPlan = useMemo(() => {
-    const toCreate: Candidate[] = [];
-    const toUpdate: { candidateId: string; patch: Partial<Candidate> }[] = [];
-    let skippedCount = 0;
-
-    validatedRows.forEach((row) => {
-      if (row.status === 'Error') {
-        skippedCount++;
-        return;
-      }
-
-      if (row.status === 'Duplicate') {
-        if (duplicateStrategy === 'skip') {
-          skippedCount++;
-          return;
-        }
-
-        if (duplicateStrategy === 'update') {
-          if (row.duplicateMatch?.['Candidate ID']) {
-            const patch: Partial<Candidate> = {};
-            Object.entries(row.extracted).forEach(([k, v]) => {
-              if (v !== undefined && v !== '' && k !== 'Candidate ID') {
-                (patch as any)[k] = v;
-              }
-            });
-
-            // Associate clientId if known
-            if (patch['Client Name']) {
-              const cId = clientNameToIdMap.get(patch['Client Name'].toLowerCase().trim());
-              if (cId) (patch as any).clientId = cId;
-            }
-
-            patch['Record Version'] = Number(row.duplicateMatch['Record Version'] || 1) + 1;
-            toUpdate.push({
-              candidateId: row.duplicateMatch['Candidate ID'],
-              patch
-            });
-          } else {
-            skippedCount++;
-          }
-          return;
-        }
-
-        if (duplicateStrategy === 'hold') {
-          const candidateData: Partial<Candidate> = {
-            ...row.extracted,
-            'Pipeline Stage': 'DUPLICATE HOLD',
-            'Duplicate Of': row.duplicateMatch?.['Candidate ID'] || 'Existing Match',
-            Remarks: [
-              row.extracted.Remarks,
-              `[Imported as Duplicate of ${row.duplicateMatch?.['Candidate ID'] || 'record'}]`
-            ]
-              .filter(Boolean)
-              .join(' | ')
-          };
-
-          if (candidateData['Client Name']) {
-            const cId = clientNameToIdMap.get(candidateData['Client Name'].toLowerCase().trim());
-            if (cId) (candidateData as any).clientId = cId;
-          }
-
-          toCreate.push(candidateData as Candidate);
-          return;
-        }
-      }
-
-      // Ready status
-      if (row.status === 'Ready') {
-        const candidateData: Partial<Candidate> = {
-          ...row.extracted,
-          'Mobile Number': row.normalizedPhone || row.extracted['Mobile Number']!
-        };
-
-        if (candidateData['Client Name']) {
-          const cId = clientNameToIdMap.get(candidateData['Client Name'].toLowerCase().trim());
-          if (cId) (candidateData as any).clientId = cId;
-        }
-
-        toCreate.push(candidateData as Candidate);
-      }
+    return buildCsvImportPlan({
+      validatedRows,
+      duplicateStrategy,
+      clients,
+      detectedByEmail: currentUser.email
     });
-
-    return {
-      toCreate,
-      toUpdate,
-      skippedCount,
-      totalToProcess: toCreate.length + toUpdate.length
-    };
-  }, [validatedRows, duplicateStrategy, clientNameToIdMap]);
+  }, [validatedRows, duplicateStrategy, clients, currentUser.email]);
 
   // Execute Import
   const handleExecuteImport = async () => {
@@ -580,43 +426,90 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
     setImportProgress({ current: 0, total: importPlan.totalToProcess, percent: 0 });
 
     try {
-      // 1. Request candidate IDs in ONE collision-safe atomic transaction
-      let allocatedIds: string[] = [];
-      if (importPlan.toCreate.length > 0) {
-        allocatedIds = await api.reserveCandidateIds(importPlan.toCreate.length);
-        if (allocatedIds.length !== importPlan.toCreate.length) {
+      // 1. Reserve sequential IDs ONLY for rows without a valid preserved Candidate ID
+      if (importPlan.toCreateNeedingNewId.length > 0) {
+        const allocatedIds = await api.reserveCandidateIds(importPlan.toCreateNeedingNewId.length);
+        if (allocatedIds.length !== importPlan.toCreateNeedingNewId.length) {
           throw new Error(
-            `Failed to allocate enough Candidate IDs. Expected ${importPlan.toCreate.length}, received ${allocatedIds.length}.`
+            `Failed to allocate enough Candidate IDs. Expected ${importPlan.toCreateNeedingNewId.length}, received ${allocatedIds.length}.`
           );
         }
 
-        // Assign reserved sequential IDs
-        importPlan.toCreate.forEach((cand, idx) => {
+        importPlan.toCreateNeedingNewId.forEach((cand, idx) => {
           cand['Candidate ID'] = allocatedIds[idx];
         });
       }
 
-      // 2. Perform batched writes (<= 400 per batch) with retries
+      const allToCreate = [...importPlan.toCreateWithPreservedId, ...importPlan.toCreateNeedingNewId];
+      let highestImportedNum = importPlan.highestImportedIdNum;
+      allToCreate.forEach((c) => {
+        const parsed = parseCandidateIdNumber(c['Candidate ID']);
+        if (parsed !== null && parsed > highestImportedNum) {
+          highestImportedNum = parsed;
+        }
+      });
+
+      // 2. Perform batched writes (<= 450 ops per chunk) with retries + per-candidate IMPORT audit + duplicate log
       const result = await api.bulkImportCandidates(
-        importPlan.toCreate,
+        allToCreate,
         importPlan.toUpdate,
         (progress) => {
           setImportProgress(progress);
-        }
+        },
+        { duplicateLogs: importPlan.duplicateLogs }
       );
+
+      // 3. Ensure config/counters.lastCandidateNum >= highest imported/preserved ID
+      if (highestImportedNum > 0) {
+        await api.syncCandidateCounterMax(highestImportedNum);
+      }
 
       setImportResult({
         createdCount: result.createdCount,
         updatedCount: result.updatedCount,
         skippedCount: importPlan.skippedCount,
         failedCount: result.failedCount,
-        errors: result.failedErrors
+        errors: result.failedErrors,
+        failedCreate: result.failedCreate,
+        failedUpdate: result.failedUpdate
       });
 
       setStep('complete');
     } catch (err: any) {
       alert('Import failed: ' + err.message);
       setStep('preview');
+    }
+  };
+
+  // Resumable retry for only the failed batches
+  const handleRetryFailedChunks = async () => {
+    if (!importResult) return;
+    const retryCreate = importResult.failedCreate || [];
+    const retryUpdate = importResult.failedUpdate || [];
+    const retryTotal = retryCreate.length + retryUpdate.length;
+    if (retryTotal === 0) return;
+
+    setStep('importing');
+    setImportProgress({ current: 0, total: retryTotal, percent: 0 });
+
+    try {
+      const retryRes = await api.bulkImportCandidates(retryCreate, retryUpdate, (progress) => {
+        setImportProgress(progress);
+      });
+
+      setImportResult((prev) => ({
+        createdCount: (prev?.createdCount || 0) + retryRes.createdCount,
+        updatedCount: (prev?.updatedCount || 0) + retryRes.updatedCount,
+        skippedCount: prev?.skippedCount || 0,
+        failedCount: retryRes.failedCount,
+        errors: retryRes.failedErrors,
+        failedCreate: retryRes.failedCreate,
+        failedUpdate: retryRes.failedUpdate
+      }));
+      setStep('complete');
+    } catch (err: any) {
+      alert('Retry failed: ' + err.message);
+      setStep('complete');
     }
   };
 
@@ -749,8 +642,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                     codes (+91) will be cleanly normalized.
                   </li>
                   <li>
-                    <strong>Sequential IDs:</strong> IDs are generated atomically from the official counter starting
-                    after historical max (1158+).
+                    <strong>Sequential & Preserved IDs:</strong> Valid existing CSV IDs (<span className="font-mono">NP-CAN-000123</span>) not yet in Firestore are preserved; missing IDs are reserved from the official counter.
                   </li>
                   <li>
                     <strong>Duplicates:</strong> Cross-referenced automatically against phone, alternate phone, and
@@ -854,24 +746,71 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
           {/* STEP 3: PREVIEW & VALIDATE */}
           {step === 'preview' && (
             <div className="space-y-4">
-              {/* Summary Stats Badges */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {/* Dry-run Breakdown Cards */}
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                 <div className="p-3 rounded-xl border border-border bg-card shadow-sm">
                   <div className="text-[11px] text-muted-foreground">Total Rows</div>
                   <div className="text-xl font-bold text-foreground">{counts.total}</div>
+                  {checkingRemoteIds && (
+                    <div className="text-[10px] text-primary mt-0.5">Checking IDs in Firestore...</div>
+                  )}
                 </div>
                 <div className="p-3 rounded-xl border border-emerald-300/40 bg-emerald-50/50 dark:bg-emerald-950/20 shadow-sm">
-                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">Ready to Import</div>
-                  <div className="text-xl font-bold text-emerald-800 dark:text-emerald-300">{counts.ready}</div>
+                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">New Inserts</div>
+                  <div className="text-xl font-bold text-emerald-800 dark:text-emerald-300">
+                    {importPlan.toCreate.length}
+                  </div>
+                  <div className="text-[10px] text-emerald-700/80 dark:text-emerald-300/80">
+                    {importPlan.newByPreservedIdCount} preserved ID · {importPlan.newGeneratedIdCount} auto-ID
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl border border-blue-300/40 bg-blue-50/50 dark:bg-blue-950/20 shadow-sm">
+                  <div className="text-[11px] text-blue-700 dark:text-blue-400 font-medium">Updated</div>
+                  <div className="text-xl font-bold text-blue-800 dark:text-blue-300">
+                    {importPlan.toUpdate.length}
+                  </div>
+                  <div className="text-[10px] text-blue-700/80 dark:text-blue-300/80">
+                    {importPlan.updatedByIdCount} by ID · {importPlan.updatedByDupCount} by match
+                  </div>
                 </div>
                 <div className="p-3 rounded-xl border border-amber-300/40 bg-amber-50/50 dark:bg-amber-950/20 shadow-sm">
-                  <div className="text-[11px] text-amber-700 dark:text-amber-400 font-medium">Duplicate Matches</div>
-                  <div className="text-xl font-bold text-amber-800 dark:text-amber-300">{counts.duplicate}</div>
+                  <div className="text-[11px] text-amber-700 dark:text-amber-400 font-medium">
+                    Duplicate (Phone/Email)
+                  </div>
+                  <div className="text-xl font-bold text-amber-800 dark:text-amber-300">
+                    {importPlan.duplicateByPhoneOrEmailCount}
+                  </div>
+                  <div className="text-[10px] text-amber-700/80 dark:text-amber-300/80">
+                    {importPlan.duplicateLogs.length} logged
+                  </div>
                 </div>
                 <div className="p-3 rounded-xl border border-rose-300/40 bg-rose-50/50 dark:bg-rose-950/20 shadow-sm">
-                  <div className="text-[11px] text-rose-700 dark:text-rose-400 font-medium">Validation Errors</div>
+                  <div className="text-[11px] text-rose-700 dark:text-rose-400 font-medium">Invalid Rows</div>
                   <div className="text-xl font-bold text-rose-800 dark:text-rose-300">{counts.error}</div>
                 </div>
+              </div>
+
+              {/* Upsert by Candidate ID Mode Toggle */}
+              <div className="rounded-xl border border-border bg-muted/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <label className="flex items-start sm:items-center gap-2.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={upsertById}
+                    onChange={(e) => setUpsertById(e.target.checked)}
+                    className="h-4 w-4 rounded border-border text-primary"
+                  />
+                  <span>
+                    <strong className="text-foreground">Upsert by Candidate ID:</strong>{' '}
+                    <span className="text-muted-foreground">
+                      Update existing records when CSV <code className="font-mono">Candidate ID</code> matches Firestore; create new records preserving unused IDs.
+                    </span>
+                  </span>
+                </label>
+                {importPlan.highestImportedIdNum > 0 && (
+                  <span className="text-[11px] font-mono text-primary shrink-0">
+                    Max ID floor sync: {`NP-CAN-${String(importPlan.highestImportedIdNum).padStart(6, '0')}`}
+                  </span>
+                )}
               </div>
 
               {/* Duplicate Resolution Strategy Banner */}
@@ -1008,7 +947,15 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                       previewFilter === 'ready' ? 'bg-card text-emerald-600 shadow-sm' : 'text-muted-foreground hover:text-foreground'
                     }`}
                   >
-                    Ready ({counts.ready})
+                    New ({counts.ready})
+                  </button>
+                  <button
+                    onClick={() => setPreviewFilter('upsert')}
+                    className={`px-3 py-1 rounded-lg font-medium transition-colors ${
+                      previewFilter === 'upsert' ? 'bg-card text-blue-600 shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                    }`}
+                  >
+                    Updates ({counts.upsert})
                   </button>
                   <button
                     onClick={() => setPreviewFilter('duplicate')}
@@ -1079,7 +1026,13 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                             {row.status === 'Ready' && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300">
                                 <CheckCircle2 className="h-3 w-3" />
-                                Ready
+                                {row.candidateIdProvided ? 'Preserved ID' : 'Ready'}
+                              </span>
+                            )}
+                            {row.status === 'UpsertUpdate' && (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-blue-100 text-blue-800 dark:bg-blue-900/40 dark:text-blue-300">
+                                <RefreshCw className="h-3 w-3" />
+                                Upsert Update
                               </span>
                             )}
                             {row.status === 'Duplicate' && (
@@ -1124,7 +1077,18 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                                 {row.duplicateReason}
                               </span>
                             )}
-                            {row.status === 'Ready' && <span className="text-muted-foreground">Ready for import</span>}
+                            {row.status === 'Ready' && (
+                              <span className="text-muted-foreground">
+                                {row.candidateIdProvided
+                                  ? `Preserves ID ${row.candidateIdProvided}`
+                                  : 'Will assign sequential ID'}
+                              </span>
+                            )}
+                            {row.status === 'UpsertUpdate' && (
+                              <span className="text-blue-700 dark:text-blue-300">
+                                Updates existing {row.candidateIdProvided}
+                              </span>
+                            )}
                           </td>
                         </tr>
                       ))
@@ -1143,7 +1107,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
               </div>
               <h3 className="text-base font-bold text-foreground">Importing Candidates to Firestore...</h3>
               <p className="text-xs text-muted-foreground">
-                Reserving sequential candidate IDs and writing atomic batches (≤ 400 records per batch) with
+                Preserving valid CSV Candidate IDs, reserving missing IDs, and writing atomic batches (≤ 450 writes per batch) with
                 automatic retry handling.
               </p>
 
@@ -1279,16 +1243,29 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
             )}
 
             {step === 'complete' && (
-              <button
-                onClick={() => {
-                  onSuccess();
-                  onClose();
-                }}
-                className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-sm transition-colors"
-              >
-                <CheckCircle2 className="h-4 w-4" />
-                Done & View Candidates
-              </button>
+              <div className="flex items-center gap-2">
+                {importResult &&
+                  importResult.failedCount > 0 &&
+                  ((importResult.failedCreate?.length || 0) + (importResult.failedUpdate?.length || 0)) > 0 && (
+                    <button
+                      onClick={handleRetryFailedChunks}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold shadow-sm transition-colors"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      Retry Failed Chunks ({(importResult.failedCreate?.length || 0) + (importResult.failedUpdate?.length || 0)})
+                    </button>
+                  )}
+                <button
+                  onClick={() => {
+                    onSuccess();
+                    onClose();
+                  }}
+                  className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-sm transition-colors"
+                >
+                  <CheckCircle2 className="h-4 w-4" />
+                  Done & View Candidates
+                </button>
+              </div>
             )}
           </div>
         </div>

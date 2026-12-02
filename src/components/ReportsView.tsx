@@ -34,9 +34,9 @@ import {
   Legend
 } from 'recharts';
 import type { Candidate, Client, Opening, JoiningRecord, InterviewItem, HRRecord, RBACUser, User } from '../types';
-import { calcRate, formatINR, getTodayIST, parseDateIST } from '../utils/formatters';
+import { calcRate, formatINR, getTodayIST, parseDateIST, normalizeConnectStatus } from '../utils/formatters';
 import {
-  isTestCandidate,
+  isActiveCandidate,
   getActiveRecruiterNames,
   buildNormalizedInterviews,
   enrichJoiningRecord,
@@ -76,7 +76,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   currentUser
 }) => {
   const safeCandidates = useMemo(
-    () => (candidates || []).filter((c) => c && !isTestCandidate(c)),
+    () => (candidates || []).filter((c) => c && isActiveCandidate(c)),
     [candidates]
   );
   const safeClients = useMemo(() => clients || [], [clients]);
@@ -190,10 +190,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     document.body.removeChild(link);
   };
 
-  // 1. INTERVIEWS DATA (joined with Candidates + unified overdue rule)
+  // 1. INTERVIEWS DATA (joined with Candidates + Openings + unified overdue rule)
   const normInterviews = useMemo(
-    () => buildNormalizedInterviews(safeInterviews, safeCandidates),
-    [safeInterviews, safeCandidates]
+    () => buildNormalizedInterviews(safeInterviews, safeCandidates, new Date(), safeOpenings),
+    [safeInterviews, safeCandidates, safeOpenings]
   );
 
   const interviewData = useMemo(() => {
@@ -301,7 +301,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     safeCandidates.forEach((c) => {
       const disp = c['Calling Disposition'] || '';
       const intStat = c['Interview Status'] || '';
-      if (disp === 'Not Interested' || disp === 'Not Connected' || intStat === 'Drop After Lineup') {
+      if (disp === 'Not Interested' || normalizeConnectStatus(c['Connect Status']) === 'Not Connect' || disp === 'Not Connected' || intStat === 'Drop After Lineup') {
         const reason = c['Sub-Disposition'] || disp || 'Other';
         map[reason] = (map[reason] || 0) + 1;
       }

@@ -26,10 +26,11 @@ import {
   type PipelineStage,
   DEFAULT_CALLING_DISPOSITIONS,
   DEFAULT_SUB_DISPOSITIONS,
-  DEFAULT_INTERVIEW_STATUSES
+  DEFAULT_INTERVIEW_STATUSES,
+  CONNECT_STATUS_OPTIONS
 } from '../config';
 import { api } from '../services/api';
-import { formatDateTimeIST, formatPhoneLinkTel } from '../utils/formatters';
+import { formatDateTimeIST, formatPhoneLinkTel, normalizeConnectStatus } from '../utils/formatters';
 
 interface CandidateDrawerProps {
   candidateId: string | null;
@@ -58,6 +59,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   const [reschedule, setReschedule] = useState<any>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [softDeleting, setSoftDeleting] = useState(false);
   const [conflictError, setConflictError] = useState<string | null>(null);
   const [successToast, setSuccessToast] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<'details' | 'calling' | 'interview' | 'timeline'>('calling');
@@ -246,6 +248,32 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
 
       return next;
     });
+  };
+
+  const canSoftDelete =
+    currentUser.role === 'SUPER_ADMIN' ||
+    currentUser.role === 'ADMIN' ||
+    currentUser.role === 'RECRUITMENT_MANAGER';
+
+  const handleSoftDelete = async () => {
+    if (!candidate || !canSoftDelete || softDeleting) return;
+    if (
+      !confirm(
+        `Soft-delete ${candidate['Candidate Name']} (${candidate['Candidate ID']})?\n\nThe record will be marked Deleted, hidden from active lists & dashboard metrics, and preserved safely in Firestore.`
+      )
+    ) {
+      return;
+    }
+    try {
+      setSoftDeleting(true);
+      const res = await api.softDeleteCandidate(candidate['Candidate ID']);
+      onCandidateUpdated(res.candidate);
+      onClose();
+    } catch (err: any) {
+      alert('Failed to soft-delete candidate: ' + (err?.message || 'Unknown error'));
+    } finally {
+      setSoftDeleting(false);
+    }
   };
 
   const handleSave = async () => {
@@ -492,15 +520,27 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             </span>
           </div>
 
-          {canEdit && (
-            <button
-              onClick={handleSave}
-              disabled={saving}
-              className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-sm transition-colors disabled:opacity-50"
-            >
-              <Save className="h-3.5 w-3.5" /> {saving ? 'Saving...' : 'Save Changes'}
-            </button>
-          )}
+          <div className="flex items-center gap-2">
+            {canSoftDelete && (
+              <button
+                type="button"
+                onClick={handleSoftDelete}
+                disabled={softDeleting || saving}
+                className="flex items-center gap-1 px-3 py-1.5 rounded-lg border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-xs font-semibold transition-colors disabled:opacity-50"
+              >
+                {softDeleting ? 'Deleting...' : 'Soft Delete'}
+              </button>
+            )}
+            {canEdit && (
+              <button
+                onClick={handleSave}
+                disabled={saving}
+                className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-sm transition-colors disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" /> {saving ? 'Saving...' : 'Save Changes'}
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -598,13 +638,16 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                   <div>
                     <label className="block text-xs font-semibold text-foreground mb-1.5">Connect Status</label>
                     <select
-                      value={formData['Connect Status'] || ''}
+                      value={normalizeConnectStatus(formData['Connect Status'])}
                       onChange={(e) => handleFieldChange('Connect Status', e.target.value)}
                       disabled={!isFieldEditable('Connect Status')}
                       className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                     >
-                      <option value="Not Connected">Not Connected</option>
-                      <option value="Connect">Connect</option>
+                      {CONNECT_STATUS_OPTIONS.map((opt) => (
+                        <option key={opt} value={opt}>
+                          {opt}
+                        </option>
+                      ))}
                     </select>
                   </div>
                 </div>

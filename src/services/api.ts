@@ -25,6 +25,7 @@ import type {
   Opening,
   LeadItem,
   AuditLogEntry,
+  DuplicateLogEntry,
   DashboardMetrics,
   User,
   UserRole,
@@ -538,6 +539,50 @@ class ApiClient {
     return { candidates };
   }
 
+  async getCandidatesPage(pageSize: number = 50, cursor: any = null) {
+    return firestoreService.getCandidatesPageFromFirestore({
+      user: this.currentUser,
+      pageSize,
+      cursor
+    });
+  }
+
+  async softDeleteCandidate(candidateId: string, reason?: string) {
+    const deleted = await firestoreService.softDeleteCandidateInFirestore(candidateId, this.currentUser, reason);
+    return { success: true, candidate: deleted };
+  }
+
+  async getKpiCounts() {
+    return firestoreService.getKpiCountsFromFirestore(this.currentUser);
+  }
+
+  async getHealthConfig() {
+    return firestoreService.getHealthConfigFromFirestore();
+  }
+
+  async updateHealthLastKnownCounts(
+    counts: { candidates: number; interviews: number; joinings: number; hrs: number },
+    forceReset = false
+  ) {
+    return firestoreService.updateHealthLastKnownCounts(counts, this.currentUser.email, forceReset);
+  }
+
+  async relinkOrphanRecord(type: 'interview' | 'joining', recordId: string, newCandidateId: string) {
+    return firestoreService.relinkOrphanRecordInFirestore(type, recordId, newCandidateId, this.currentUser);
+  }
+
+  async exportFullBackup() {
+    return firestoreService.exportFullBackupFromFirestore(this.currentUser);
+  }
+
+  subscribeToPendingLeadsCount(onChange: (count: number) => void) {
+    return firestoreService.subscribeToPendingLeadsCount(onChange);
+  }
+
+  subscribeToHealthConfig(onChange: (data: firestoreService.HealthConfigDoc | null) => void) {
+    return firestoreService.subscribeToHealthConfig(onChange);
+  }
+
   async getCandidate(candidateId: string) {
     return firestoreService.getCandidateByIdFromFirestore(candidateId, this.currentUser);
   }
@@ -555,12 +600,27 @@ class ApiClient {
     return firestoreService.reserveCandidateIds(count, this.currentUser.email);
   }
 
+  async batchCheckExistingCandidateIds(candidateIds: string[]): Promise<Set<string>> {
+    return firestoreService.batchCheckExistingCandidateIds(candidateIds);
+  }
+
+  async syncCandidateCounterMax(highestIdNum: number): Promise<number> {
+    return firestoreService.syncCandidateCounterMax(highestIdNum, this.currentUser.email);
+  }
+
   async bulkImportCandidates(
     toCreate: Candidate[],
     toUpdate: { candidateId: string; patch: Partial<Candidate> }[],
-    onProgress?: (progress: { current: number; total: number; percent: number }) => void
+    onProgress?: (progress: { current: number; total: number; percent: number }) => void,
+    options?: { duplicateLogs?: Partial<DuplicateLogEntry>[] }
   ) {
-    return firestoreService.bulkImportCandidatesToFirestore(toCreate, toUpdate, this.currentUser, onProgress);
+    return firestoreService.bulkImportCandidatesToFirestore(
+      toCreate,
+      toUpdate,
+      this.currentUser,
+      onProgress,
+      options
+    );
   }
 
   async updateCandidate(candidateId: string, patch: Partial<Candidate>, recordVersion: string | number) {
@@ -681,8 +741,8 @@ class ApiClient {
     return firestoreService.computeDashboardFromFirestore(this.currentUser);
   }
 
-  async getHRs() {
-    const hrs = await firestoreService.getHRsFromFirestore();
+  async getHRs(candidates?: Candidate[]) {
+    const hrs = await firestoreService.getHRsFromFirestore(candidates);
     return { hrs };
   }
 
@@ -718,13 +778,17 @@ class ApiClient {
     return { success: true, dropdowns };
   }
 
-  async getLogs(logType: string, limit: number = 100) {
-    if (logType === 'DUPLICATE') {
+  async getLogs(logType: string, limitCount: number = 200) {
+    if (logType === 'DUPLICATE' || logType === 'DUPLICATE_LOG') {
       const logs = await firestoreService.getDuplicatesFromFirestore();
       return { logs };
     }
-    const logs = await firestoreService.getAuditsFromFirestore();
-    return { logs };
+    const { audits } = await firestoreService.getAuditsPageFromFirestore({ pageSize: limitCount });
+    return { logs: audits };
+  }
+
+  async getAuditsPage(pageSize: number = 50, cursor: any = null) {
+    return firestoreService.getAuditsPageFromFirestore({ pageSize, cursor });
   }
 
   async logAuditEntry(entry: Partial<AuditLogEntry>) {

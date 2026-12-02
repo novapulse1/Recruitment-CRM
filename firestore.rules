@@ -77,20 +77,24 @@ service cloud.firestore {
           resource.data['HR Email'].lower() == request.auth.token.email.lower()
         )
       );
-      
-      // Recruiters, Managers, and Admins can create candidates
-      allow create: if isRecruiter();
-      
-      // Admins and Managers can update any candidate.
-      // Recruiters can only update candidates assigned to their email.
-      allow update: if isAdmin() || isManager() || (
-        isRecruiter() && (
-          resource.data['HR Email'].lower() == request.auth.token.email.lower()
-        )
+
+      // Admins/Managers can create any candidate; Recruiters can only create candidates assigned to their own email.
+      allow create: if isAdmin() || isManager() || (
+        isRecruiter() &&
+        request.resource.data['HR Email'] is string &&
+        request.resource.data['HR Email'].lower() == request.auth.token.email.lower()
       );
-      
-      // Only Super Admin and Admin can delete or archive candidates
-      allow delete: if isSuperAdmin();
+
+      // Admins and Managers can update any candidate (including soft-delete Record Status = 'Deleted').
+      // Recruiters can only update candidates assigned to their email and cannot hard/soft-delete.
+      allow update: if isAdmin() || isManager() || (
+        isRecruiter() &&
+        resource.data['HR Email'].lower() == request.auth.token.email.lower() &&
+        request.resource.data['Record Status'] != 'Deleted'
+      );
+
+      // Physical deletion blocked for all client roles — use soft delete (Record Status = 'Deleted')
+      allow delete: if false;
     }
 
     // 3. Openings Collection
@@ -108,13 +112,15 @@ service cloud.firestore {
     // 5. Interviews Collection
     match /interviews/{interviewId} {
       allow read: if isSignedIn();
-      allow write: if isRecruiter();
+      allow create, update: if isRecruiter();
+      allow delete: if false;
     }
 
     // 6. Joinings & Billing Collection
     match /joinings/{joiningId} {
       allow read: if isAdmin() || isFinance() || isManager();
-      allow write: if isAdmin() || isFinance();
+      allow create, update: if isAdmin() || isFinance();
+      allow delete: if false;
     }
 
     // 7. Lead Approvals Collection
@@ -130,10 +136,11 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // 9. Audits Collection (Immutable Audit Trail)
+    // 9. Audits Collection (Immutable Append-Only Audit Trail)
     match /audits/{auditId} {
       allow read: if isAdmin() || isManager();
-      allow create: if isSignedIn();
+      allow create: if isSignedIn()
+        && request.resource.data.keys().hasAll(['Action', 'Candidate ID', 'Updated By']);
       allow update, delete: if false; // Security logs cannot be altered or deleted
     }
 
@@ -150,7 +157,19 @@ service cloud.firestore {
       allow write: if isAdmin();
     }
 
-    // 12. System Configuration Collection
+    // 12. System Configuration & Integrity Counters
+    match /config/counters {
+      allow read: if isSignedIn();
+      allow create, update: if isRecruiter();
+      allow delete: if false;
+    }
+
+    match /config/health {
+      allow read: if isSignedIn();
+      allow create, update: if isAdmin() || isManager();
+      allow delete: if false;
+    }
+
     match /config/{configId} {
       allow read: if isSignedIn();
       allow write: if isSuperAdmin();

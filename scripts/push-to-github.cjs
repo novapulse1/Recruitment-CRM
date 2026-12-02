@@ -98,14 +98,25 @@ async function syncAndPush(commitMessage = 'chore: sync and update recruitment c
     copyRecursiveSync(scriptsSrc, targetScripts);
   }
 
-  // 4. Sync DEPLOYMENT_GUIDE.md, firestore.rules, package.json if present
-  const guideSrc = path.join(WORKSPACE_DIR, 'DEPLOYMENT_GUIDE.md');
-  if (fs.existsSync(guideSrc)) {
-    fs.copyFileSync(guideSrc, path.join(REPO_DIR, 'DEPLOYMENT_GUIDE.md'));
+  // 4. Sync docs, Firebase config, tests, and package manifests
+  for (const rootFile of [
+    'DEPLOYMENT_GUIDE.md',
+    'CHANGELOG.md',
+    'BACKUP_AND_RECOVERY.md',
+    'firestore.rules',
+    'firebase.json',
+    '.firebaserc'
+  ]) {
+    const srcFile = path.join(WORKSPACE_DIR, rootFile);
+    if (fs.existsSync(srcFile)) {
+      fs.copyFileSync(srcFile, path.join(REPO_DIR, rootFile));
+    }
   }
-  const rulesSrc = path.join(WORKSPACE_DIR, 'firestore.rules');
-  if (fs.existsSync(rulesSrc)) {
-    fs.copyFileSync(rulesSrc, path.join(REPO_DIR, 'firestore.rules'));
+  const testsSrc = path.join(WORKSPACE_DIR, 'tests');
+  const targetTests = path.join(REPO_DIR, 'tests');
+  if (fs.existsSync(testsSrc)) {
+    pruneSync(testsSrc, targetTests);
+    copyRecursiveSync(testsSrc, targetTests);
   }
   const envExSrc = path.join(WORKSPACE_DIR, 'frontend', '.env.example');
   if (fs.existsSync(envExSrc)) {

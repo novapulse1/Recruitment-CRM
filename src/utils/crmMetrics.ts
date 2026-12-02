@@ -14,16 +14,22 @@ import type {
   InterviewItem,
   JoiningRecord,
   Opening,
-  RBACUser
+  RBACUser,
+  User
 } from '../types/index.ts';
+import { CONNECT_STATUS, ROLE_SYNONYM_MAP } from '../config.ts';
 import {
   addDaysIST,
+  calcRate,
   calculateInterviewTimeBucket,
   formatDateIST,
   getDaysDifference,
   getReplacementMetrics,
   getTodayIST,
   isInterviewOverdue,
+  isSoftDeletedRecord,
+  matchesMonthFilter,
+  normalizeConnectStatus,
   normalizePersonName,
   parseCurrency,
   parseDateIST
@@ -82,6 +88,35 @@ export function isTestCandidate(cand: Partial<Candidate> | null | undefined): bo
   if (!cand) return false;
   if (cand.isTest === true || String(cand.isTest).toLowerCase() === 'true') return true;
   return false;
+}
+
+export function isActiveCandidate(cand: Partial<Candidate> | null | undefined): boolean {
+  if (!cand) return false;
+  return !isTestCandidate(cand) && !isSoftDeletedRecord(cand);
+}
+
+/**
+ * Maps role synonyms (e.g. "telecaller", "mis", "hr") to canonical roles,
+ * optionally matching against the workspace's active dropdown/opening role options.
+ */
+export function normalizeRoleWithSynonyms(
+  rawRole: string | null | undefined,
+  allowedRoles: string[] = []
+): string {
+  const cleaned = String(rawRole || '').trim().replace(/\s+/g, ' ');
+  if (!cleaned) return '';
+
+  const lower = cleaned.toLowerCase();
+  const mappedSynonym = ROLE_SYNONYM_MAP[lower] || cleaned;
+
+  if (allowedRoles.length > 0) {
+    const exactTarget = allowedRoles.find((r) => r.trim().toLowerCase() === mappedSynonym.toLowerCase());
+    if (exactTarget) return exactTarget;
+    const rawTarget = allowedRoles.find((r) => r.trim().toLowerCase() === lower);
+    if (rawTarget) return rawTarget;
+  }
+
+  return mappedSynonym;
 }
 
 export function normalizeClientRecord(raw: any): Client {
@@ -411,30 +446,43 @@ export function computeBillingSummary(enrichedJoinings: EnrichedJoining[]) {
 }
 
 /**
- * Builds canonical deduplicated interviews joined with Candidate Master (role, client, phone, HR, status).
- * Uses shared `isInterviewOverdue` and `calculateInterviewTimeBucket`.
+ * Builds canonical deduplicated interviews joined with Candidate Master and Openings
+ * (resolving client: interview -> candidate -> opening -> 'Client not set').
  */
 export function buildNormalizedInterviews(
   interviews: InterviewItem[],
   candidates: Candidate[],
-  referenceNow: Date = new Date()
+  referenceNow: Date = new Date(),
+  openings: Opening[] = []
 ): NormalizedInterview[] {
   const candMap = new Map<string, Candidate>();
   (candidates || []).forEach((c) => {
     const cid = String(c?.['Candidate ID'] || '').trim().toUpperCase();
-    if (c && cid && !isTestCandidate(c)) {
+    if (c && cid && isActiveCandidate(c)) {
       candMap.set(cid, c);
+    }
+  });
+
+  const openingById = new Map<string, Opening>();
+  const openingByRole = new Map<string, Opening>();
+  (openings || []).forEach((op) => {
+    if (!op) return;
+    const oid = String(op['Opening ID'] || '').trim().toUpperCase();
+    if (oid) openingById.set(oid, op);
+    const roleKey = String(op['Position / Role'] || '').trim().toLowerCase();
+    if (roleKey && !openingByRole.has(roleKey) && op['Client Name']) {
+      openingByRole.set(roleKey, op);
     }
   });
 
   const grouped = new Map<string, InterviewItem[]>();
   (interviews || []).forEach((item) => {
-    if (!item) return;
+    if (!item || isSoftDeletedRecord(item)) return;
     const rawId = String(item.candidateId || (item as any)['Candidate ID'] || '').trim();
     if (!rawId) return;
     const normKey = rawId.toUpperCase();
     const cand = candMap.get(normKey);
-    if (cand && isTestCandidate(cand)) return;
+    if (cand && !isActiveCandidate(cand)) return;
     const canonicalId = cand?.['Candidate ID'] || rawId;
     const list = grouped.get(canonicalId) || [];
     list.push({
@@ -446,7 +494,7 @@ export function buildNormalizedInterviews(
 
   // Include candidates with Interview Scheduled / Interview Date who lack a doc in interviews collection
   (candidates || []).forEach((c) => {
-    if (!c || isTestCandidate(c)) return;
+    if (!c || !isActiveCandidate(c)) return;
     const id = String(c['Candidate ID'] || '').trim();
     if (!id) return;
     const isInterviewStage =
@@ -487,17 +535,23 @@ export function buildNormalizedInterviews(
       cand?.['Interview Date'] ||
       '';
 
-    const rawLatestClient = String(latest.clientName || (latest as any)['Client Name'] || '').trim();
-    const effectiveClient =
-      (rawLatestClient && rawLatestClient !== '-' && rawLatestClient !== 'Client not set' ? rawLatestClient : '') ||
-      String(cand?.['Client Name'] || '').trim() ||
-      'Client not set';
-
     const rawLatestRole = String(latest.designation || (latest as any)['Designation Applied'] || (latest as any)['Position / Role'] || '').trim();
     const effectiveDesignation =
       (rawLatestRole && rawLatestRole !== '-' && rawLatestRole !== 'General' ? rawLatestRole : '') ||
       String(cand?.['Designation Applied'] || '').trim() ||
       'General';
+
+    const linkedOpeningId = String((latest as any).openingId || cand?.openingId || '').trim().toUpperCase();
+    const matchedOpening =
+      (linkedOpeningId ? openingById.get(linkedOpeningId) : undefined) ||
+      (effectiveDesignation !== 'General' ? openingByRole.get(effectiveDesignation.toLowerCase()) : undefined);
+
+    const rawLatestClient = String(latest.clientName || (latest as any)['Client Name'] || '').trim();
+    const cleanLatestClient = rawLatestClient && rawLatestClient !== '-' && rawLatestClient !== 'Client not set' ? rawLatestClient : '';
+    const cleanCandClient = String(cand?.['Client Name'] || '').trim();
+    const cleanCandValidClient = cleanCandClient && cleanCandClient !== '-' && cleanCandClient !== 'Client not set' ? cleanCandClient : '';
+    const cleanOpeningClient = String(matchedOpening?.['Client Name'] || '').trim();
+    const effectiveClient = cleanLatestClient || cleanCandValidClient || cleanOpeningClient || 'Client not set';
 
     const rawLatestMobile = String(latest.mobile || (latest as any)['Mobile Number'] || '').trim();
     const effectiveMobile =
@@ -563,7 +617,7 @@ export function computeClientLiveStats(
 ): ClientWithLiveStats[] {
   const safeClients = (clients || []).map(normalizeClientRecord);
   const safeOpenings = openings || [];
-  const safeCandidates = (candidates || []).filter((c) => c && !isTestCandidate(c));
+  const safeCandidates = (candidates || []).filter((c) => isActiveCandidate(c));
   const safeJoinings = joinings || [];
   const normInterviews = buildNormalizedInterviews(interviews, safeCandidates);
 
@@ -647,7 +701,7 @@ export function computeClientLiveStats(
  */
 export function deduplicateHRRecords(hrs: HRRecord[], candidates: Candidate[] = []): HRRecord[] {
   const safeHrs = hrs || [];
-  const safeCands = (candidates || []).filter((c) => c && !isTestCandidate(c));
+  const safeCands = (candidates || []).filter((c) => isActiveCandidate(c));
 
   const map = new Map<string, HRRecord>();
   safeHrs.forEach((hr) => {
@@ -687,11 +741,14 @@ export function deduplicateHRRecords(hrs: HRRecord[], candidates: Candidate[] = 
       }).length;
       return {
         ...hr,
-        'Assigned Candidate Count': String(liveCount)
+        'Assigned Candidate Count': liveCount
       };
     });
   }
-  return result;
+  return result.map((hr) => ({
+    ...hr,
+    'Assigned Candidate Count': parseCurrency(hr['Assigned Candidate Count']) ?? 0
+  }));
 }
 
 /**
@@ -767,7 +824,7 @@ export function computeRecruiterScorecards(
   interviews: NormalizedInterview[] = [],
   joinings: JoiningRecord[] = []
 ): RecruiterScorecard[] {
-  const safeCands = (candidates || []).filter((c) => c && !isTestCandidate(c));
+  const safeCands = (candidates || []).filter((c) => isActiveCandidate(c));
   const safeInts = interviews || [];
   const safeJoins = joinings || [];
 
@@ -784,18 +841,12 @@ export function computeRecruiterScorecards(
     );
 
     const sourced = hrCands.length;
-    const connected = hrCands.filter((c) => c['Connect Status'] === 'Connect').length;
-    const candInterviews = hrCands.filter(
-      (c) =>
-        (c['Interview Date'] && c['Interview Date'] !== '-') ||
-        c['Pipeline Stage'] === 'Interview Scheduled' ||
-        c['Sub-Disposition'] === 'Interview Schedule'
+    const connected = hrCands.filter(
+      (c) => normalizeConnectStatus(c['Connect Status']) === CONNECT_STATUS.CONNECT
     ).length;
-    const interviewsCount = Math.max(candInterviews, hrInts.length);
-    const attended = Math.max(
-      hrCands.filter((c) => c['Interview Status'] === 'Attended' || c['Pipeline Stage'] === 'Interview Attended').length,
-      hrInts.filter((i) => String(i.interviewStatus || '').toLowerCase() === 'attended').length
-    );
+    const interviewHealth = computeInterviewHealth(hrCands, hrInts);
+    const interviewsCount = interviewHealth.totalLineups;
+    const attended = interviewHealth.attended;
     const selected = Math.max(
       hrCands.filter((c) => c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined').length,
       hrJoins.length
@@ -804,7 +855,7 @@ export function computeRecruiterScorecards(
       hrCands.filter((c) => c['Joining Status'] === 'Joined').length,
       hrJoins.length
     );
-    const conversionRate = sourced ? Math.round((joined / sourced) * 1000) / 10 : 0;
+    const conversionRate = sourced ? Math.min(100, Math.round((joined / sourced) * 1000) / 10) : 0;
 
     return {
       hrName,
@@ -821,6 +872,343 @@ export function computeRecruiterScorecards(
   return rows.sort((a, b) => b.joined - a.joined || b.selected - a.selected || b.interviews - a.interviews || b.sourced - a.sourced);
 }
 
+export interface InterviewHealthSummary {
+  totalLineups: number;
+  attended: number;
+  pending: number;
+  dropped: number;
+  highRescheduled: NormalizedInterview[];
+  attendanceRate: string;
+}
+
+/**
+ * Single shared selector for Dashboard "Lineups / Scheduled" KPI and
+ * "Interview Attendance & Velocity" card.
+ * Attended strictly checks `Interview Status === "Attended"` (never inferred from Interview Date or stage).
+ */
+export function computeInterviewHealth(
+  filteredCandidates: Candidate[],
+  normalizedInterviews: NormalizedInterview[]
+): InterviewHealthSummary {
+  const safeCands = (filteredCandidates || []).filter((c) => isActiveCandidate(c));
+  const safeInts = normalizedInterviews || [];
+
+  const lineupMap = new Map<
+    string,
+    { status: string; pipelineStage: string }
+  >();
+
+  safeCands.forEach((c) => {
+    const id = String(c['Candidate ID'] || '').trim().toUpperCase();
+    if (!id) return;
+    const hasLineup =
+      Boolean(c['Interview Date'] && c['Interview Date'] !== '-') ||
+      c['Pipeline Stage'] === 'Interview Scheduled' ||
+      c['Sub-Disposition'] === 'Interview Schedule' ||
+      String(c['Interview Status'] || '').trim().toLowerCase() === 'attended';
+    if (hasLineup) {
+      lineupMap.set(id, {
+        status: String(c['Interview Status'] || '').trim(),
+        pipelineStage: String(c['Pipeline Stage'] || '').trim()
+      });
+    }
+  });
+
+  safeInts.forEach((item) => {
+    const id = String(item.candidateId || '').trim().toUpperCase();
+    if (!id) return;
+    const prev = lineupMap.get(id);
+    const itemStatus = String(item.interviewStatus || '').trim();
+    const resolvedStatus =
+      prev && prev.status && prev.status.toLowerCase() !== 'pending' && (!itemStatus || itemStatus.toLowerCase() === 'pending')
+        ? prev.status
+        : itemStatus || prev?.status || 'Pending';
+    lineupMap.set(id, {
+      status: resolvedStatus,
+      pipelineStage: prev?.pipelineStage || ''
+    });
+  });
+
+  let attended = 0;
+  let pending = 0;
+  let dropped = 0;
+
+  lineupMap.forEach(({ status, pipelineStage }) => {
+    const stLower = status.toLowerCase();
+    if (stLower === 'attended') {
+      attended++;
+    } else if (
+      stLower === 'drop after lineup' ||
+      stLower === 'no show' ||
+      pipelineStage === 'Interview No Show' ||
+      pipelineStage === 'Dropped / Not Joined'
+    ) {
+      dropped++;
+    } else {
+      pending++;
+    }
+  });
+
+  const totalLineups = lineupMap.size;
+  const highRescheduled = safeInts.filter(
+    (i) => i.attemptCount >= 2 || (i.rescheduleCount || 0) >= 2
+  );
+  const attendanceRate = calcRate(attended, totalLineups, true);
+
+  return {
+    totalLineups,
+    attended,
+    pending,
+    dropped,
+    highRescheduled,
+    attendanceRate
+  };
+}
+
+export interface DashboardAnalyticsInput {
+  candidates: Candidate[];
+  interviews: InterviewItem[];
+  joinings: JoiningRecord[];
+  clients: Client[];
+  openings?: Opening[];
+  hrs?: HRRecord[];
+  users?: Array<Partial<RBACUser> & { name?: string; email?: string; role?: string }>;
+  currentUser?: Pick<User, 'role' | 'email' | 'teamRecruiterEmails'> | null;
+  filters?: {
+    hr?: string;
+    client?: string;
+    month?: string;
+  };
+  referenceNow?: Date;
+}
+
+/**
+ * Pure dashboard computation enforcing the same cohort and same filters
+ * across Funnel, Overall Conversion (capped 100%, '—' on 0), Interview Health, and Billing.
+ */
+export function computeDashboardAnalytics(input: DashboardAnalyticsInput) {
+  const {
+    candidates = [],
+    interviews = [],
+    joinings = [],
+    clients = [],
+    openings = [],
+    hrs = [],
+    users = [],
+    currentUser = null,
+    filters = {},
+    referenceNow = new Date()
+  } = input;
+
+  const filterHR = (filters.hr || '').trim().toLowerCase();
+  const filterClient = (filters.client || '').trim().toLowerCase();
+  const filterMonth = filters.month || 'All';
+
+  const filteredCandidates = (candidates || []).filter((c) => {
+    if (!isActiveCandidate(c)) return false;
+    if (
+      (currentUser?.role === 'HR' || currentUser?.role === 'HR_RECRUITER') &&
+      String(c['HR Email'] || '').trim().toLowerCase() !== String(currentUser.email || '').trim().toLowerCase()
+    ) {
+      return false;
+    }
+    if (currentUser?.role === 'RECRUITMENT_MANAGER') {
+      const team = (currentUser.teamRecruiterEmails || []).map((e) => e.trim().toLowerCase());
+      const cEmail = String(c['HR Email'] || '').trim().toLowerCase();
+      if (!team.includes(cEmail) && cEmail !== String(currentUser.email || '').trim().toLowerCase()) {
+        return false;
+      }
+    }
+    if (filterHR && String(c['Assigned HR'] || '').trim().toLowerCase() !== filterHR) return false;
+    if (filterClient && String(c['Client Name'] || '').trim().toLowerCase() !== filterClient) return false;
+    if (!matchesMonthFilter(c, filterMonth)) return false;
+    return true;
+  });
+
+  const allNormalizedInterviews = buildNormalizedInterviews(interviews, filteredCandidates, referenceNow, openings);
+  const filteredInterviews = allNormalizedInterviews.filter((i) => {
+    if (filterHR && String(i.assignedHR || '').trim().toLowerCase() !== filterHR) return false;
+    if (filterClient && String(i.clientName || '').trim().toLowerCase() !== filterClient) return false;
+    if (filterMonth && filterMonth !== 'All' && !matchesMonthFilter(i, filterMonth)) return false;
+    return true;
+  });
+
+  const filteredJoinings = (joinings || []).filter((j) => {
+    if (!j || isSoftDeletedRecord(j)) return false;
+    if (filterHR && String(j.assignedHR || '').trim().toLowerCase() !== filterHR) return false;
+    if (filterClient && String(j.clientName || '').trim().toLowerCase() !== filterClient) return false;
+    if (filterMonth && filterMonth !== 'All' && !matchesMonthFilter(j, filterMonth)) return false;
+    return true;
+  });
+
+  const interviewHealth = computeInterviewHealth(filteredCandidates, filteredInterviews);
+
+  const sourced = filteredCandidates.length;
+  const connected = filteredCandidates.filter(
+    (c) => normalizeConnectStatus(c['Connect Status']) === CONNECT_STATUS.CONNECT
+  ).length;
+  const interested = filteredCandidates.filter(
+    (c) => c['Calling Disposition'] === 'Interested' || c['Sub-Disposition'] === 'Interview Schedule'
+  ).length;
+
+  const cohortCandidateIds = new Set(
+    filteredCandidates.map((c) => String(c['Candidate ID'] || '').trim().toUpperCase()).filter(Boolean)
+  );
+  const cohortJoinedIds = new Set<string>();
+  const allJoinedIds = new Set<string>();
+
+  filteredCandidates.forEach((c) => {
+    const cid = String(c['Candidate ID'] || '').trim().toUpperCase();
+    if (cid && c['Joining Status'] === 'Joined') {
+      cohortJoinedIds.add(cid);
+      allJoinedIds.add(cid);
+    }
+  });
+  filteredJoinings.forEach((j, idx) => {
+    const cid = String(j.candidateId || '').trim().toUpperCase();
+    if (cid) {
+      allJoinedIds.add(cid);
+      if (cohortCandidateIds.has(cid)) cohortJoinedIds.add(cid);
+    } else {
+      allJoinedIds.add(`JOIN-${idx}`);
+    }
+  });
+
+  const cohortSelectedIds = new Set<string>(cohortJoinedIds);
+  const allSelectedIds = new Set<string>(allJoinedIds);
+  filteredCandidates.forEach((c) => {
+    const cid = String(c['Candidate ID'] || '').trim().toUpperCase();
+    if (cid && (c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined')) {
+      cohortSelectedIds.add(cid);
+      allSelectedIds.add(cid);
+    }
+  });
+
+  const cohortJoined = cohortJoinedIds.size;
+  const joined = allJoinedIds.size;
+  const selected = allSelectedIds.size;
+  const overallConversion = calcRate(cohortJoined, sourced, true);
+
+  const enrichedJoinings = filteredJoinings.map((j) => enrichJoiningRecord(j, clients, referenceNow));
+  const billingSummary = computeBillingSummary(enrichedJoinings);
+
+  const selectedPendingCandidates = filteredCandidates.filter(
+    (c) =>
+      (c['Selection Status'] === 'Selected' || c['Pipeline Stage'] === 'Selected – Joining Pending') &&
+      c['Joining Status'] !== 'Joined'
+  );
+  const projectedSelected = selectedPendingCandidates.length * 25000;
+
+  const hrNames = getActiveRecruiterNames(hrs, users, filteredCandidates);
+  const leaderboard = computeRecruiterScorecards(hrNames, filteredCandidates, filteredInterviews, filteredJoinings);
+
+  return {
+    filteredCandidates,
+    filteredInterviews,
+    filteredJoinings,
+    interviewHealth,
+    funnel: {
+      sourced,
+      connected,
+      interested,
+      interviewScheduled: interviewHealth.totalLineups,
+      interviewAttended: interviewHealth.attended,
+      selected,
+      joined,
+      cohortJoined
+    },
+    overallConversion,
+    commercialHealth: {
+      totalInvoiced: billingSummary.totalInvoiced,
+      paidRevenue: billingSummary.realizedPaid,
+      pendingDue: billingSummary.invoicedPending,
+      notRaised: billingSummary.notRaised,
+      notRaisedCount: billingSummary.notRaisedCount,
+      projectedSelected,
+      totalPipelinePotential: billingSummary.totalInvoiced + projectedSelected,
+      dueSoonCount: billingSummary.dueSoonCount,
+      overdueCount: billingSummary.overdueCount
+    },
+    leaderboard
+  };
+}
+
+export interface DataIntegrityReport {
+  candidateDropAlert: {
+    triggered: boolean;
+    previousCount: number;
+    currentCount: number;
+    dropPercent: number;
+  } | null;
+  orphanInterviews: InterviewItem[];
+  orphanJoinings: JoiningRecord[];
+  totalOrphans: number;
+}
+
+/**
+ * Checks collection health against lastKnownCounts (> 20% drop warning)
+ * and identifies interviews/joinings referencing non-existent or soft-deleted candidate IDs.
+ */
+export function detectDataIntegrityIssues(params: {
+  currentCandidateCount: number;
+  lastKnownCandidateCount?: number | null;
+  candidates: Candidate[];
+  interviews: InterviewItem[];
+  joinings: JoiningRecord[];
+  dropThresholdPercent?: number;
+}): DataIntegrityReport {
+  const {
+    currentCandidateCount,
+    lastKnownCandidateCount,
+    candidates = [],
+    interviews = [],
+    joinings = [],
+    dropThresholdPercent = 20
+  } = params;
+
+  let candidateDropAlert: DataIntegrityReport['candidateDropAlert'] = null;
+  if (
+    typeof lastKnownCandidateCount === 'number' &&
+    lastKnownCandidateCount > 0 &&
+    currentCandidateCount < lastKnownCandidateCount * (1 - dropThresholdPercent / 100)
+  ) {
+    const dropPercent = Math.round(((lastKnownCandidateCount - currentCandidateCount) / lastKnownCandidateCount) * 1000) / 10;
+    candidateDropAlert = {
+      triggered: true,
+      previousCount: lastKnownCandidateCount,
+      currentCount: currentCandidateCount,
+      dropPercent
+    };
+  }
+
+  const activeCandidateIds = new Set(
+    (candidates || [])
+      .filter((c) => c && !isSoftDeletedRecord(c))
+      .map((c) => String(c['Candidate ID'] || '').trim().toUpperCase())
+      .filter(Boolean)
+  );
+
+  // Only check orphans if candidates have been loaded cleanly OR collection is confirmed 0 while kids exist
+  const orphanInterviews = (interviews || []).filter((i) => {
+    if (!i || isSoftDeletedRecord(i)) return false;
+    const cid = String(i.candidateId || (i as any)['Candidate ID'] || '').trim().toUpperCase();
+    return Boolean(cid) && !activeCandidateIds.has(cid);
+  });
+
+  const orphanJoinings = (joinings || []).filter((j) => {
+    if (!j || isSoftDeletedRecord(j)) return false;
+    const cid = String(j.candidateId || '').trim().toUpperCase();
+    return Boolean(cid) && !activeCandidateIds.has(cid);
+  });
+
+  return {
+    candidateDropAlert,
+    orphanInterviews,
+    orphanJoinings,
+    totalOrphans: orphanInterviews.length + orphanJoinings.length
+  };
+}
+
 /**
  * Computes complete DashboardMetrics from in-memory CRM collections (no duplicate Firestore fetch).
  */
@@ -833,29 +1221,21 @@ export function computeDashboardMetricsFromCollections(
   users: RBACUser[] = [],
   referenceNow: Date = new Date()
 ): DashboardMetrics {
-  const safeCands = (candidates || []).filter((c) => c && !isTestCandidate(c));
+  const safeCands = (candidates || []).filter((c) => isActiveCandidate(c));
   const normInterviews = buildNormalizedInterviews(interviews, safeCands, referenceNow);
   const enrichedJoinings = (joinings || []).map((j) => enrichJoiningRecord(j, clients, referenceNow));
   const billing = computeBillingSummary(enrichedJoinings);
 
+  const interviewHealth = computeInterviewHealth(safeCands, normInterviews);
   const sourced = safeCands.length;
-  const connected = safeCands.filter((c) => c['Connect Status'] === 'Connect').length;
+  const connected = safeCands.filter(
+    (c) => normalizeConnectStatus(c['Connect Status']) === CONNECT_STATUS.CONNECT
+  ).length;
   const interested = safeCands.filter(
     (c) => c['Calling Disposition'] === 'Interested' || c['Sub-Disposition'] === 'Interview Schedule'
   ).length;
-  const interviewScheduled = Math.max(
-    safeCands.filter(
-      (c) =>
-        (c['Interview Date'] && c['Interview Date'] !== '-') ||
-        c['Pipeline Stage'] === 'Interview Scheduled' ||
-        c['Sub-Disposition'] === 'Interview Schedule'
-    ).length,
-    normInterviews.length
-  );
-  const interviewAttended = Math.max(
-    safeCands.filter((c) => c['Interview Status'] === 'Attended' || c['Pipeline Stage'] === 'Interview Attended').length,
-    normInterviews.filter((i) => String(i.interviewStatus || '').toLowerCase() === 'attended').length
-  );
+  const interviewScheduled = interviewHealth.totalLineups;
+  const interviewAttended = interviewHealth.attended;
   const selected = Math.max(
     safeCands.filter((c) => c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined').length,
     enrichedJoinings.length

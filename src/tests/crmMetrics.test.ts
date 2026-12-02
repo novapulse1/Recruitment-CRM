@@ -6,13 +6,20 @@ import {
   computeBillingSummary,
   buildNormalizedInterviews,
   computeClientLiveStats,
-  deduplicateHRRecords
+  deduplicateHRRecords,
+  computeInterviewHealth,
+  computeDashboardAnalytics,
+  detectDataIntegrityIssues,
+  normalizeRoleWithSynonyms
 } from '../utils/crmMetrics.ts';
 import {
+  calcRate,
   isInterviewOverdue,
   calculateInterviewTimeBucket,
   formatDateTimeIST,
   getAvailableMonthOptions,
+  matchesMonthFilter,
+  normalizeConnectStatus,
   normalizePersonName
 } from '../utils/formatters.ts';
 import type { Candidate, Client, HRRecord, InterviewItem, JoiningRecord, Opening } from '../types/index.ts';
@@ -275,26 +282,126 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       ];
       const deduped = deduplicateHRRecords(hrs, []);
       assert.strictEqual(deduped.length, 1);
-      assert.strictEqual(deduped[0]['Assigned Candidate Count'], '394');
+      assert.strictEqual(deduped[0]['Assigned Candidate Count'], 394);
     });
   });
 
-  describe('Formatters: Timestamps, Months, Names', () => {
+  describe('Formatters: Timestamps, Months, Names, Connect Status & Synonyms', () => {
     it('formats Firestore Timestamp objects cleanly without printing Timestamp(...)', () => {
       const formatted = formatDateTimeIST({ seconds: 1795944958, nanoseconds: 0 });
       assert.ok(/^\d{2}-[A-Za-z]{3}-\d{4} \d{2}:\d{2}$/.test(formatted));
       assert.ok(!formatted.includes('Timestamp('));
     });
 
-    it('includes current month Dec-2026 in available months sorted newest first', () => {
-      const opts = getAvailableMonthOptions([{ 'Last Updated': '15-Oct-2026' }], DEC_01_2026);
+    it('includes current month Dec-2026 in available months sorted newest first and reads Timestamps', () => {
+      const novTs = { seconds: Math.floor(Date.UTC(2026, 10, 18, 6, 0, 0) / 1000), nanoseconds: 0 };
+      const opts = getAvailableMonthOptions(
+        [{ 'Last Updated': '15-Oct-2026' }, { updatedAt: novTs }],
+        DEC_01_2026
+      );
       assert.strictEqual(opts[0].value, 'Dec-2026');
-      assert.strictEqual(opts[1].value, 'Oct-2026');
+      assert.strictEqual(opts[1].value, 'Nov-2026');
+      assert.strictEqual(opts[2].value, 'Oct-2026');
+      assert.strictEqual(matchesMonthFilter({ updatedAt: novTs }, 'Nov-2026'), true);
+      assert.strictEqual(matchesMonthFilter({ updatedAt: novTs }, 'Oct-2026'), false);
     });
 
-    it('normalizes person names cleanly', () => {
+    it('normalizes person names and strips stray punctuation like Kour.(', () => {
       assert.strictEqual(normalizePersonName('  praveen   kumar '), 'Praveen Kumar');
       assert.strictEqual(normalizePersonName('JUNAID AHMED'), 'Junaid Ahmed');
+      assert.strictEqual(normalizePersonName('Manpreet Kour.('), 'Manpreet Kour');
+      assert.strictEqual(normalizePersonName('  Asha )  verma. '), 'Asha Verma');
+    });
+
+    it('normalizes Connect Status variants into canonical enum', () => {
+      assert.strictEqual(normalizeConnectStatus('Not Connected'), 'Not Connect');
+      assert.strictEqual(normalizeConnectStatus('not_connected'), 'Not Connect');
+      assert.strictEqual(normalizeConnectStatus('Connected'), 'Connect');
+      assert.strictEqual(normalizeConnectStatus('Connect'), 'Connect');
+      assert.strictEqual(normalizeConnectStatus(''), 'Pending');
+    });
+
+    it('maps role synonyms cleanly against dropdown list', () => {
+      assert.strictEqual(normalizeRoleWithSynonyms('telecaller'), 'Telecalling / Inside Sales');
+      assert.strictEqual(normalizeRoleWithSynonyms('MIS'), 'MIS Executive');
+      assert.strictEqual(
+        normalizeRoleWithSynonyms('hr', ['HR Executive', 'HR Recruiter', 'Accountant']),
+        'HR Recruiter'
+      );
+    });
+  });
+
+  describe('Dashboard Metrics, Interview Health, Soft Delete & Integrity', () => {
+    it('caps conversion rates at 100% and computes Overall Conversion from same filtered cohort', () => {
+      assert.strictEqual(calcRate(14, 10), '100.0%');
+      assert.strictEqual(calcRate(5, 0), '—');
+
+      const candidates = [
+        { 'Candidate ID': 'NP-CAN-000001', 'Assigned HR': 'Anshu', 'Client Name': 'Ramfirncop', 'Joining Status': 'Joined', 'Connect Status': 'Connect' },
+        { 'Candidate ID': 'NP-CAN-000002', 'Assigned HR': 'Anshu', 'Client Name': 'Ramfirncop', 'Connect Status': 'Connect' },
+        { 'Candidate ID': 'NP-CAN-000003', 'Assigned HR': 'Jigyasha', 'Client Name': 'Basecop', 'Record Status': 'Deleted' }
+      ] as Candidate[];
+
+      const analytics = computeDashboardAnalytics({
+        candidates,
+        interviews: [],
+        joinings: [
+          { candidateId: 'NP-CAN-000001', assignedHR: 'Anshu', clientName: 'Ramfirncop' } as JoiningRecord,
+          { candidateId: 'NP-CAN-009999', assignedHR: 'Anshu', clientName: 'Ramfirncop' } as JoiningRecord
+        ],
+        clients: [ramfirncopClient as Client],
+        referenceNow: DEC_01_2026
+      });
+
+      // Soft-deleted record NP-CAN-000003 is excluded -> 2 active candidates, 1 cohortJoined -> 50.0%
+      assert.strictEqual(analytics.funnel.sourced, 2);
+      assert.strictEqual(analytics.funnel.cohortJoined, 1);
+      assert.strictEqual(analytics.funnel.joined, 2);
+      assert.strictEqual(analytics.overallConversion, '50.0%');
+    });
+
+    it('computes Lineups / Scheduled and Interview Attendance from one selector where Attended checks Interview Status only', () => {
+      const candidates = [
+        { 'Candidate ID': 'NP-CAN-000101', 'Interview Date': '01-Dec-2026', 'Pipeline Stage': 'Interview Attended', 'Interview Status': 'Pending' },
+        { 'Candidate ID': 'NP-CAN-000102', 'Interview Date': '01-Dec-2026', 'Interview Status': 'Attended' }
+      ] as Candidate[];
+      const interviews = [
+        { candidateId: 'NP-CAN-000101', interviewDate: '01-Dec-2026', interviewStatus: 'Pending' },
+        { candidateId: 'NP-CAN-000102', interviewDate: '01-Dec-2026', interviewStatus: 'Attended' },
+        { candidateId: 'NP-CAN-000103', interviewDate: '02-Dec-2026', interviewStatus: 'Rescheduled', designation: 'MIS Executive' }
+      ] as InterviewItem[];
+      const openings = [
+        { 'Opening ID': 'OP-001', 'Position / Role': 'MIS Executive', 'Client Name': 'Basecop Luxgery' } as Opening
+      ];
+
+      const norm = buildNormalizedInterviews(interviews, candidates, DEC_01_2026, openings);
+      // Opening fallback resolves client for NP-CAN-000103
+      const third = norm.find((i) => i.candidateId === 'NP-CAN-000103');
+      assert.strictEqual(third?.clientName, 'Basecop Luxgery');
+
+      const health = computeInterviewHealth(candidates, norm);
+      assert.strictEqual(health.totalLineups, 3);
+      assert.strictEqual(health.attended, 1); // ONLY NP-CAN-000102 has Interview Status === 'Attended'
+      assert.strictEqual(health.attendanceRate, '33.3%');
+    });
+
+    it('detects >20% candidate drop and orphan interviews/joinings', () => {
+      const report = detectDataIntegrityIssues({
+        currentCandidateCount: 100,
+        lastKnownCandidateCount: 1057,
+        candidates: [{ 'Candidate ID': 'NP-CAN-000043' } as Candidate],
+        interviews: [
+          { candidateId: 'NP-CAN-000043' } as InterviewItem,
+          { candidateId: 'NP-CAN-000999' } as InterviewItem
+        ],
+        joinings: [{ candidateId: 'NP-CAN-000888' } as JoiningRecord]
+      });
+
+      assert.ok(report.candidateDropAlert?.triggered);
+      assert.ok((report.candidateDropAlert?.dropPercent || 0) > 20);
+      assert.strictEqual(report.orphanInterviews.length, 1);
+      assert.strictEqual(report.orphanJoinings.length, 1);
+      assert.strictEqual(report.totalOrphans, 2);
     });
   });
 });

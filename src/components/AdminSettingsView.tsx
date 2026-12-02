@@ -35,6 +35,10 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   const [hrs, setHrs] = useState<HRRecord[]>([]);
   const [dropdowns, setDropdowns] = useState<DropdownOption[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
+  const [logsCursor, setLogsCursor] = useState<any>(null);
+  const [hasMoreLogs, setHasMoreLogs] = useState(false);
+  const [loadingMoreLogs, setLoadingMoreLogs] = useState(false);
+  const [exportingBackup, setExportingBackup] = useState(false);
   const [selectedLogType, setSelectedLogType] = useState('AUDIT_LOG');
   const [loading, setLoading] = useState(false);
   const [backendHealth, setBackendHealth] = useState<{
@@ -68,8 +72,17 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
         const grouped = res.dropdowns || {};
         setDropdowns(Object.values(grouped).flat());
       } else if (activeSection === 'logs') {
-        const res = await api.getLogs(selectedLogType, 50);
-        setLogs(res.logs || []);
+        if (selectedLogType === 'AUDIT_LOG') {
+          const res = await api.getAuditsPage(50, null);
+          setLogs(res.audits || []);
+          setLogsCursor(res.nextCursor || null);
+          setHasMoreLogs(Boolean(res.hasMore));
+        } else {
+          const res = await api.getLogs(selectedLogType, 50);
+          setLogs(res.logs || []);
+          setLogsCursor(null);
+          setHasMoreLogs(false);
+        }
       } else if (activeSection === 'connection') {
         const health = await api.pingBackend();
         setBackendHealth({ checked: true, ...health });
@@ -100,6 +113,42 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     window.addEventListener('keydown', handleEsc);
     return () => window.removeEventListener('keydown', handleEsc);
   }, [isAddHROpen, isAddOptionOpen]);
+
+  const handleLoadMoreAudits = async () => {
+    if (!hasMoreLogs || !logsCursor || loadingMoreLogs) return;
+    setLoadingMoreLogs(true);
+    try {
+      const res = await api.getAuditsPage(50, logsCursor);
+      setLogs((prev) => [...prev, ...(res.audits || [])]);
+      setLogsCursor(res.nextCursor || null);
+      setHasMoreLogs(Boolean(res.hasMore));
+    } catch (e: any) {
+      alert('Failed to load older audits: ' + e.message);
+    } finally {
+      setLoadingMoreLogs(false);
+    }
+  };
+
+  const handleExportFullBackup = async () => {
+    setExportingBackup(true);
+    try {
+      const snapshot = await api.exportFullBackup();
+      const ts = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const blob = new Blob([JSON.stringify(snapshot, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `novapulse-backup-${ts}.json`;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+    } catch (e: any) {
+      alert('Backup export failed: ' + (e?.message || 'Unknown error'));
+    } finally {
+      setExportingBackup(false);
+    }
+  };
 
   const handleToggleHR = async (hr: HRRecord) => {
     const nextStatus = hr['Active Status'] === 'Active' ? 'Inactive' : 'Active';
@@ -435,6 +484,19 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
               );
             })()}
           </div>
+          {selectedLogType === 'AUDIT_LOG' && hasMoreLogs && (
+            <div className="flex justify-center">
+              <button
+                type="button"
+                onClick={handleLoadMoreAudits}
+                disabled={loadingMoreLogs}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg border border-border bg-card hover:bg-muted text-xs font-semibold text-foreground disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${loadingMoreLogs ? 'animate-spin' : ''}`} />
+                {loadingMoreLogs ? 'Loading...' : 'Load Older Audits (Paginated)'}
+              </button>
+            </div>
+          )}
         </div>
       )}
 
@@ -471,6 +533,15 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                       Checking...
                     </span>
                   )}
+
+                  <button
+                    type="button"
+                    onClick={handleExportFullBackup}
+                    disabled={exportingBackup}
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50"
+                  >
+                    {exportingBackup ? 'Exporting JSON...' : 'Export Full Backup (JSON)'}
+                  </button>
 
                   <button
                     type="button"

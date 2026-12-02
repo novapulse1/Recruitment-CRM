@@ -1,4 +1,4 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   TrendingUp,
   Users,
@@ -35,21 +35,20 @@ import {
   Cell,
   Legend
 } from 'recharts';
-import type { DashboardMetrics, Candidate, InterviewItem, JoiningRecord, Client, HRRecord, RBACUser, User } from '../types';
+import type { DashboardMetrics, Candidate, Opening, InterviewItem, JoiningRecord, Client, HRRecord, RBACUser, User } from '../types';
+import { api } from '../services/api';
 import { calcRate, getRateColorClass, getAvailableMonthOptions } from '../utils/formatters';
 import {
   buildNormalizedInterviews,
-  computeBillingSummary,
-  computeRecruiterScorecards,
-  enrichJoiningRecord,
-  getActiveRecruiterNames,
-  isTestCandidate
+  computeDashboardAnalytics,
+  getActiveRecruiterNames
 } from '../utils/crmMetrics';
 
 interface DashboardViewProps {
   metrics: DashboardMetrics | null;
   currentUser: User;
   candidates: Candidate[];
+  openings?: Opening[];
   interviews: InterviewItem[];
   joinings: JoiningRecord[];
   clients: Client[];
@@ -64,6 +63,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   metrics,
   currentUser,
   candidates = [],
+  openings = [],
   interviews = [],
   joinings = [],
   clients = [],
@@ -74,6 +74,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   onNavigate
 }) => {
   const safeCandidates = useMemo(() => candidates || [], [candidates]);
+  const safeOpenings = useMemo(() => openings || [], [openings]);
   const safeInterviews = useMemo(() => interviews || [], [interviews]);
   const safeJoinings = useMemo(() => joinings || [], [joinings]);
   const safeClients = useMemo(() => clients || [], [clients]);
@@ -83,6 +84,28 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const [selectedMonth, setSelectedMonth] = useState('All');
   const [filterHR, setFilterHR] = useState('');
   const [filterClient, setFilterClient] = useState('');
+  const [serverCounts, setServerCounts] = useState<{
+    totalCandidates: number;
+    connected: number;
+    selected: number;
+    joined: number;
+  } | null>(null);
+
+  // Server-side getCountFromServer() aggregate KPIs as fast initial preview before collection hydration
+  useEffect(() => {
+    let cancelled = false;
+    api
+      .getKpiCounts()
+      .then((res) => {
+        if (!cancelled) setServerCounts(res);
+      })
+      .catch(() => {
+        // Non-fatal fallback to in-memory collection computation
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [safeCandidates.length]);
 
   // Drill-down navigation helper carrying active dashboard filters (HR, Client, Month)
   const drillDown = (tab: string, specificFilters: Record<string, string> = {}) => {
@@ -112,86 +135,58 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   );
 
   // Filter candidates based on dashboard selections (excluding test records)
-  const filteredCandidates = useMemo(() => {
-    return safeCandidates.filter((c) => {
-      if (!c || isTestCandidate(c)) return false;
-      if ((currentUser?.role === 'HR' || currentUser?.role === 'HR_RECRUITER') && String(c['HR Email'] || '').toLowerCase() !== currentUser?.email?.toLowerCase()) {
-        return false;
+  const analytics = useMemo(() => {
+    return computeDashboardAnalytics({
+      candidates: safeCandidates,
+      interviews: safeInterviews,
+      joinings: safeJoinings,
+      clients: safeClients,
+      openings: safeOpenings,
+      hrs,
+      users,
+      currentUser,
+      filters: {
+        hr: filterHR,
+        client: filterClient,
+        month: selectedMonth
       }
-      if (filterHR && String(c['Assigned HR'] || '').trim().toLowerCase() !== filterHR.trim().toLowerCase()) return false;
-      if (filterClient && String(c['Client Name'] || '').trim().toLowerCase() !== filterClient.trim().toLowerCase()) return false;
-
-      // Month filter
-      if (selectedMonth && selectedMonth !== 'All') {
-        const lastUpdated = c['Last Updated'] || '';
-        const interviewDate = c['Interview Date'] || '';
-        const joiningDate = c['Joining Date'] || '';
-        const targetNorm = selectedMonth.toLowerCase().replace('-', '');
-        const dateStr = `${lastUpdated} ${interviewDate} ${joiningDate}`.toLowerCase().replace('-', '');
-        if (!dateStr.includes(targetNorm) && !dateStr.includes(selectedMonth.toLowerCase())) {
-          return false;
-        }
-      }
-
-      return true;
     });
-  }, [safeCandidates, currentUser, filterHR, filterClient, selectedMonth]);
+  }, [safeCandidates, safeInterviews, safeJoinings, safeClients, safeOpenings, hrs, users, currentUser, filterHR, filterClient, selectedMonth]);
 
-  const filteredJoinings = useMemo(() => {
-    return safeJoinings.filter((j) => {
-      if (!j) return false;
-      if (filterHR && String(j.assignedHR || '').trim().toLowerCase() !== filterHR.trim().toLowerCase()) return false;
-      if (filterClient && String(j.clientName || '').trim().toLowerCase() !== filterClient.trim().toLowerCase()) return false;
-      if (selectedMonth && selectedMonth !== 'All') {
-        const jDate = String(j.joiningDate || '').toLowerCase().replace('-', '');
-        const targetNorm = selectedMonth.toLowerCase().replace('-', '');
-        if (!jDate.includes(targetNorm) && !jDate.includes(selectedMonth.toLowerCase())) {
-          return false;
-        }
-      }
-      return true;
-    });
-  }, [safeJoinings, filterHR, filterClient, selectedMonth]);
+  const filteredCandidates = analytics.filteredCandidates;
 
-  // Dynamic funnel calculation synchronized with Joinings, Interviews, and Candidate Master
+  const isUnfilteredAndEmpty =
+    safeCandidates.length === 0 && !filterHR && !filterClient && selectedMonth === 'All' && serverCounts !== null;
+
+  // Dynamic funnel calculation synchronized with Joinings, Interviews, Openings & Candidate Master
   const funnel = useMemo(() => {
-    const sourced = filteredCandidates.length;
-    const connected = filteredCandidates.filter((c) => c['Connect Status'] === 'Connect').length;
-    const interested = filteredCandidates.filter((c) => c['Calling Disposition'] === 'Interested' || c['Sub-Disposition'] === 'Interview Schedule').length;
-    const candScheduled = filteredCandidates.filter((c) => (c['Interview Date'] && c['Interview Date'] !== '-') || c['Pipeline Stage'] === 'Interview Scheduled' || c['Sub-Disposition'] === 'Interview Schedule').length;
-    const candAttended = filteredCandidates.filter((c) => c['Interview Status'] === 'Attended' || c['Pipeline Stage'] === 'Interview Attended').length;
+    const f = analytics.funnel;
+    return {
+      sourced: isUnfilteredAndEmpty ? serverCounts!.totalCandidates : f.sourced,
+      connected: isUnfilteredAndEmpty ? serverCounts!.connected : f.connected,
+      interested: f.interested,
+      interviewScheduled: f.interviewScheduled,
+      interviewAttended: f.interviewAttended,
+      selected: isUnfilteredAndEmpty ? serverCounts!.selected : f.selected,
+      joined: isUnfilteredAndEmpty ? serverCounts!.joined : f.joined,
+      cohortJoined: isUnfilteredAndEmpty ? serverCounts!.joined : f.cohortJoined
+    };
+  }, [analytics.funnel, isUnfilteredAndEmpty, serverCounts]);
 
-    const joinedIds = new Set<string>();
-    filteredJoinings.forEach((j, idx) => joinedIds.add(String(j.candidateId || `join-${idx}`).trim()));
-    filteredCandidates.forEach((c) => {
-      if (c['Joining Status'] === 'Joined' && c['Candidate ID']) {
-        joinedIds.add(String(c['Candidate ID']).trim());
-      }
-    });
-    const joined = joinedIds.size;
-
-    const selectedIds = new Set<string>(joinedIds);
-    filteredCandidates.forEach((c) => {
-      if ((c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined') && c['Candidate ID']) {
-        selectedIds.add(String(c['Candidate ID']).trim());
-      }
-    });
-    const selected = selectedIds.size;
-
-    const interviewScheduled = Math.max(candScheduled, safeInterviews.length > 0 && !selectedMonth || selectedMonth === 'All' ? buildNormalizedInterviews(safeInterviews, filteredCandidates).filter((i) => {
-      if (filterHR && String(i.assignedHR || '').trim().toLowerCase() !== filterHR.trim().toLowerCase()) return false;
-      if (filterClient && String(i.clientName || '').trim().toLowerCase() !== filterClient.trim().toLowerCase()) return false;
-      return true;
-    }).length : candScheduled);
-
-    const interviewAttended = Math.max(candAttended, safeInterviews.length > 0 && (!selectedMonth || selectedMonth === 'All') ? buildNormalizedInterviews(safeInterviews, filteredCandidates).filter((i) => {
-      if (filterHR && String(i.assignedHR || '').trim().toLowerCase() !== filterHR.trim().toLowerCase()) return false;
-      if (filterClient && String(i.clientName || '').trim().toLowerCase() !== filterClient.trim().toLowerCase()) return false;
-      return String(i.interviewStatus || '').toLowerCase() === 'attended';
-    }).length : candAttended);
-
-    return { sourced, connected, interested, interviewScheduled, interviewAttended, selected, joined };
-  }, [filteredCandidates, filteredJoinings, safeInterviews, filterHR, filterClient, selectedMonth]);
+  const overallConversion = useMemo(() => {
+    if (isUnfilteredAndEmpty && serverCounts) {
+      return {
+        numerator: serverCounts.joined,
+        denominator: serverCounts.totalCandidates,
+        rate: serverCounts.totalCandidates === 0 ? '—' : calcRate(serverCounts.joined, serverCounts.totalCandidates, true)
+      };
+    }
+    return {
+      numerator: analytics.funnel.cohortJoined,
+      denominator: analytics.funnel.sourced,
+      rate: analytics.overallConversion
+    };
+  }, [analytics.funnel.cohortJoined, analytics.funnel.sourced, analytics.overallConversion, isUnfilteredAndEmpty, serverCounts]);
 
   const funnelData = [
     { name: 'Sourced', count: funnel.sourced, fill: '#6366f1' },
@@ -241,81 +236,27 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     return Object.keys(map).map((stage) => ({ name: stage, value: map[stage] }));
   }, [filteredCandidates]);
 
-  // Commercial Revenue Pipeline Projections (using unified calculateInvoice + GST + IST terms)
-  const commercialHealth = useMemo(() => {
-    const matchingJoinings = safeJoinings.filter((j) => {
-      if (!j) return false;
-      if (filterHR && String(j.assignedHR || '').trim().toLowerCase() !== filterHR.trim().toLowerCase()) return false;
-      if (filterClient && String(j.clientName || '').trim().toLowerCase() !== filterClient.trim().toLowerCase()) return false;
-      return true;
-    });
-    const enriched = matchingJoinings.map((j) => enrichJoiningRecord(j, safeClients));
-    const summary = computeBillingSummary(enriched);
+  // Commercial Revenue Pipeline Projections (cohort-consistent via computeDashboardAnalytics)
+  const commercialHealth = analytics.commercialHealth;
 
-    // Projected revenue from candidates who are currently Selected but not yet in Joining Tracker
-    const selectedCandidates = filteredCandidates.filter(
-      (c) => c && (c['Selection Status'] === 'Selected' || c['Pipeline Stage'] === 'Selected – Joining Pending') && c['Joining Status'] !== 'Joined'
-    );
-    const projectedSelected = selectedCandidates.length * 25000;
-
-    return {
-      totalInvoiced: summary.totalInvoiced,
-      paidRevenue: summary.realizedPaid,
-      pendingDue: summary.invoicedPending,
-      projectedSelected,
-      totalPipelinePotential: summary.totalInvoiced + projectedSelected,
-      dueSoonCount: summary.dueSoonCount,
-      overdueCount: summary.overdueCount
-    };
-  }, [safeJoinings, safeClients, filteredCandidates, filterHR, filterClient]);
-
-  // Normalized Interviews joined with Candidate Master
+  // Normalized Interviews joined with Candidate Master + Openings fallback
   const normalizedInterviews = useMemo(() => {
-    const allNorm = buildNormalizedInterviews(safeInterviews, safeCandidates);
+    const allNorm = buildNormalizedInterviews(safeInterviews, safeCandidates, new Date(), safeOpenings);
     return allNorm.filter((i) => {
       if (filterHR && String(i.assignedHR || '').trim().toLowerCase() !== filterHR.trim().toLowerCase()) return false;
       if (filterClient && String(i.clientName || '').trim().toLowerCase() !== filterClient.trim().toLowerCase()) return false;
       return true;
     });
-  }, [safeInterviews, safeCandidates, filterHR, filterClient]);
+  }, [safeInterviews, safeCandidates, safeOpenings, filterHR, filterClient]);
 
-  // Interview Attendance & Reschedule Health
-  const interviewMetrics = useMemo(() => {
-    const totalLineups = filteredCandidates.filter(
-      (c) =>
-        (c['Interview Date'] && c['Interview Date'] !== '-') ||
-        c['Pipeline Stage'] === 'Interview Scheduled' ||
-        c['Sub-Disposition'] === 'Interview Schedule'
-    ).length;
-    const attended = filteredCandidates.filter(
-      (c) => c['Interview Status'] === 'Attended' || c['Pipeline Stage'] === 'Interview Attended'
-    ).length;
-    const pending = filteredCandidates.filter(
-      (c) =>
-        ((c['Interview Date'] && c['Interview Date'] !== '-') || c['Pipeline Stage'] === 'Interview Scheduled') &&
-        (!c['Selection Status'] || c['Selection Status'] === 'Pending') &&
-        c['Interview Status'] !== 'Attended'
-    ).length;
-    const dropped = filteredCandidates.filter(
-      (c) =>
-        c['Pipeline Stage'] === 'Interview No Show' ||
-        c['Pipeline Stage'] === 'Dropped / Not Joined' ||
-        c['Interview Status'] === 'Drop After Lineup'
-    ).length;
-    const highRescheduled = normalizedInterviews.filter(
-      (i) => i.attemptCount >= 2 || (i.rescheduleCount || 0) >= 2
-    );
-    const attendanceRate = calcRate(attended, totalLineups);
-
-    return { totalLineups, attended, pending, dropped, highRescheduled, attendanceRate };
-  }, [filteredCandidates, normalizedInterviews]);
+  // Unified Interview Attendance & Reschedule Health (exact match with funnel Lineups / Attended)
+  const interviewMetrics = analytics.interviewHealth;
 
   // Live Recruiter Productivity Leaderboard synced with active filters
   const leaderboardRows = useMemo(() => {
-    const computed = computeRecruiterScorecards(hrNames, filteredCandidates, normalizedInterviews, safeJoinings);
-    if (computed.length > 0) return computed;
+    if (analytics.leaderboard.length > 0) return analytics.leaderboard;
     return metrics?.leaderboard || [];
-  }, [hrNames, filteredCandidates, normalizedInterviews, safeJoinings, metrics]);
+  }, [analytics.leaderboard, metrics]);
 
   // Drop Reasons Breakdown (Filtered to true negative drop/rejections only)
   const activeDropReasons = useMemo(() => {
@@ -683,24 +624,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
             <div
               onClick={() => drillDown('candidates', { joiningStatus: 'Joined' })}
               className="flex-1 p-4 rounded-2xl bg-card border border-border shadow-sm hover:border-primary/60 hover:shadow-md cursor-pointer transition-all flex flex-col justify-between group"
-              title={`Joined ${funnel.joined} ÷ Candidates ${funnel.sourced} — Click to view joined candidates`}
+              title={`Joined ${overallConversion.numerator} ÷ Candidates ${overallConversion.denominator} — Click to view joined candidates`}
             >
               <div className="flex items-center justify-between gap-1.5 text-muted-foreground">
                 <span className="text-xs font-semibold group-hover:text-primary transition-colors">Overall Conversion</span>
                 <Target className="h-4 w-4 text-primary shrink-0" />
               </div>
               <div
-                className={`text-2xl font-bold mt-2 ${getRateColorClass(funnel.joined, funnel.sourced)}`}
-                title={`Joined ${funnel.joined} ÷ Candidates ${funnel.sourced}`}
+                className={`text-2xl font-bold mt-2 ${getRateColorClass(overallConversion.numerator, overallConversion.denominator)}`}
+                title={`Joined ${overallConversion.numerator} ÷ Candidates ${overallConversion.denominator}`}
               >
-                {funnel.sourced === 0 ? 'No data' : calcRate(funnel.joined, funnel.sourced)}
+                {overallConversion.rate}
               </div>
               <div className="mt-1 space-y-0.5">
                 <div className="text-[11px] text-muted-foreground font-medium">
                   Sourced → Joined conversion yield
                 </div>
                 <div className="text-[10px] text-muted-foreground">
-                  {funnel.joined} joined of {funnel.sourced} sourced →
+                  {overallConversion.numerator} joined of {overallConversion.denominator} sourced →
                 </div>
               </div>
             </div>
@@ -926,7 +867,9 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   >
                     <div>
                       <div className="font-bold text-foreground">{item.candidateName}</div>
-                      <div className="text-[10px] text-muted-foreground">{item.clientName} • HR: {item.assignedHR}</div>
+                      <div className="text-[10px] text-muted-foreground">
+                        {item.clientName && item.clientName !== 'Client not set' ? item.clientName : 'Client not set'} • HR: {item.assignedHR}
+                      </div>
                     </div>
                     <span className="font-bold px-2 py-0.5 rounded bg-amber-200 dark:bg-amber-900 text-amber-900 dark:text-amber-100 text-[10px]">
                       {item.attemptCount} Attempts
