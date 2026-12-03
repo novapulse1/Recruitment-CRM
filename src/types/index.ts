@@ -35,6 +35,7 @@ export interface User {
 }
 
 export interface RBACUser {
+  uid?: string;
   user_id?: string;
   email: string;
   name: string;

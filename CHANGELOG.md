@@ -87,3 +87,15 @@ This release hardens **NovaPulse CRM** (`novapulse-crm`, `asia-south1`) across C
   - Existing accounts in `users` are never modified or overwritten.
   - Added a **Sync to RBAC** button (with missing-account badge indicators) in **Admin & System → HR Registry** plus standalone dry-run-default script `scripts/sync-hrs-to-rbac.cjs` to backfill missing accounts for existing HR Registry entries such as `NP-HR-003`.
 - **Verification:** `frontend/src/tests/crmMetrics.test.ts` (`npm test`) and `node scripts/sync-hrs-to-rbac.cjs`.
+
+---
+
+## 9. Bulk Reassign HR, Undefined Field Guard & Scoped Integrity Alert Fix
+- **Files:** `frontend/src/types/index.ts`, `frontend/src/utils/crmMetrics.ts`, `frontend/src/services/firestoreService.ts`, `frontend/src/services/api.ts`, `frontend/src/components/CandidatesView.tsx`, `frontend/src/components/CandidateDrawer.tsx`, `frontend/src/components/AddCandidateModal.tsx`, `frontend/src/App.tsx`
+- **Changes:**
+  - Aligned bulk `REASSIGN_HR` payload keys (`assignedHR` / `hrName` + `hrEmail` + optional `hrUid`) between `CandidatesView.executeBulkAction` and `api.bulkCandidateAction`, guarding against empty/unresolved values before writing.
+  - Replaced the hardcoded Anshu/Jigyasha email ternary with `resolveRecruiterByNameOrEmail()` and `getAssignableRecruiters()` backed by `users` (RBAC directory) + `hrs` (HR Registry).
+  - Updated `updateCandidateInFirestore()` to strip `undefined` fields and perform targeted `updateDoc()` writes rather than full-merge `setDoc()`.
+  - Synced `HR Email` automatically when `Assigned HR` is changed in `CandidateDrawer`, exposed editable `Assigned HR` dropdown for Admins in Candidate Drawer Details tab, and fixed `HR_RECRUITER` initial defaults in `AddCandidateModal`.
+  - Restricted global `detectDataIntegrityIssues()` (`candidateDropAlert`, orphan checks, and `0 documents` check) to `SUPER_ADMIN` and `ADMIN` so recruiters with role-scoped queries never trigger false `"100% drop vs baseline"` alarms.
+- **Verification:** `frontend/src/tests/crmMetrics.test.ts` (`npm test`), `npm run lint`, and `npm run build`.

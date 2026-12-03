@@ -55,9 +55,9 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
     'Client Name': '',
     'Industry': '',
     'Remarks': '',
-    'Pipeline Stage': currentUser.role === 'HR' ? 'Assigned – Not Called' : 'Unassigned',
-    'Assigned HR': currentUser.role === 'HR' ? currentUser.name : '',
-    'HR Email': currentUser.role === 'HR' ? currentUser.email : '',
+    'Pipeline Stage': (currentUser.role === 'HR' || currentUser.role === 'HR_RECRUITER') ? 'Assigned – Not Called' : 'Unassigned',
+    'Assigned HR': (currentUser.role === 'HR' || currentUser.role === 'HR_RECRUITER') ? currentUser.name : '',
+    'HR Email': (currentUser.role === 'HR' || currentUser.role === 'HR_RECRUITER') ? currentUser.email : '',
     'Interview Date': ''
   });
 

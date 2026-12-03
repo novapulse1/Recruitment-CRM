@@ -278,26 +278,29 @@ export const App: React.FC = () => {
         if (results[7].status === 'fulfilled') setHrs(loadedHrs);
         if (results[8].status === 'fulfilled') setRbacUsers(loadedRbacUsers);
 
-        // Integrity Guard: >20% candidate drop check vs config/health + orphan interviews/joinings
+        // Integrity Guard: only run global baseline drop & orphan checks for global-scoped Admins
+        // (HR Recruiters / Managers receive role-scoped subsets and must not be compared against global totals)
+        const isGlobalScopeAdmin = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN';
         const activeCount = loadedCandidates.filter((c) => isActiveCandidate(c)).length;
         const lastKnownCandCount = Number(healthConfig?.lastKnownCounts?.candidates || 0) || undefined;
-        const integrity = can(currentUser, 'candidates.view') && results[1].status === 'fulfilled'
-          ? detectDataIntegrityIssues({
-              currentCandidateCount: activeCount,
-              lastKnownCandidateCount: lastKnownCandCount,
-              candidates: loadedCandidates,
-              interviews: loadedInterviews,
-              joinings: loadedJoinings
-            })
-          : null;
+        const integrity =
+          isGlobalScopeAdmin && can(currentUser, 'candidates.view') && results[1].status === 'fulfilled'
+            ? detectDataIntegrityIssues({
+                currentCandidateCount: activeCount,
+                lastKnownCandidateCount: lastKnownCandCount,
+                candidates: loadedCandidates,
+                interviews: loadedInterviews,
+                joinings: loadedJoinings
+              })
+            : null;
         setIntegrityReport(integrity);
 
-        if (integrity?.candidateDropAlert?.triggered) {
+        if (isGlobalScopeAdmin && integrity?.candidateDropAlert?.triggered) {
           errors.push(
             `Data Integrity Warning: Candidate count dropped by ${integrity.candidateDropAlert.dropPercent}% (${integrity.candidateDropAlert.currentCount} vs ${integrity.candidateDropAlert.previousCount} baseline). Verify Firestore or restore from backup before modifying baselines.`
           );
         } else if (
-          (currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN' || currentUser.role === 'RECRUITMENT_MANAGER') &&
+          isGlobalScopeAdmin &&
           results[1].status === 'fulfilled' &&
           activeCount > 0
         ) {
@@ -311,6 +314,7 @@ export const App: React.FC = () => {
         }
 
         if (
+          isGlobalScopeAdmin &&
           can(currentUser, 'candidates.view') &&
           results[1].status === 'fulfilled' &&
           loadedCandidates.length === 0 &&
@@ -374,20 +378,23 @@ export const App: React.FC = () => {
     const unsubLeads = can(currentUser, 'leads.view')
       ? api.subscribeToPendingLeadsCount((count) => setLivePendingLeadsCount(count))
       : () => {};
-    const unsubHealth = api.subscribeToHealthConfig((healthDoc) => {
-      const lastCand = Number(healthDoc?.lastKnownCounts?.candidates || 0) || undefined;
-      const activeCount = candidates.filter((c) => isActiveCandidate(c)).length;
-      if (lastCand && candidates.length > 0) {
-        const nextReport = detectDataIntegrityIssues({
-          currentCandidateCount: activeCount,
-          lastKnownCandidateCount: lastCand,
-          candidates,
-          interviews,
-          joinings
-        });
-        setIntegrityReport(nextReport);
-      }
-    });
+    const isGlobalScopeAdmin = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN';
+    const unsubHealth = isGlobalScopeAdmin
+      ? api.subscribeToHealthConfig((healthDoc) => {
+          const lastCand = Number(healthDoc?.lastKnownCounts?.candidates || 0) || undefined;
+          const activeCount = candidates.filter((c) => isActiveCandidate(c)).length;
+          if (lastCand && candidates.length > 0) {
+            const nextReport = detectDataIntegrityIssues({
+              currentCandidateCount: activeCount,
+              lastKnownCandidateCount: lastCand,
+              candidates,
+              interviews,
+              joinings
+            });
+            setIntegrityReport(nextReport);
+          }
+        })
+      : () => {};
     return () => {
       unsubLeads();
       unsubHealth();
@@ -739,6 +746,8 @@ export const App: React.FC = () => {
         dropdowns={dropdowns}
         clients={clients}
         openings={openings}
+        hrs={hrs}
+        users={rbacUsers}
         onCandidateUpdated={handleCandidateUpdated}
       />
 

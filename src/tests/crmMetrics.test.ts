@@ -12,7 +12,10 @@ import {
   detectDataIntegrityIssues,
   normalizeRoleWithSynonyms,
   buildRecruiterRBACProfile,
-  planMissingRBACAccountsFromHRs
+  planMissingRBACAccountsFromHRs,
+  getAssignableRecruiters,
+  resolveRecruiterByNameOrEmail,
+  computeRecruiterScorecards
 } from '../utils/crmMetrics.ts';
 import {
   calcRate,
@@ -451,6 +454,64 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       assert.strictEqual(plan.toCreate[0].role, 'HR_RECRUITER');
       assert.strictEqual(plan.toCreate[0].must_change_password, true);
       assert.strictEqual(plan.toCreate[0].dataScope, 'Self Pipeline (ayushithapa58@gmail.com)');
+    });
+  });
+
+  describe('HR Reassignment Resolution & Leaderboard Scoping', () => {
+    const hrs = [
+      { 'HR ID': 'NP-HR-001', 'HR Name': 'Anshu', 'HR Email': 'hr@novapulse.co.in', 'Active Status': 'Active' },
+      { 'HR ID': 'NP-HR-002', 'HR Name': 'Jigyasha', 'HR Email': 'gjigyasa11@gmail.com', 'Active Status': 'Active' },
+      { 'HR ID': 'NP-HR-003', 'HR Name': 'Ayushi Thapa', 'HR Email': 'ayushithapa58@gmail.com', 'Active Status': 'Active' }
+    ] as HRRecord[];
+
+    const rbacUsers = [
+      { uid: 'uid-anshu', name: 'Anshu', email: 'hr@novapulse.co.in', role: 'HR_RECRUITER' as const, status: 'Active' as const },
+      { uid: 'uid-jigyasa', name: 'Jigyasha', email: 'gjigyasa11@gmail.com', role: 'HR_RECRUITER' as const, status: 'Active' as const },
+      { uid: 'uid-ayushi', name: 'Ayushi Thapa', email: 'ayushithapa58@gmail.com', role: 'HR_RECRUITER' as const, status: 'Active' as const }
+    ];
+
+    it('resolves Anshu, Ayushi Thapa, and Jigyasha to their exact emails and returns null for unknown HR', () => {
+      assert.deepStrictEqual(resolveRecruiterByNameOrEmail('Ayushi Thapa', hrs, rbacUsers), {
+        hrName: 'Ayushi Thapa',
+        hrEmail: 'ayushithapa58@gmail.com',
+        uid: 'uid-ayushi'
+      });
+      assert.deepStrictEqual(resolveRecruiterByNameOrEmail('Anshu', hrs, rbacUsers), {
+        hrName: 'Anshu',
+        hrEmail: 'hr@novapulse.co.in',
+        uid: 'uid-anshu'
+      });
+      assert.deepStrictEqual(resolveRecruiterByNameOrEmail('Jigyasha', hrs, rbacUsers), {
+        hrName: 'Jigyasha',
+        hrEmail: 'gjigyasa11@gmail.com',
+        uid: 'uid-jigyasa'
+      });
+      assert.strictEqual(resolveRecruiterByNameOrEmail('Unknown Recruiter', hrs, rbacUsers), null);
+      assert.strictEqual(resolveRecruiterByNameOrEmail('', hrs, rbacUsers), null);
+    });
+
+    it('computes Sourced = 5 on leaderboard for Ayushi Thapa after reassigning 5 candidates', () => {
+      const assignable = getAssignableRecruiters(hrs, rbacUsers);
+      assert.strictEqual(assignable.length, 3);
+
+      const candidates = ['NP-CAN-001163', 'NP-CAN-001164', 'NP-CAN-001165', 'NP-CAN-001166', 'NP-CAN-001167'].map(
+        (id) =>
+          ({
+            'Candidate ID': id,
+            'Assigned HR': 'Ayushi Thapa',
+            'HR Email': 'ayushithapa58@gmail.com',
+            'Record Status': 'Active'
+          }) as Candidate
+      );
+
+      const cards = computeRecruiterScorecards(
+        assignable.map((r) => r.hrName),
+        candidates,
+        [],
+        []
+      );
+      const ayushiCard = cards.find((c) => c.hrName === 'Ayushi Thapa');
+      assert.strictEqual(ayushiCard?.sourced, 5);
     });
   });
 });

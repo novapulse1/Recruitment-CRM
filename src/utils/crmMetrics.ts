@@ -804,6 +804,99 @@ export function getActiveRecruiterNames(
   return Array.from(all).sort((a, b) => a.localeCompare(b));
 }
 
+export interface ResolvedRecruiter {
+  hrName: string;
+  hrEmail: string;
+  uid?: string;
+}
+
+/**
+ * Returns active recruiters (from RBAC users + HR Registry) that have both a name and valid email,
+ * deduplicated by lowercase email.
+ */
+export function getAssignableRecruiters(
+  hrs: HRRecord[] = [],
+  users: Array<Partial<RBACUser> & { uid?: string; name?: string; email?: string; role?: string }> = []
+): ResolvedRecruiter[] {
+  const byEmail = new Map<string, ResolvedRecruiter>();
+
+  const register = (rawName?: string, rawEmail?: string, isActive: boolean = true, uid?: string) => {
+    if (!isActive) return;
+    const email = String(rawEmail || '').trim().toLowerCase();
+    const cleaned = normalizePersonName(String(rawName || '').replace(/\s*\(Recruiter\)\s*/i, '').trim());
+    if (!email || !cleaned) return;
+    const existing = byEmail.get(email);
+    if (!existing) {
+      byEmail.set(email, { hrName: cleaned, hrEmail: email, ...(uid ? { uid } : {}) });
+    } else if (!existing.uid && uid) {
+      byEmail.set(email, { ...existing, uid });
+    }
+  };
+
+  // Prefer RBAC users list first so UID + active RBAC status take priority
+  (users || []).forEach((u) => {
+    if (!u) return;
+    const isRecruiter = u.role === 'HR_RECRUITER' || u.role === 'HR';
+    const active = String(u.status || 'Active').toLowerCase() === 'active';
+    if (isRecruiter) {
+      register(u.name, u.email, active, u.uid);
+    }
+  });
+
+  // Merge HR Registry entries so newly added/active HRs always resolve too
+  deduplicateHRRecords(hrs).forEach((hr) => {
+    const active = String(hr['Active Status'] || 'Active').toLowerCase() === 'active';
+    register(hr['HR Name'], hr['HR Email'], active);
+  });
+
+  return Array.from(byEmail.values()).sort((a, b) => a.hrName.localeCompare(b.hrName));
+}
+
+/**
+ * Resolves a recruiter's canonical name, email, and optional UID from RBAC users and HR Registry.
+ * Returns null if the HR or email cannot be resolved cleanly (no hardcoded fallbacks).
+ */
+export function resolveRecruiterByNameOrEmail(
+  target: string,
+  hrs: HRRecord[] = [],
+  users: Array<Partial<RBACUser> & { uid?: string; name?: string; email?: string; role?: string }> = []
+): ResolvedRecruiter | null {
+  const raw = String(target || '').trim();
+  if (!raw) return null;
+
+  const targetLower = raw.toLowerCase();
+  const targetNormName = normalizePersonName(raw).toLowerCase();
+
+  // Check all active HR recruiters first, then any matching RBAC user or HR record
+  const assignable = getAssignableRecruiters(hrs, users);
+  const exactMatch = assignable.find(
+    (r) =>
+      r.hrEmail === targetLower ||
+      r.hrName.toLowerCase() === targetLower ||
+      r.hrName.toLowerCase() === targetNormName
+  );
+  if (exactMatch) return exactMatch;
+
+  // Fallback across all active users (in case manager/admin assigns to another active user account)
+  for (const u of users || []) {
+    if (!u || String(u.status || 'Active').toLowerCase() === 'inactive') continue;
+    const email = String(u.email || '').trim().toLowerCase();
+    const name = normalizePersonName(String(u.name || '').replace(/\s*\(Recruiter\)\s*/i, '').trim());
+    const userId = String(u.user_id || '').trim().toLowerCase();
+    if (!email || !name) continue;
+    if (
+      email === targetLower ||
+      name.toLowerCase() === targetLower ||
+      name.toLowerCase() === targetNormName ||
+      (userId && userId === targetLower)
+    ) {
+      return { hrName: name, hrEmail: email, ...(u.uid ? { uid: u.uid } : {}) };
+    }
+  }
+
+  return null;
+}
+
 export interface RecruiterScorecard {
   hrName: string;
   sourced: number;

@@ -20,7 +20,7 @@ import {
   IndianRupee,
   RefreshCw
 } from 'lucide-react';
-import type { Candidate, Client, DropdownOption, Opening, User as AuthUser, AuditLogEntry } from '../types';
+import type { Candidate, Client, DropdownOption, HRRecord, Opening, RBACUser, User as AuthUser, AuditLogEntry } from '../types';
 import {
   PIPELINE_STAGES,
   type PipelineStage,
@@ -31,6 +31,7 @@ import {
 } from '../config';
 import { api } from '../services/api';
 import { formatDateTimeIST, formatPhoneLinkTel, normalizeConnectStatus } from '../utils/formatters';
+import { getAssignableRecruiters, resolveRecruiterByNameOrEmail } from '../utils/crmMetrics';
 
 interface CandidateDrawerProps {
   candidateId: string | null;
@@ -39,6 +40,8 @@ interface CandidateDrawerProps {
   dropdowns: Record<string, DropdownOption[]>;
   clients?: Client[];
   openings?: Opening[];
+  hrs?: HRRecord[];
+  users?: RBACUser[];
   onCandidateUpdated: (updated: Candidate) => void;
 }
 
@@ -49,6 +52,8 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   dropdowns = {},
   clients = [],
   openings = [],
+  hrs = [],
+  users = [],
   onCandidateUpdated
 }) => {
   // All hooks MUST be declared at the top level unconditionally (Rules of Hooks)
@@ -186,10 +191,25 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
 
       const next = { ...prev, [field]: sanitizedValue };
 
-      // Auto-transition: Assigning an HR moves stage from Unassigned to Assigned – Not Called
-      if (field === 'Assigned HR' && sanitizedValue) {
-        if (!prev['Pipeline Stage'] || prev['Pipeline Stage'] === 'Unassigned') {
-          next['Pipeline Stage'] = 'Assigned – Not Called';
+      // Auto-transition & sync HR Email when Assigned HR changes
+      if (field === 'Assigned HR') {
+        if (!sanitizedValue) {
+          next['HR Email'] = '';
+          delete next.hrUid;
+        } else {
+          const resolved = resolveRecruiterByNameOrEmail(sanitizedValue, hrs, users);
+          if (resolved) {
+            next['Assigned HR'] = resolved.hrName;
+            next['HR Email'] = resolved.hrEmail;
+            if (resolved.uid) {
+              next.hrUid = resolved.uid;
+            } else {
+              delete next.hrUid;
+            }
+          }
+          if (!prev['Pipeline Stage'] || prev['Pipeline Stage'] === 'Unassigned') {
+            next['Pipeline Stage'] = 'Assigned – Not Called';
+          }
         }
       }
 
@@ -293,12 +313,24 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         }
       }
 
-      // Compute patch diff
+      // Compute patch diff (skip internal/undefined fields)
       const patch: Partial<Candidate> = {};
       for (const k in formData) {
-        if (formData[k] !== candidate[k] && !k.startsWith('_')) {
+        if (formData[k] !== undefined && formData[k] !== candidate[k] && !k.startsWith('_')) {
           patch[k] = formData[k];
         }
+      }
+
+      if (patch['Assigned HR']) {
+        const resolved = resolveRecruiterByNameOrEmail(String(patch['Assigned HR']), hrs, users);
+        if (!resolved || !resolved.hrEmail) {
+          alert(`Cannot save Assigned HR "${patch['Assigned HR']}": recruiter email could not be resolved.`);
+          setSaving(false);
+          return;
+        }
+        patch['Assigned HR'] = resolved.hrName;
+        patch['HR Email'] = resolved.hrEmail;
+        if (resolved.uid) patch.hrUid = resolved.uid;
       }
 
       if (Object.keys(patch).length === 0) {
@@ -961,6 +993,30 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                           value={formData['Client Name'] || ''}
                           onChange={(e) => handleFieldChange('Client Name', e.target.value)}
                           disabled={!isFieldEditable('Client Name')}
+                          className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
+                        />
+                      )}
+                    </div>
+                    <div>
+                      <label className="block text-xs font-medium text-muted-foreground mb-1">Assigned HR</label>
+                      {isFieldEditable('Assigned HR') ? (
+                        <select
+                          value={formData['Assigned HR'] || ''}
+                          onChange={(e) => handleFieldChange('Assigned HR', e.target.value)}
+                          className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none"
+                        >
+                          <option value="">Unassigned</option>
+                          {getAssignableRecruiters(hrs, users).map((rec) => (
+                            <option key={rec.hrEmail} value={rec.hrName}>
+                              {rec.hrName} ({rec.hrEmail})
+                            </option>
+                          ))}
+                        </select>
+                      ) : (
+                        <input
+                          type="text"
+                          value={formData['Assigned HR'] || ''}
+                          disabled
                           className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                         />
                       )}

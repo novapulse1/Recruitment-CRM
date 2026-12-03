@@ -559,13 +559,18 @@ export async function addCandidateToFirestore(candidate: Partial<Candidate>, use
   } as Candidate;
 
   // Atomic non-overwriting write to prevent race-condition duplicates
+  const cleanCandidate: Record<string, any> = {};
+  Object.entries(newCandidate).forEach(([k, v]) => {
+    if (v !== undefined) cleanCandidate[k] = v;
+  });
+
   const candRef = doc(firestore, 'candidates', candidateId);
   await runTransaction(firestore, async (transaction) => {
     const snap = await transaction.get(candRef);
     if (snap.exists()) {
       throw new Error(`Candidate with ID ${candidateId} already exists in Firestore. Duplicate IDs are not permitted.`);
     }
-    transaction.set(candRef, newCandidate);
+    transaction.set(candRef, cleanCandidate);
   });
 
   // Audit Log
@@ -623,18 +628,41 @@ export async function updateCandidateInFirestore(
   }
 
   const nowStr = formatDateTimeIST(new Date());
+  const nextVersion = (Number(existing['Record Version']) || 1) + 1;
 
-  const merged: Candidate = {
-    ...existing,
-    ...normalizedUpdates,
+  // Build partial Firestore patch with ONLY changed fields + metadata (never write undefined values)
+  const rawPatch: Record<string, any> = {};
+  Object.entries(normalizedUpdates).forEach(([k, v]) => {
+    if (v !== undefined && !k.startsWith('_')) {
+      rawPatch[k] = v;
+    }
+  });
+
+  const patchToWrite: Record<string, any> = {
+    ...rawPatch,
     'Candidate ID': candidateId,
     'Last Updated': nowStr,
     'Last Updated By': user.email,
-    'Record Version': (Number(existing['Record Version']) || 1) + 1,
+    'Record Version': nextVersion,
     ...buildCandidateTimestampFields(normalizedUpdates as Record<string, any>, false)
   };
 
-  await setDoc(docRef, merged, { merge: true });
+  Object.keys(patchToWrite).forEach((k) => {
+    if (patchToWrite[k] === undefined) {
+      delete patchToWrite[k];
+    }
+  });
+
+  await updateDoc(docRef, patchToWrite);
+
+  const merged: Candidate = {
+    ...existing,
+    ...rawPatch,
+    'Candidate ID': candidateId,
+    'Last Updated': nowStr,
+    'Last Updated By': user.email,
+    'Record Version': nextVersion
+  };
 
   // Audit Log
   await logAuditEntry({
@@ -1863,6 +1891,7 @@ export async function getRBACOverviewFromFirestore(user: User): Promise<RBACOver
     const mappedTeam = email && teamMapping[email] ? teamMapping[email] : data.teamRecruiterEmails || [];
 
     const candidateUser: RBACUser & { _hasLogin?: boolean; _isUidDoc?: boolean } = {
+      ...(data.uid ? { uid: String(data.uid) } : isUidDoc ? { uid: docSnap.id } : {}),
       user_id: data.user_id || docSnap.id,
       email: data.email || '',
       name: data.name || '',

@@ -632,17 +632,59 @@ class ApiClient {
     };
   }
 
-  async bulkCandidateAction(actionType: 'REASSIGN_HR' | 'CHANGE_CLIENT' | 'ARCHIVE', candidateIds: string[], payload: any = {}) {
-    for (const id of candidateIds) {
-      if (actionType === 'REASSIGN_HR' && payload.hrEmail) {
-        await firestoreService.updateCandidateInFirestore(id, { 'HR Email': payload.hrEmail, 'Assigned HR': payload.hrName }, this.currentUser);
-      } else if (actionType === 'CHANGE_CLIENT' && payload.clientName) {
-        await firestoreService.updateCandidateInFirestore(id, { 'Client Name': payload.clientName }, this.currentUser);
-      } else if (actionType === 'ARCHIVE') {
+  async bulkCandidateAction(
+    actionType: 'REASSIGN_HR' | 'CHANGE_CLIENT' | 'ARCHIVE',
+    candidateIds: string[],
+    payload: {
+      assignedHR?: string;
+      hrName?: string;
+      hrEmail?: string;
+      hrUid?: string;
+      clientName?: string;
+    } = {}
+  ) {
+    if (!candidateIds || candidateIds.length === 0) {
+      return { success: true, count: 0 };
+    }
+
+    if (actionType === 'REASSIGN_HR') {
+      const resolvedHrName = String(payload.assignedHR ?? payload.hrName ?? '').trim();
+      const resolvedHrEmail = String(payload.hrEmail ?? '').trim().toLowerCase();
+      if (!resolvedHrName || !resolvedHrEmail) {
+        throw new Error('Cannot reassign HR: both target recruiter name and email are required.');
+      }
+
+      const hrPatch: Partial<Candidate> = {
+        'Assigned HR': resolvedHrName,
+        'HR Email': resolvedHrEmail,
+        ...(payload.hrUid ? { hrUid: payload.hrUid } : {})
+      };
+
+      for (const id of candidateIds) {
+        await firestoreService.updateCandidateInFirestore(id, hrPatch, this.currentUser);
+      }
+      return { success: true, count: candidateIds.length };
+    }
+
+    if (actionType === 'CHANGE_CLIENT') {
+      const clientName = String(payload.clientName ?? '').trim();
+      if (!clientName) {
+        throw new Error('Cannot change client: target Client Name is required.');
+      }
+      for (const id of candidateIds) {
+        await firestoreService.updateCandidateInFirestore(id, { 'Client Name': clientName }, this.currentUser);
+      }
+      return { success: true, count: candidateIds.length };
+    }
+
+    if (actionType === 'ARCHIVE') {
+      for (const id of candidateIds) {
         await firestoreService.updateCandidateInFirestore(id, { 'Record Status': 'Archived' }, this.currentUser);
       }
+      return { success: true, count: candidateIds.length };
     }
-    return { success: true, count: candidateIds.length };
+
+    throw new Error(`Unsupported bulk action: ${actionType}`);
   }
 
   async getOpenings(filters: Record<string, any> = {}) {

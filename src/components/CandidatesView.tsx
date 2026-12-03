@@ -41,7 +41,7 @@ import {
   matchesMonthFilter,
   normalizeConnectStatus
 } from '../utils/formatters';
-import { getActiveRecruiterNames, isActiveCandidate } from '../utils/crmMetrics';
+import { getActiveRecruiterNames, getAssignableRecruiters, isActiveCandidate, resolveRecruiterByNameOrEmail } from '../utils/crmMetrics';
 import { CsvImportModal } from './CsvImportModal';
 
 const CANDIDATE_CSV_COLUMNS: CSVColumn<Candidate>[] = [
@@ -438,6 +438,11 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
     [hrs, users, nonTestCandidates]
   );
 
+  const assignableRecruiters = useMemo(
+    () => getAssignableRecruiters(hrs, users),
+    [hrs, users]
+  );
+
   const uniqueSubDispositions = useMemo(() => {
     const set = new Set<string>();
     const configSubs = dropdowns?.['Sub-Disposition'] || [];
@@ -677,23 +682,50 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
   const executeBulkAction = async (actionType: 'REASSIGN_HR' | 'CHANGE_CLIENT' | 'ARCHIVE') => {
     if (selectedIds.length === 0) return;
     try {
-      const payload: any = {};
+      const payload: {
+        assignedHR?: string;
+        hrName?: string;
+        hrEmail?: string;
+        hrUid?: string;
+        clientName?: string;
+      } = {};
+
       if (actionType === 'REASSIGN_HR') {
-        if (!bulkTargetHR) return alert('Select target HR');
-        payload.assignedHR = bulkTargetHR;
-        payload.hrEmail = bulkTargetHR === 'Anshu' ? 'hr@novapulse.co.in' : 'gjigyasa11@gmail.com';
+        if (!bulkTargetHR) {
+          alert('Please select a target HR recruiter.');
+          return;
+        }
+        const resolved = resolveRecruiterByNameOrEmail(bulkTargetHR, hrs, users);
+        if (!resolved || !resolved.hrName || !resolved.hrEmail) {
+          alert(
+            `Cannot resolve an active email address for "${bulkTargetHR}". Please verify this recruiter exists in RBAC & Accounts or HR Registry.`
+          );
+          return;
+        }
+        payload.assignedHR = resolved.hrName;
+        payload.hrName = resolved.hrName;
+        payload.hrEmail = resolved.hrEmail;
+        if (resolved.uid) payload.hrUid = resolved.uid;
       } else if (actionType === 'CHANGE_CLIENT') {
-        if (!bulkTargetClient) return alert('Select target client');
+        if (!bulkTargetClient) {
+          alert('Please select a target client.');
+          return;
+        }
         payload.clientName = bulkTargetClient;
       }
 
       await api.bulkCandidateAction(actionType, selectedIds, payload);
-      alert(`Bulk action "${actionType}" completed on ${selectedIds.length} candidate(s).`);
+      alert(
+        actionType === 'REASSIGN_HR'
+          ? `Successfully reassigned ${selectedIds.length} candidate(s) to ${payload.hrName} (${payload.hrEmail}).`
+          : `Bulk action "${actionType}" completed on ${selectedIds.length} candidate(s).`
+      );
       setSelectedIds([]);
+      setBulkTargetHR('');
       setBulkActionOpen(false);
-      onRefresh();
+      await onRefresh();
     } catch (e: any) {
-      alert('Bulk action error: ' + e.message);
+      alert('Bulk action error: ' + (e?.message || 'Unknown error'));
     }
   };
 
@@ -1116,9 +1148,9 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
               className="px-2 py-1 rounded border border-border bg-background text-xs"
             >
               <option value="">Reassign HR...</option>
-              {uniqueHRs.map((hr) => (
-                <option key={hr} value={hr}>
-                  {hr}
+              {assignableRecruiters.map((hr) => (
+                <option key={hr.hrEmail} value={hr.hrName}>
+                  {hr.hrName}
                 </option>
               ))}
             </select>
