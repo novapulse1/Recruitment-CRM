@@ -40,7 +40,12 @@ import {
   parseCandidateIdNumber,
   isSoftDeletedRecord
 } from '../utils/formatters';
-import { computeDashboardMetricsFromCollections, deduplicateHRRecords } from '../utils/crmMetrics';
+import {
+  buildRecruiterRBACProfile,
+  computeDashboardMetricsFromCollections,
+  deduplicateHRRecords,
+  planMissingRBACAccountsFromHRs
+} from '../utils/crmMetrics';
 import { chunkArray } from '../utils/csvImportEngine';
 import type {
   Candidate,
@@ -1154,7 +1159,132 @@ export async function getHRsFromFirestore(candidates?: Candidate[]): Promise<HRR
   return deduplicateHRRecords(hrs, candidates);
 }
 
-export async function addHRToFirestore(hr: Partial<HRRecord>, _user: User): Promise<HRRecord> {
+/**
+ * Creates an HR_RECRUITER account in `users` if no user document exists yet for that email.
+ * Strictly non-destructive: existing user accounts are never modified.
+ */
+export async function ensureRecruiterRBACAccountInFirestore(params: {
+  hrId?: string;
+  name?: string;
+  email: string;
+  activeStatus?: string;
+  createdByEmail: string;
+}): Promise<{ created: boolean; email: string }> {
+  const firestore = requireDb();
+  const profile = buildRecruiterRBACProfile({
+    hrId: params.hrId,
+    name: params.name,
+    email: params.email,
+    activeStatus: params.activeStatus
+  });
+  if (!profile) {
+    return { created: false, email: '' };
+  }
+
+  const emailDocRef = doc(firestore, 'users', profile.email);
+  const [emailDocSnap, querySnap] = await Promise.all([
+    getDoc(emailDocRef),
+    getDocs(query(collection(firestore, 'users'), where('email', '==', profile.email), limit(1)))
+  ]);
+
+  if (emailDocSnap.exists() || !querySnap.empty) {
+    return { created: false, email: profile.email };
+  }
+
+  await setDoc(emailDocRef, {
+    ...profile,
+    createdBy: params.createdByEmail || 'system',
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp()
+  });
+
+  await logAuditEntry({
+    'Candidate ID': 'RBAC',
+    'Candidate Name': `${profile.name} (${profile.email})`,
+    'Previous Value': 'None',
+    'New Value': `HR_RECRUITER | Active | Self Pipeline (${profile.email}) | Must Change Password`,
+    Action: 'RBAC_ACCOUNT_CREATED',
+    'Updated By': params.createdByEmail || 'system',
+    'HR Name': profile.name,
+    'Source Spreadsheet': 'USERS',
+    'Action Type': 'SECURITY'
+  });
+
+  return { created: true, email: profile.email };
+}
+
+/**
+ * One-time / on-demand backfill creating missing `users` RBAC accounts for HR Registry entries.
+ * Existing accounts are never touched.
+ */
+export async function syncMissingHRsToRBACFromFirestore(user: User): Promise<{
+  createdCount: number;
+  skippedCount: number;
+  createdEmails: string[];
+}> {
+  const firestore = requireDb();
+  const [hrSnap, userSnap] = await Promise.all([
+    getDocs(collection(firestore, 'hrs')),
+    getDocs(collection(firestore, 'users'))
+  ]);
+
+  const hrs: HRRecord[] = hrSnap.docs.map((d) => {
+    const data = d.data() as HRRecord;
+    return {
+      ...data,
+      'HR ID': data['HR ID'] || (data as any).hrId || d.id,
+      'HR Name': data['HR Name'] || (data as any).name || '',
+      'HR Email': String(data['HR Email'] || (data as any).email || '').trim().toLowerCase(),
+      'Active Status': data['Active Status'] || (data as any).status || 'Active'
+    };
+  });
+
+  const existingUsers = userSnap.docs.map((d) => ({
+    email: String(d.data()?.email || d.id || '').trim().toLowerCase()
+  }));
+
+  const { toCreate, skippedExistingCount } = planMissingRBACAccountsFromHRs(hrs, existingUsers);
+  if (toCreate.length === 0) {
+    return { createdCount: 0, skippedCount: skippedExistingCount, createdEmails: [] };
+  }
+
+  for (const chunk of chunkArray(toCreate, 450)) {
+    const batch = writeBatch(firestore);
+    for (const profile of chunk) {
+      batch.set(doc(firestore, 'users', profile.email), {
+        ...profile,
+        createdBy: user.email || 'system',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp()
+      });
+    }
+    await batch.commit();
+  }
+
+  const createdEmails = toCreate.map((u) => u.email);
+  await logAuditEntry({
+    'Candidate ID': 'RBAC_SYNC',
+    'Candidate Name': `Synced ${createdEmails.length} HR(s) to RBAC`,
+    'Previous Value': 'Missing RBAC accounts',
+    'New Value': createdEmails.join(', '),
+    Action: 'SYNC_HRS_TO_RBAC',
+    'Updated By': user.email,
+    'HR Name': user.name || user.email,
+    'Source Spreadsheet': 'USERS',
+    'Action Type': 'SECURITY'
+  });
+
+  return {
+    createdCount: toCreate.length,
+    skippedCount: skippedExistingCount,
+    createdEmails
+  };
+}
+
+export async function addHRToFirestore(
+  hr: Partial<HRRecord>,
+  user: User
+): Promise<HRRecord & { _rbacCreated?: boolean }> {
   const firestore = requireDb();
   const rawEmail = String((hr as any).email || hr['HR Email'] || '').trim().toLowerCase();
   const rawName = normalizePersonName(String((hr as any).name || hr['HR Name'] || ''));
@@ -1185,7 +1315,14 @@ export async function addHRToFirestore(hr: Partial<HRRecord>, _user: User): Prom
     };
     // Always write using canonical HR ID doc key
     await setDoc(doc(firestore, 'hrs', canonicalHrId), merged, { merge: true });
-    return merged;
+    const rbacRes = await ensureRecruiterRBACAccountInFirestore({
+      hrId: canonicalHrId,
+      name: merged['HR Name'],
+      email: merged['HR Email'],
+      activeStatus: merged['Active Status'],
+      createdByEmail: user.email
+    });
+    return { ...merged, _rbacCreated: rbacRes.created };
   }
 
   let maxNum = 0;
@@ -1217,7 +1354,15 @@ export async function addHRToFirestore(hr: Partial<HRRecord>, _user: User): Prom
   };
 
   await setDoc(doc(firestore, 'hrs', hrId), newHR);
-  return newHR;
+  const rbacRes = await ensureRecruiterRBACAccountInFirestore({
+    hrId,
+    name: rawName,
+    email: rawEmail,
+    activeStatus: newHR['Active Status'],
+    createdByEmail: user.email
+  });
+
+  return { ...newHR, _rbacCreated: rbacRes.created };
 }
 
 export async function updateHRInFirestore(hrId: string, updates: Partial<HRRecord> & { status?: string }, user: User): Promise<HRRecord> {

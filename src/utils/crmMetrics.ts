@@ -1351,3 +1351,92 @@ export function computeDashboardMetricsFromCollections(
     activeGuarantees: billing.activeGuarantees
   };
 }
+
+export interface NewRecruiterRBACProfile {
+  user_id: string;
+  email: string;
+  name: string;
+  role: 'HR_RECRUITER';
+  status: 'Active' | 'Inactive';
+  dataScope: string;
+  must_change_password: boolean;
+  failed_attempts: number;
+  locked_until: string;
+  last_login: string;
+  hrId: string;
+}
+
+/**
+ * Builds the canonical Firestore `users` payload for an HR Recruiter account.
+ */
+export function buildRecruiterRBACProfile(params: {
+  hrId?: string;
+  name?: string;
+  email: string;
+  activeStatus?: string;
+}): NewRecruiterRBACProfile | null {
+  const cleanEmail = String(params.email || '').trim().toLowerCase();
+  if (!cleanEmail) return null;
+
+  const hrId = String(params.hrId || '').trim().toUpperCase();
+  const cleanName = String(params.name || '').trim() || cleanEmail.split('@')[0];
+  const status: 'Active' | 'Inactive' =
+    String(params.activeStatus || '').trim().toLowerCase() === 'inactive' ? 'Inactive' : 'Active';
+
+  return {
+    user_id: hrId || cleanEmail.split('@')[0],
+    email: cleanEmail,
+    name: cleanName,
+    role: 'HR_RECRUITER',
+    status,
+    dataScope: `Self Pipeline (${cleanEmail})`,
+    must_change_password: true,
+    failed_attempts: 0,
+    locked_until: '',
+    last_login: '',
+    hrId
+  };
+}
+
+/**
+ * Computes HR Registry entries that do not yet have a corresponding account in `users` (by lowercase email).
+ * Never returns profiles for emails that already exist in `existingUsers`.
+ */
+export function planMissingRBACAccountsFromHRs(
+  hrs: HRRecord[],
+  existingUsers: Array<{ email?: string }>
+): { toCreate: NewRecruiterRBACProfile[]; skippedExistingCount: number } {
+  const existingEmails = new Set(
+    (existingUsers || [])
+      .map((u) => String(u?.email || '').trim().toLowerCase())
+      .filter(Boolean)
+  );
+
+  const seenNew = new Set<string>();
+  const toCreate: NewRecruiterRBACProfile[] = [];
+  let skippedExistingCount = 0;
+
+  for (const hr of hrs || []) {
+    const email = String(hr?.['HR Email'] || (hr as any)?.email || '').trim().toLowerCase();
+    if (!email) continue;
+
+    if (existingEmails.has(email) || seenNew.has(email)) {
+      skippedExistingCount++;
+      continue;
+    }
+
+    const profile = buildRecruiterRBACProfile({
+      hrId: String(hr?.['HR ID'] || (hr as any)?.hrId || ''),
+      name: String(hr?.['HR Name'] || (hr as any)?.name || ''),
+      email,
+      activeStatus: String(hr?.['Active Status'] || (hr as any)?.status || 'Active')
+    });
+
+    if (profile) {
+      seenNew.add(email);
+      toCreate.push(profile);
+    }
+  }
+
+  return { toCreate, skippedExistingCount };
+}

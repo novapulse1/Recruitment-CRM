@@ -77,3 +77,13 @@ This release hardens **NovaPulse CRM** (`novapulse-crm`, `asia-south1`) across C
   - Scoped `onSnapshot` listeners strictly to pending leads (`subscribeToPendingLeadsCount`) and `config/health` (`subscribeToHealthConfig`).
   - Added 5-minute TTL caching for `dropdowns` and `config/team_mappings`.
   - Removed hardcoded recruiter email arrays from `CandidatesView`.
+
+---
+
+## 8. HR Registry -> RBAC Account Sync
+- **Files:** `frontend/src/utils/crmMetrics.ts`, `frontend/src/services/firestoreService.ts`, `frontend/src/services/api.ts`, `frontend/src/components/AdminSettingsView.tsx`, `scripts/sync-hrs-to-rbac.cjs`
+- **Changes:**
+  - Added `ensureRecruiterRBACAccountInFirestore()` inside `addHRToFirestore()` so registering a recruiter via **Register HR** also creates their Firestore `users` account (`role: 'HR_RECRUITER'`, `status: 'Active'`, `must_change_password: true`, `dataScope: 'Self Pipeline (<email>)'`) if none exists yet.
+  - Existing accounts in `users` are never modified or overwritten.
+  - Added a **Sync to RBAC** button (with missing-account badge indicators) in **Admin & System → HR Registry** plus standalone dry-run-default script `scripts/sync-hrs-to-rbac.cjs` to backfill missing accounts for existing HR Registry entries such as `NP-HR-003`.
+- **Verification:** `frontend/src/tests/crmMetrics.test.ts` (`npm test`) and `node scripts/sync-hrs-to-rbac.cjs`.

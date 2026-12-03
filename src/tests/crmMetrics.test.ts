@@ -10,7 +10,9 @@ import {
   computeInterviewHealth,
   computeDashboardAnalytics,
   detectDataIntegrityIssues,
-  normalizeRoleWithSynonyms
+  normalizeRoleWithSynonyms,
+  buildRecruiterRBACProfile,
+  planMissingRBACAccountsFromHRs
 } from '../utils/crmMetrics.ts';
 import {
   calcRate,
@@ -402,6 +404,53 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       assert.strictEqual(report.orphanInterviews.length, 1);
       assert.strictEqual(report.orphanJoinings.length, 1);
       assert.strictEqual(report.totalOrphans, 2);
+    });
+  });
+
+  describe('HR Registry -> RBAC Account Sync', () => {
+    it('builds HR_RECRUITER profile with Active, Must Change Password, and Self Pipeline scope', () => {
+      const profile = buildRecruiterRBACProfile({
+        hrId: 'NP-HR-003',
+        name: 'Ayushi Thapa',
+        email: 'AyushiThapa58@gmail.com ',
+        activeStatus: 'Active'
+      });
+
+      assert.deepStrictEqual(profile, {
+        user_id: 'NP-HR-003',
+        email: 'ayushithapa58@gmail.com',
+        name: 'Ayushi Thapa',
+        role: 'HR_RECRUITER',
+        status: 'Active',
+        dataScope: 'Self Pipeline (ayushithapa58@gmail.com)',
+        must_change_password: true,
+        failed_attempts: 0,
+        locked_until: '',
+        last_login: '',
+        hrId: 'NP-HR-003'
+      });
+    });
+
+    it('creates accounts only for missing HRs like Ayushi and never modifies existing accounts', () => {
+      const hrs = [
+        { 'HR ID': 'NP-HR-001', 'HR Name': 'Anshu', 'HR Email': 'hr@novapulse.co.in', 'Active Status': 'Active' },
+        { 'HR ID': 'NP-HR-002', 'HR Name': 'Jigyasha', 'HR Email': 'gjigyasa11@gmail.com', 'Active Status': 'Active' },
+        { 'HR ID': 'NP-HR-003', 'HR Name': 'Ayushi Thapa', 'HR Email': 'ayushithapa58@gmail.com', 'Active Status': 'Active' }
+      ] as HRRecord[];
+
+      const existingUsers = [
+        { email: 'HR@novapulse.co.in' },
+        { email: 'gjigyasa11@gmail.com' },
+        { email: 'novapulse739@gmail.com' }
+      ];
+
+      const plan = planMissingRBACAccountsFromHRs(hrs, existingUsers);
+      assert.strictEqual(plan.skippedExistingCount, 2);
+      assert.strictEqual(plan.toCreate.length, 1);
+      assert.strictEqual(plan.toCreate[0].email, 'ayushithapa58@gmail.com');
+      assert.strictEqual(plan.toCreate[0].role, 'HR_RECRUITER');
+      assert.strictEqual(plan.toCreate[0].must_change_password, true);
+      assert.strictEqual(plan.toCreate[0].dataScope, 'Self Pipeline (ayushithapa58@gmail.com)');
     });
   });
 });

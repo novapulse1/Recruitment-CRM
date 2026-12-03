@@ -33,6 +33,8 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
 }) => {
   const [activeSection, setActiveSection] = useState<'hrs' | 'dropdowns' | 'logs' | 'connection'>('hrs');
   const [hrs, setHrs] = useState<HRRecord[]>([]);
+  const [rbacEmails, setRbacEmails] = useState<Set<string>>(new Set());
+  const [syncingRBAC, setSyncingRBAC] = useState(false);
   const [dropdowns, setDropdowns] = useState<DropdownOption[]>([]);
   const [logs, setLogs] = useState<any[]>([]);
   const [logsCursor, setLogsCursor] = useState<any>(null);
@@ -64,9 +66,21 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     setLoading(true);
     try {
       if (activeSection === 'hrs') {
-        const res = await api.getHRs();
+        const [res, rbacRes] = await Promise.all([
+          api.getHRs(candidates),
+          api.getRBAC().catch(() => null)
+        ]);
         const rawHrs = (res.hrs && res.hrs.length > 0 ? res.hrs : initialHrs) || [];
         setHrs(deduplicateHRRecords(rawHrs, candidates));
+        if (rbacRes?.users) {
+          setRbacEmails(
+            new Set(
+              rbacRes.users
+                .map((u) => String(u.email || '').trim().toLowerCase())
+                .filter(Boolean)
+            )
+          );
+        }
       } else if (activeSection === 'dropdowns') {
         const res = await api.getDropdowns();
         const grouped = res.dropdowns || {};
@@ -165,14 +179,38 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
     e.preventDefault();
     if (!newHRName || !newHREmail) return;
     try {
-      await api.addHR({ hrName: newHRName, hrEmail: newHREmail });
-      alert(`HR ${newHRName} registered successfully.`);
+      const res = await api.addHR({ hrName: newHRName, hrEmail: newHREmail });
+      alert(
+        res.rbacAccountCreated
+          ? `HR ${newHRName} registered and RBAC user account created (HR Recruiter • Active • Must Change Password • Self Pipeline).`
+          : `HR ${newHRName} saved in HR Registry (existing RBAC account preserved).`
+      );
       setIsAddHROpen(false);
       setNewHRName('');
       setNewHREmail('');
-      loadSectionData();
+      await Promise.all([loadSectionData(), onRefresh()]);
     } catch (e: any) {
       alert('Error adding HR: ' + e.message);
+    }
+  };
+
+  const handleSyncHRsToRBAC = async () => {
+    if (syncingRBAC) return;
+    setSyncingRBAC(true);
+    try {
+      const res = await api.syncHRsToRBAC();
+      await Promise.all([loadSectionData(), onRefresh()]);
+      if (res.createdCount === 0) {
+        alert(`All HR Registry recruiters already have RBAC accounts (${res.skippedCount} existing preserved).`);
+      } else {
+        alert(
+          `Created ${res.createdCount} missing RBAC account(s) (HR Recruiter • Active • Must Change Password • Self Pipeline):\n${res.createdEmails.join('\n')}\n\n${res.skippedCount} existing account(s) untouched.`
+        );
+      }
+    } catch (e: any) {
+      alert('Error syncing HRs to RBAC: ' + (e?.message || 'Unknown error'));
+    } finally {
+      setSyncingRBAC(false);
     }
   };
 
@@ -248,16 +286,42 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       </div>
 
       {/* HR REGISTRY SECTION */}
-      {activeSection === 'hrs' && (
+      {activeSection === 'hrs' && (() => {
+        const missingRbacCount = hrs.filter((hr) => {
+          const email = String(hr['HR Email'] || '').trim().toLowerCase();
+          return Boolean(email) && rbacEmails.size > 0 && !rbacEmails.has(email);
+        }).length;
+
+        return (
         <div className="space-y-4">
-          <div className="flex items-center justify-between">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-sm font-bold text-foreground">Registered Recruiter Accounts (HR REGISTRY)</h2>
-            <button
-              onClick={() => setIsAddHROpen(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90"
-            >
-              <Plus className="h-3.5 w-3.5" /> Register HR
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleSyncHRsToRBAC}
+                disabled={syncingRBAC}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-xs font-semibold transition-colors disabled:opacity-50 ${
+                  missingRbacCount > 0
+                    ? 'border-amber-400 bg-amber-50 text-amber-800 hover:bg-amber-100 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-700'
+                    : 'border-border bg-card text-foreground hover:bg-muted'
+                }`}
+                title="Create missing RBAC accounts (HR Recruiter, Active, Must Change Password, Self Pipeline) for existing recruiters without altering existing accounts"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${syncingRBAC ? 'animate-spin' : ''}`} />
+                {syncingRBAC
+                  ? 'Syncing...'
+                  : missingRbacCount > 0
+                  ? `Sync to RBAC (${missingRbacCount} missing)`
+                  : 'Sync to RBAC'}
+              </button>
+              <button
+                onClick={() => setIsAddHROpen(true)}
+                className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90"
+              >
+                <Plus className="h-3.5 w-3.5" /> Register HR
+              </button>
+            </div>
           </div>
 
           <div className="rounded-xl border border-border bg-card shadow-sm overflow-x-auto">
@@ -299,7 +363,16 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                       </span>
                     </td>
                     <td className="p-3 font-bold text-foreground whitespace-nowrap">{hr['Assigned Candidate Count']}</td>
-                    <td className="p-3 text-muted-foreground whitespace-nowrap">{hr['Sync Mode'] || 'EDIT TRIGGER'}</td>
+                    <td className="p-3 text-muted-foreground whitespace-nowrap">
+                      <div className="flex items-center gap-1.5">
+                        <span>{hr['Sync Mode'] || 'EDIT TRIGGER'}</span>
+                        {rbacEmails.size > 0 && !rbacEmails.has(String(hr['HR Email'] || '').trim().toLowerCase()) && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 text-[10px] font-semibold">
+                            Missing RBAC
+                          </span>
+                        )}
+                      </div>
+                    </td>
                     <td className="p-3 text-muted-foreground text-[11px] whitespace-nowrap">
                       {formatDateTimeIST(hr['Registration Date'])}
                     </td>
@@ -322,7 +395,8 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             </table>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       {/* DROPDOWNS SECTION */}
       {activeSection === 'dropdowns' && (

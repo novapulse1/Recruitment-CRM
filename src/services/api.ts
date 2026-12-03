@@ -755,7 +755,15 @@ class ApiClient {
       },
       this.currentUser
     );
-    return { success: true, hr: created };
+    return {
+      success: true,
+      hr: created,
+      rbacAccountCreated: Boolean(created._rbacCreated)
+    };
+  }
+
+  async syncHRsToRBAC() {
+    return firestoreService.syncMissingHRsToRBACFromFirestore(this.currentUser);
   }
 
   async toggleHRStatus(hrId: string, status: 'Active' | 'Inactive') {
