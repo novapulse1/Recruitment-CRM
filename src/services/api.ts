@@ -51,6 +51,8 @@ class ApiClient {
 
   private initAuthObserver() {
     if (!isFirebaseConfigured() || !auth || !db) {
+      this.initialAuthChecked = true;
+      this.notifyAuthListeners();
       return;
     }
 
@@ -136,6 +138,10 @@ class ApiClient {
         console.error('Error in auth listener:', e);
       }
     }
+  }
+
+  isAuthChecked(): boolean {
+    return this.initialAuthChecked;
   }
 
   getCurrentUser(): User {

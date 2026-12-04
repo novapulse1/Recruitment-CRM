@@ -16,7 +16,8 @@ import {
   ArrowUp,
   ArrowDown,
   X,
-  Edit3
+  Edit3,
+  MoreHorizontal
 } from 'lucide-react';
 import type { Candidate, InterviewItem, Opening, User as AuthUser } from '../types';
 import {
@@ -31,6 +32,7 @@ import {
 import { buildNormalizedInterviews, type NormalizedInterview } from '../utils/crmMetrics';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
 import { api } from '../services/api';
+import { DateInputIN } from './DateInputIN';
 
 const INTERVIEWS_VIEW_STORAGE_KEY = 'novapulse_interviews_view_mode';
 
@@ -147,6 +149,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
   const [statusNote, setStatusNote] = useState('');
 
   const [actionSaving, setActionSaving] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
   const lastCallLogRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
@@ -458,10 +461,10 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
   return (
     <div className="space-y-4">
       {/* Top Header */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-foreground flex items-center gap-2">
-            <CalendarIcon className="h-5 w-5 text-primary" />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl font-bold text-foreground flex items-center gap-2 whitespace-nowrap">
+            <CalendarIcon className="h-5 w-5 text-primary shrink-0" />
             Interview Schedule &amp; Pipeline
           </h1>
           <p className="text-xs text-muted-foreground">
@@ -471,12 +474,12 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
 
         <div className="flex items-center gap-2 flex-wrap">
           {/* Time Bucket Tabs */}
-          <div className="flex items-center gap-1 bg-muted/40 p-1 rounded-xl border border-border flex-wrap">
+          <div className="flex items-center gap-1 bg-muted/40 p-1 rounded-xl border border-border overflow-x-auto max-w-full">
             {(['All', 'Today', 'Tomorrow', 'This Week', 'Overdue'] as const).map((b) => (
               <button
                 key={b}
                 onClick={() => setActiveBucket(b)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition-colors ${
+                className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap transition-colors ${
                   activeBucket === b
                     ? 'bg-card text-foreground shadow-sm'
                     : 'text-muted-foreground hover:text-foreground'
@@ -499,7 +502,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
           </div>
 
           {/* View Toggle: Cards | Grid */}
-          <div className="flex items-center rounded-lg border border-border p-0.5 bg-muted/40">
+          <div className="flex items-center rounded-lg border border-border p-0.5 bg-muted/40 shrink-0">
             <button
               type="button"
               onClick={() => handleViewModeChange('cards')}
@@ -526,14 +529,41 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
 
           {/* Export Interviews Button (Admin only) */}
           {isAdmin && (
-            <button
-              onClick={handleExportInterviews}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border hover:bg-muted text-xs font-medium text-foreground transition-colors"
-              title="Export Interviews to CSV"
-            >
-              <Download className="h-3.5 w-3.5" />
-              <span>Export CSV</span>
-            </button>
+            <>
+              <button
+                onClick={handleExportInterviews}
+                className="hidden min-[1100px]:flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border hover:bg-muted text-xs font-medium text-foreground transition-colors whitespace-nowrap"
+                title="Export Interviews to CSV"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Export CSV</span>
+              </button>
+              <div className="relative min-[1100px]:hidden">
+                <button
+                  type="button"
+                  onClick={() => setMoreMenuOpen((v) => !v)}
+                  aria-label="More interview actions"
+                  title="More actions"
+                  className="p-2 rounded-lg border border-border hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
+                >
+                  <MoreHorizontal className="h-4 w-4" />
+                </button>
+                {moreMenuOpen && (
+                  <div className="absolute right-0 mt-2 w-44 rounded-xl border border-border bg-card p-1.5 shadow-xl z-30 text-xs">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        handleExportInterviews();
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-muted flex items-center gap-2 text-foreground"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Export CSV
+                    </button>
+                  </div>
+                )}
+              </div>
+            </>
           )}
         </div>
       </div>
@@ -662,72 +692,70 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
       {/* GRID VIEW (Compact Table) */}
       {viewMode === 'grid' && (
         <div className="rounded-xl border border-border bg-card shadow-sm overflow-hidden">
-          <div className="overflow-x-auto max-h-[68vh] overflow-y-auto">
-            <table className="w-full text-left border-collapse text-xs">
-              <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur-xs border-b border-border font-semibold text-muted-foreground uppercase text-[10px] tracking-wider shadow-2xs">
-                <tr>
-                  <th
-                    onClick={() => handleSort('candidateId')}
-                    className="p-3 sticky left-0 z-20 bg-muted/95 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
-                  >
-                    Candidate ID {renderSortIcon('candidateId')}
-                  </th>
-                  <th
-                    onClick={() => handleSort('candidateName')}
-                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
-                  >
-                    Candidate Name {renderSortIcon('candidateName')}
-                  </th>
-                  <th
-                    onClick={() => handleSort('designation')}
-                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
-                  >
-                    Role {renderSortIcon('designation')}
-                  </th>
-                  <th
-                    onClick={() => handleSort('clientName')}
-                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
-                  >
-                    Client {renderSortIcon('clientName')}
-                  </th>
-                  <th
-                    onClick={() => handleSort('interviewDate')}
-                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
-                  >
-                    Interview Date {renderSortIcon('interviewDate')}
-                  </th>
-                  <th className="p-3 whitespace-nowrap">Phone</th>
-                  <th
-                    onClick={() => handleSort('assignedHR')}
-                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
-                  >
-                    Recruiter {renderSortIcon('assignedHR')}
-                  </th>
-                  <th
-                    onClick={() => handleSort('interviewStatus')}
-                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
-                  >
-                    Interview Status {renderSortIcon('interviewStatus')}
-                  </th>
-                  <th
-                    onClick={() => handleSort('attempts')}
-                    className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
-                  >
-                    Reschedule Attempts {renderSortIcon('attempts')}
-                  </th>
-                  <th className="p-3 whitespace-nowrap">Overdue</th>
-                  <th className="p-3 whitespace-nowrap text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-border">
-                {paginatedRows.length === 0 ? (
+          {paginatedRows.length === 0 ? (
+            <div className="py-12 px-4 text-center text-muted-foreground text-xs">
+              No interviews found matching the active filters.
+            </div>
+          ) : (
+            <div className="overflow-x-auto max-h-[68vh] overflow-y-auto">
+              <table className="w-full text-left border-collapse text-xs">
+                <thead className="sticky top-0 z-10 bg-muted/95 backdrop-blur-xs border-b border-border font-semibold text-muted-foreground uppercase text-[10px] tracking-wider shadow-2xs">
                   <tr>
-                    <td colSpan={11} className="py-12 text-center text-muted-foreground">
-                      No interviews found matching the active filters.
-                    </td>
+                    <th
+                      onClick={() => handleSort('candidateId')}
+                      className="p-3 sticky left-0 z-20 bg-muted/95 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                    >
+                      Candidate ID {renderSortIcon('candidateId')}
+                    </th>
+                    <th
+                      onClick={() => handleSort('candidateName')}
+                      className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                    >
+                      Candidate Name {renderSortIcon('candidateName')}
+                    </th>
+                    <th
+                      onClick={() => handleSort('designation')}
+                      className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                    >
+                      Role {renderSortIcon('designation')}
+                    </th>
+                    <th
+                      onClick={() => handleSort('clientName')}
+                      className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                    >
+                      Client {renderSortIcon('clientName')}
+                    </th>
+                    <th
+                      onClick={() => handleSort('interviewDate')}
+                      className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                    >
+                      Interview Date {renderSortIcon('interviewDate')}
+                    </th>
+                    <th className="p-3 whitespace-nowrap">Phone</th>
+                    <th
+                      onClick={() => handleSort('assignedHR')}
+                      className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                    >
+                      Recruiter {renderSortIcon('assignedHR')}
+                    </th>
+                    <th
+                      onClick={() => handleSort('interviewStatus')}
+                      className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                    >
+                      Interview Status {renderSortIcon('interviewStatus')}
+                    </th>
+                    <th
+                      onClick={() => handleSort('attempts')}
+                      className="p-3 whitespace-nowrap cursor-pointer hover:text-foreground select-none"
+                    >
+                      Reschedule Attempts {renderSortIcon('attempts')}
+                    </th>
+                    <th className="p-3 whitespace-nowrap">Overdue</th>
+                    <th className="p-3 whitespace-nowrap text-right">Actions</th>
                   </tr>
-                ) : (
-                  paginatedRows.map((item) => {
+                </thead>
+                <tbody className="divide-y divide-border">
+                  {paginatedRows.map((item) => {
                     const isOverdue = Boolean(item.isOverdue);
                     const attempts = getInterviewAttempts(item);
                     const hasHighReschedule = attempts >= 2 || (item.rescheduleCount || 0) >= 2;
@@ -894,11 +922,11 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                         </td>
                       </tr>
                     );
-                  })
-                )}
-              </tbody>
-            </table>
-          </div>
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
 
           {/* Pagination Controls */}
           {totalItems > 0 && (
@@ -989,15 +1017,14 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
             <form onSubmit={handleSaveReschedule} className="space-y-3">
               <div>
                 <label htmlFor="reschedule-date-input" className="block text-xs font-semibold text-foreground mb-1">
-                  New Interview Date *
+                  New Interview Date * (dd/mm/yyyy)
                 </label>
-                <input
+                <DateInputIN
                   id="reschedule-date-input"
-                  type="date"
                   required
                   value={rescheduleDate}
-                  onChange={(e) => setRescheduleDate(e.target.value)}
-                  className="w-full px-3 py-2 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
+                  onChange={(iso) => setRescheduleDate(iso)}
+                  className="px-3 py-2 rounded-lg border border-border bg-background text-xs text-foreground outline-none"
                 />
               </div>
 

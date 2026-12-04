@@ -23,6 +23,7 @@ import {
   calcRate,
   calculateInterviewTimeBucket,
   formatDateIST,
+  formatOpeningSalaryDisplay,
   formatRoleDisplay,
   getDaysDifference,
   getReplacementMetrics,
@@ -32,9 +33,11 @@ import {
   isSoftDeletedRecord,
   matchesMonthFilter,
   normalizeConnectStatus,
+  normalizeOpeningStatus,
   normalizePersonName,
   parseCurrency,
   parseDateIST,
+  parseSalaryRangeFromText,
   shouldAutoConnectCandidate
 } from './formatters.ts';
 
@@ -649,11 +652,11 @@ export function computeClientLiveStats(
       matchesClient(cl, (op as any).clientId, op['Client Name'])
     );
     const activeOpeningsCount = clientOpenings.filter(
-      (op) => String(op.Status || '').trim().toLowerCase() === 'open'
+      (op) => normalizeOpeningStatus(op.Status) === 'open'
     ).length;
 
     const clientCands = safeCandidates.filter((c) =>
-      matchesClient(cl, c.clientId, c['Client Name'])
+      matchesClient(cl, c.clientId, c['Client Name'] || (c as any).clientName)
     );
     const clientInterviews = normInterviews.filter((i) =>
       matchesClient(cl, i.clientId, i.clientName)
@@ -662,20 +665,32 @@ export function computeClientLiveStats(
       matchesClient(cl, j.clientId, j.clientName)
     );
 
+    const resolveCandStage = (c: Candidate) =>
+      String(c['Pipeline Stage'] || (c as any).pipelineStage || (c as any).stage || '')
+        .trim()
+        .toLowerCase();
+
     // Union by candidate ID so joined/interview records are counted toward Selected & Lined Up
     const joinedIds = new Set<string>();
     clientPlacements.forEach((j, idx) => {
       joinedIds.add(String(j.candidateId || `join-${idx}`).trim());
     });
     clientCands.forEach((c) => {
-      if (c['Joining Status'] === 'Joined') {
+      const stageLower = resolveCandStage(c);
+      if (c['Joining Status'] === 'Joined' || stageLower === 'joined') {
         joinedIds.add(String(c['Candidate ID']).trim());
       }
     });
 
     const selectedIds = new Set<string>(joinedIds);
     clientCands.forEach((c) => {
-      if (c['Selection Status'] === 'Selected' || c['Joining Status'] === 'Joined') {
+      const stageLower = resolveCandStage(c);
+      if (
+        c['Selection Status'] === 'Selected' ||
+        c['Joining Status'] === 'Joined' ||
+        stageLower.startsWith('selected') ||
+        stageLower === 'offered'
+      ) {
         selectedIds.add(String(c['Candidate ID']).trim());
       }
     });
@@ -685,10 +700,12 @@ export function computeClientLiveStats(
       linedUpIds.add(String(i.candidateId).trim());
     });
     clientCands.forEach((c) => {
+      const stageLower = resolveCandStage(c);
       if (
         (c['Interview Date'] && c['Interview Date'] !== '-') ||
-        c['Pipeline Stage'] === 'Interview Scheduled' ||
-        c['Pipeline Stage'] === 'Interview Attended' ||
+        stageLower === 'interview scheduled' ||
+        stageLower === 'interview attended' ||
+        stageLower === 'lined up' ||
         c['Sub-Disposition'] === 'Interview Schedule'
       ) {
         linedUpIds.add(String(c['Candidate ID']).trim());
@@ -1134,6 +1151,11 @@ export function computeDashboardAnalytics(input: DashboardAnalyticsInput) {
   const filterClient = (filters.client || '').trim().toLowerCase();
   const filterMonth = filters.month || 'All';
 
+  const getStageLower = (c: Candidate) =>
+    String(c['Pipeline Stage'] || (c as any).pipelineStage || (c as any).stage || '')
+      .trim()
+      .toLowerCase();
+
   const filteredCandidates = (candidates || []).filter((c) => {
     if (!isActiveCandidate(c)) return false;
     if (
@@ -1150,7 +1172,7 @@ export function computeDashboardAnalytics(input: DashboardAnalyticsInput) {
       }
     }
     if (filterHR && String(c['Assigned HR'] || '').trim().toLowerCase() !== filterHR) return false;
-    if (filterClient && String(c['Client Name'] || '').trim().toLowerCase() !== filterClient) return false;
+    if (filterClient && String(c['Client Name'] || (c as any).clientName || '').trim().toLowerCase() !== filterClient) return false;
     if (!matchesMonthFilter(c, filterMonth)) return false;
     return true;
   });
@@ -1179,13 +1201,18 @@ export function computeDashboardAnalytics(input: DashboardAnalyticsInput) {
   const interested = Math.min(
     sourced,
     Math.max(
-      filteredCandidates.filter(
-        (c) =>
+      filteredCandidates.filter((c) => {
+        const st = getStageLower(c);
+        return (
           c['Calling Disposition'] === 'Interested' ||
           c['Sub-Disposition'] === 'Interview Schedule' ||
-          String(c['Pipeline Stage'] || '').trim().toLowerCase() === 'interested' ||
-          String(c['Pipeline Stage'] || '').trim().toLowerCase().includes('interview')
-      ).length,
+          st === 'interested' ||
+          st.includes('interview') ||
+          st === 'lined up' ||
+          st.startsWith('selected') ||
+          st === 'joined'
+        );
+      }).length,
       interviewScheduled
     )
   );
@@ -1601,4 +1628,201 @@ export function planMissingRBACAccountsFromHRs(
   }
 
   return { toCreate, skippedExistingCount };
+}
+
+/**
+ * Normalizes an Opening document safely without injecting fake defaults (e.g. "Day Shift", "Not disclosed").
+ */
+export function normalizeOpeningRecord(raw: any): Opening {
+  if (!raw) return {} as Opening;
+  const openingId = String(raw['Opening ID'] || raw.openingId || raw.id || '').trim();
+  const status = normalizeOpeningStatus(raw['Status'] ?? raw.status);
+  const role = String(raw['Position / Role'] || raw.role || raw.position || raw.positionRole || '').trim();
+  const clientName = String(raw['Client Name'] || raw.clientName || '').trim();
+  const clientId = String(raw.clientId || raw['Client ID'] || '').trim();
+  const location = String(raw['Job Location (City)'] || raw.location || raw.city || '').trim();
+  const officeAddress = String(raw['Office / Interview Address'] || raw.officeAddress || raw.address || '').trim();
+  const skills = String(raw['Skills Required'] || raw.skillsRequired || raw.skills || '').trim();
+  const qualification = String(raw['Qualification'] || raw.qualification || '').trim();
+  const experience = String(raw['Experience Required'] || raw.experienceRequired || raw.experience || '').trim();
+  const rawSalaryText = String(raw['Salary Slab (₹ / month)'] ?? raw.salarySlab ?? raw.salary ?? '').trim();
+  const cleanSalaryText =
+    rawSalaryText && rawSalaryText !== '-' && rawSalaryText.toLowerCase() !== 'not disclosed' ? rawSalaryText : '';
+
+  const parsedRange = parseSalaryRangeFromText(cleanSalaryText);
+  const salaryMin =
+    typeof raw.salaryMin === 'number' && Number.isFinite(raw.salaryMin) && raw.salaryMin > 0
+      ? raw.salaryMin
+      : parsedRange.min;
+  const salaryMax =
+    typeof raw.salaryMax === 'number' && Number.isFinite(raw.salaryMax) && raw.salaryMax > 0
+      ? raw.salaryMax
+      : parsedRange.max;
+  const salaryNotes = String(raw.salaryNotes ?? raw['Other Details / Perks'] ?? raw.otherDetails ?? '').trim();
+  const notes = String(raw.notes ?? raw.Notes ?? '').trim();
+
+  const rawVacancies = raw['No. of Vacancies'] ?? raw.vacancies ?? raw.numberOfVacancies;
+  const vacancies =
+    rawVacancies !== '' && rawVacancies !== undefined && rawVacancies !== null && !isNaN(Number(rawVacancies))
+      ? Math.max(1, Number(rawVacancies))
+      : 1;
+
+  const formattedSalarySlab = formatOpeningSalaryDisplay({
+    salaryMin,
+    salaryMax,
+    'Salary Slab (₹ / month)': cleanSalaryText
+  });
+
+  return {
+    ...raw,
+    'Opening ID': openingId,
+    Status: status,
+    'Position / Role': role,
+    'Client Name': clientName,
+    ...(clientId ? { clientId } : {}),
+    'Job Location (City)': location,
+    'Office / Interview Address': officeAddress,
+    'Skills Required': skills,
+    Qualification: qualification,
+    'Experience Required': experience,
+    'Salary Slab (₹ / month)': formattedSalarySlab || cleanSalaryText,
+    ...(salaryMin !== null ? { salaryMin } : {}),
+    ...(salaryMax !== null ? { salaryMax } : {}),
+    salaryNotes,
+    notes,
+    'Other Details / Perks': salaryNotes,
+    'No. of Vacancies': vacancies,
+    'Shift / Timings': String(raw['Shift / Timings'] || raw.shiftTimings || raw.shift || '').trim(),
+    'Working Days': String(raw['Working Days'] || raw.workingDays || '').trim(),
+    'Interview Mode / Process': String(raw['Interview Mode / Process'] || raw.interviewMode || '').trim(),
+    'Posted On': raw['Posted On'] || raw.postedOn || '',
+    'Last Updated': raw['Last Updated'] || raw.lastUpdated || ''
+  };
+}
+
+export interface OpeningPipelineSummary {
+  openingId: string;
+  linedUp: number;
+  interviewed: number;
+  selected: number;
+  joined: number;
+  candidates: Candidate[];
+}
+
+/**
+ * Links active non-test candidates to openings by Opening ID first, falling back to Client + Role match,
+ * and computes live pipeline counts (Lined up, Interviewed, Selected, Joined).
+ */
+export function doesCandidateMatchOpening(candidate: Candidate, opening: Opening): boolean {
+  if (!candidate || !opening || !isActiveCandidate(candidate)) return false;
+
+  const candOpeningId = String(candidate['Opening ID'] || candidate.openingId || '').trim().toUpperCase();
+  const targetOpeningId = String(opening['Opening ID'] || '').trim().toUpperCase();
+  if (candOpeningId && targetOpeningId) {
+    return candOpeningId === targetOpeningId;
+  }
+
+  // Fallback for legacy candidates linked by Client + Role
+  const candClientId = String(candidate.clientId || '').trim();
+  const opClientId = String(opening.clientId || '').trim();
+  const candClientName = String(candidate['Client Name'] || (candidate as any).clientName || '').trim().toLowerCase();
+  const opClientName = String(opening['Client Name'] || '').trim().toLowerCase();
+
+  const clientMatch =
+    (candClientId && opClientId && candClientId === opClientId) ||
+    Boolean(candClientName && opClientName && candClientName === opClientName);
+  if (!clientMatch) return false;
+
+  const candRole = normalizeRoleWithSynonyms(
+    String(candidate['Designation Applied'] || (candidate as any).designation || '')
+  ).toLowerCase();
+  const opRole = normalizeRoleWithSynonyms(String(opening['Position / Role'] || '')).toLowerCase();
+  if (!candRole || !opRole) return false;
+  return candRole === opRole;
+}
+
+export function computeOpeningPipelineCounts(
+  openings: Opening[],
+  candidates: Candidate[] = [],
+  interviews: InterviewItem[] = [],
+  joinings: JoiningRecord[] = []
+): Record<string, OpeningPipelineSummary> {
+  const activeCands = (candidates || []).filter((c) => c && isActiveCandidate(c));
+  const attendedInterviewCandIds = new Set<string>();
+  const anyInterviewCandIds = new Set<string>();
+  (interviews || []).forEach((iv) => {
+    if (!iv || isSoftDeletedRecord(iv)) return;
+    const cid = String(iv.candidateId || (iv as any)['Candidate ID'] || '').trim().toUpperCase();
+    if (!cid) return;
+    anyInterviewCandIds.add(cid);
+    if (String(iv.interviewStatus || '').trim().toLowerCase() === 'attended') {
+      attendedInterviewCandIds.add(cid);
+    }
+  });
+
+  const joinedCandIds = new Set<string>();
+  (joinings || []).forEach((j) => {
+    if (!j || isSoftDeletedRecord(j)) return;
+    const cid = String(j.candidateId || (j as any)['Candidate ID'] || '').trim().toUpperCase();
+    if (cid) joinedCandIds.add(cid);
+  });
+
+  const result: Record<string, OpeningPipelineSummary> = {};
+  for (const op of openings || []) {
+    const id = String(op['Opening ID'] || '').trim();
+    if (!id) continue;
+    const matched = activeCands.filter((c) => doesCandidateMatchOpening(c, op));
+
+    const joinedSet = new Set<string>();
+    const selectedSet = new Set<string>();
+    const interviewedSet = new Set<string>();
+    const linedUpSet = new Set<string>();
+
+    for (const c of matched) {
+      const cid = String(c['Candidate ID'] || '').trim().toUpperCase();
+      if (!cid) continue;
+      const stageLower = String(c['Pipeline Stage'] || (c as any).pipelineStage || (c as any).stage || '')
+        .trim()
+        .toLowerCase();
+      const ivStatusLower = String(c['Interview Status'] || (c as any).interviewStatus || '')
+        .trim()
+        .toLowerCase();
+      const selLower = String(c['Selection Status'] || '').trim().toLowerCase();
+      const joinLower = String(c['Joining Status'] || '').trim().toLowerCase();
+
+      const isJoined = joinLower === 'joined' || stageLower === 'joined' || joinedCandIds.has(cid);
+      const isSelected =
+        isJoined ||
+        selLower === 'selected' ||
+        stageLower.startsWith('selected') ||
+        stageLower === 'offered';
+      const isInterviewed =
+        isSelected ||
+        ivStatusLower === 'attended' ||
+        stageLower === 'interview attended' ||
+        attendedInterviewCandIds.has(cid);
+      const isLinedUp =
+        isInterviewed ||
+        anyInterviewCandIds.has(cid) ||
+        Boolean(c['Interview Date'] && c['Interview Date'] !== '-') ||
+        stageLower === 'interview scheduled' ||
+        stageLower === 'lined up' ||
+        c['Sub-Disposition'] === 'Interview Schedule';
+
+      if (isJoined) joinedSet.add(cid);
+      if (isSelected) selectedSet.add(cid);
+      if (isInterviewed) interviewedSet.add(cid);
+      if (isLinedUp) linedUpSet.add(cid);
+    }
+
+    result[id] = {
+      openingId: id,
+      linedUp: linedUpSet.size,
+      interviewed: interviewedSet.size,
+      selected: selectedSet.size,
+      joined: joinedSet.size,
+      candidates: matched
+    };
+  }
+  return result;
 }

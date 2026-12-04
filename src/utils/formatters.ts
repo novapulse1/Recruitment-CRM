@@ -733,3 +733,231 @@ export function validateInterviewSchedulingFields(params: {
     normalized: { clientName, assignedHR, designation }
   };
 }
+
+// ==================== OPENING HELPERS, FUZZY SEARCH & EN-IN DATES ====================
+
+export type CanonicalOpeningStatus = 'open' | 'on_hold' | 'closed';
+
+/**
+ * Normalizes any legacy or current opening status value into canonical enum:
+ * 'open' | 'on_hold' | 'closed'.
+ */
+export function normalizeOpeningStatus(val: string | null | undefined): CanonicalOpeningStatus {
+  const s = String(val || '').trim().toLowerCase().replace(/[_-]+/g, ' ');
+  if (s === 'closed' || s === 'close' || s === 'filled' || s === 'inactive') return 'closed';
+  if (s === 'on hold' || s === 'hold' || s === 'paused' || s === 'onhold') return 'on_hold';
+  return 'open';
+}
+
+/**
+ * Returns user-facing label for canonical opening statuses.
+ */
+export function formatOpeningStatusLabel(val: string | null | undefined): 'Open' | 'On Hold' | 'Closed' {
+  const canonical = normalizeOpeningStatus(val);
+  if (canonical === 'on_hold') return 'On Hold';
+  if (canonical === 'closed') return 'Closed';
+  return 'Open';
+}
+
+/**
+ * Extracts numeric salary min/max (₹/month) from structured fields or legacy free-text slab.
+ */
+export function parseSalaryRangeFromText(
+  rawText: string | number | null | undefined
+): { min: number | null; max: number | null } {
+  if (rawText === null || rawText === undefined) return { min: null, max: null };
+  const s = String(rawText).trim();
+  if (!s || s === '-' || s.toLowerCase() === 'not disclosed' || s.toLowerCase() === 'na') {
+    return { min: null, max: null };
+  }
+  // Ignore descriptive prose containing non-range numbers (e.g., "Fresher will get 22k + 2k bonus")
+  const cleanForRange = s.replace(/₹|,|\s*rs\.?|\s*inr|\s*per\s*month|\s*\/\s*month/gi, ' ').trim();
+  // Support 22k or 18000-25000 forms cleanly
+  const rangeMatch = /^(\d+(?:\.\d+)?)\s*(k)?\s*(?:-|–|to)\s*(\d+(?:\.\d+)?)\s*(k)?$/i.exec(cleanForRange);
+  if (rangeMatch) {
+    const n1 = Number(rangeMatch[1]) * (rangeMatch[2] ? 1000 : 1);
+    const n2 = Number(rangeMatch[3]) * (rangeMatch[4] ? 1000 : 1);
+    if (Number.isFinite(n1) && Number.isFinite(n2) && n1 > 0 && n2 > 0) {
+      return { min: Math.min(n1, n2), max: Math.max(n1, n2) };
+    }
+  }
+  const singleMatch = /^(\d+(?:\.\d+)?)\s*(k)?$/i.exec(cleanForRange);
+  if (singleMatch) {
+    const n1 = Number(singleMatch[1]) * (singleMatch[2] ? 1000 : 1);
+    if (Number.isFinite(n1) && n1 > 0) {
+      return { min: n1, max: null };
+    }
+  }
+  return { min: null, max: null };
+}
+
+/**
+ * Formats opening salary in Indian style (e.g., "₹18,000 – ₹25,000", "₹30,000").
+ * Returns empty string if unset/not disclosed so callers can hide empty salary chips cleanly.
+ */
+export function formatOpeningSalaryDisplay(op: {
+  salaryMin?: number | null;
+  salaryMax?: number | null;
+  'Salary Slab (₹ / month)'?: string;
+}): string {
+  const minVal = typeof op.salaryMin === 'number' && Number.isFinite(op.salaryMin) && op.salaryMin > 0
+    ? op.salaryMin
+    : null;
+  const maxVal = typeof op.salaryMax === 'number' && Number.isFinite(op.salaryMax) && op.salaryMax > 0
+    ? op.salaryMax
+    : null;
+
+  if (minVal !== null && maxVal !== null) {
+    const lo = Math.min(minVal, maxVal);
+    const hi = Math.max(minVal, maxVal);
+    return lo === hi
+      ? `₹${lo.toLocaleString('en-IN')}`
+      : `₹${lo.toLocaleString('en-IN')} – ₹${hi.toLocaleString('en-IN')}`;
+  }
+  if (minVal !== null) return `₹${minVal.toLocaleString('en-IN')}`;
+  if (maxVal !== null) return `Up to ₹${maxVal.toLocaleString('en-IN')}`;
+
+  const rawText = String(op['Salary Slab (₹ / month)'] || '').trim();
+  if (!rawText || rawText === '-' || rawText.toLowerCase() === 'not disclosed') return '';
+
+  const parsed = parseSalaryRangeFromText(rawText);
+  if (parsed.min !== null && parsed.max !== null) {
+    return parsed.min === parsed.max
+      ? `₹${parsed.min.toLocaleString('en-IN')}`
+      : `₹${parsed.min.toLocaleString('en-IN')} – ₹${parsed.max.toLocaleString('en-IN')}`;
+  }
+  if (parsed.min !== null) return `₹${parsed.min.toLocaleString('en-IN')}`;
+
+  return rawText;
+}
+
+const UPPERCASE_ROLE_TOKENS = new Set(['ea', 'mis', 'hr', 'it', 'bpo', 'crm', 'qa', 'ui', 'ux', 'seo', 'b2b', 'b2c']);
+const LOWERCASE_CONNECTORS = new Set(['or', 'and', 'of', 'for', 'in', 'to', 'the']);
+
+/**
+ * Formats opening role names into clean Title Case on display without mutating underlying typos.
+ */
+export function toTitleCaseRole(val: string | null | undefined): string {
+  const s = String(val || '').trim();
+  if (!s) return '';
+  return s
+    .split(/\s+/)
+    .map((word, wordIdx) => {
+      return word
+        .split('-')
+        .map((part, partIdx) => {
+          const clean = part.toLowerCase();
+          if (!clean) return part;
+          if (UPPERCASE_ROLE_TOKENS.has(clean)) return clean.toUpperCase();
+          if (wordIdx > 0 && partIdx === 0 && LOWERCASE_CONNECTORS.has(clean)) return clean;
+          return clean.charAt(0).toUpperCase() + clean.slice(1);
+        })
+        .join('-');
+    })
+    .join(' ');
+}
+
+function levenshteinDistanceBounded(a: string, b: string, maxDist: number): number {
+  const m = a.length;
+  const n = b.length;
+  if (Math.abs(m - n) > maxDist) return maxDist + 1;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  let prev = new Array<number>(n + 1);
+  let curr = new Array<number>(n + 1);
+  for (let j = 0; j <= n; j++) prev[j] = j;
+
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i;
+    let rowMin = curr[0];
+    const ca = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+      if (curr[j] < rowMin) rowMin = curr[j];
+    }
+    if (rowMin > maxDist) return maxDist + 1;
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
+  }
+  return prev[n];
+}
+
+/**
+ * Typo-tolerant search matcher:
+ * 1) Normalized substring match across combined candidate fields.
+ * 2) Per-query-word match against indexed field words using prefix or Levenshtein <= 2 (<= 1 for 3-4 chars).
+ */
+export function matchesFuzzySearch(queryText: string, fields: Array<string | number | null | undefined>): boolean {
+  const normalizedQuery = String(queryText || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!normalizedQuery) return true;
+
+  const haystack = fields
+    .map((f) => String(f ?? ''))
+    .join(' ')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!haystack) return false;
+  if (haystack.includes(normalizedQuery)) return true;
+
+  const queryTokens = normalizedQuery.split(' ').filter(Boolean);
+  const targetTokens = haystack.split(' ').filter(Boolean);
+
+  return queryTokens.every((qt) => {
+    if (haystack.includes(qt)) return true;
+    if (qt.length < 3) return false;
+    const maxDist = qt.length >= 5 ? 2 : 1;
+    return targetTokens.some((tt) => {
+      if (tt.startsWith(qt) || qt.startsWith(tt)) return true;
+      return levenshteinDistanceBounded(qt, tt, maxDist) <= maxDist;
+    });
+  });
+}
+
+/**
+ * Formats any supported date input into strict Indian `dd/mm/yyyy` format in `Asia/Kolkata` timezone.
+ */
+export function formatDateDDMMYYYY(val: any): string {
+  if (!val || val === '-') return '';
+  let d: Date | null = null;
+  if (val instanceof Date) {
+    d = isNaN(val.getTime()) ? null : val;
+  } else if (typeof val === 'string') {
+    d = parseDateIST(val) || parseDateWithTimeIST(val);
+  } else {
+    d = parseAnyTimestamp(val);
+  }
+  if (!d || isNaN(d.getTime())) return '';
+
+  // Shift UTC ms by +05:30 if caller passed full timestamp, else read UTC date-only safely
+  const isDateOnlyString =
+    typeof val === 'string' &&
+    (/^\d{4}-\d{2}-\d{2}$/.test(val.trim()) ||
+      /^\d{1,2}-[A-Za-z]{3}-\d{4}$/.test(val.trim()) ||
+      /^\d{1,2}[/-]\d{1,2}[/-]\d{4}$/.test(val.trim()));
+  const shifted = isDateOnlyString ? d : new Date(d.getTime() + 330 * 60 * 1000);
+  const dd = String(shifted.getUTCDate()).padStart(2, '0');
+  const mm = String(shifted.getUTCMonth() + 1).padStart(2, '0');
+  const yyyy = shifted.getUTCFullYear();
+  return `${dd}/${mm}/${yyyy}`;
+}
+
+/**
+ * Converts a CRM date value (dd/mm/yyyy, dd-MMM-yyyy, yyyy-mm-dd, Date) into `YYYY-MM-DD` (Asia/Kolkata).
+ */
+export function toHtmlDateISO(val: any): string {
+  const formattedIN = formatDateDDMMYYYY(val);
+  if (!formattedIN) return '';
+  const [dd, mm, yyyy] = formattedIN.split('/');
+  if (!dd || !mm || !yyyy) return '';
+  return `${yyyy}-${mm}-${dd}`;
+}

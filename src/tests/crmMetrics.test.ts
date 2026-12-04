@@ -15,7 +15,9 @@ import {
   planMissingRBACAccountsFromHRs,
   getAssignableRecruiters,
   resolveRecruiterByNameOrEmail,
-  computeRecruiterScorecards
+  computeRecruiterScorecards,
+  normalizeOpeningRecord,
+  computeOpeningPipelineCounts
 } from '../utils/crmMetrics.ts';
 import {
   calcRate,
@@ -754,6 +756,57 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       assert.strictEqual(metrics.leaderboard[0].hrName, 'Ayushi Thapa');
       assert.strictEqual(metrics.leaderboard[0].rank, 1);
       assert.strictEqual(calcRate(1, 0), '—');
+    });
+
+    it('computes opening & client pipeline counts across Opening ID, Lined up alias, and Client+Role matching', () => {
+      const op: Partial<Opening> = normalizeOpeningRecord({
+        'Opening ID': 'OP-001',
+        'Position / Role': 'MIS Executive',
+        'Client Name': 'Basecop Luxgery',
+        clientId: 'CL-008',
+        Status: 'Open',
+        'No. of Vacancies': 2
+      });
+
+      const candidates: Candidate[] = [
+        {
+          'Candidate ID': 'NP-CAN-002001',
+          'Candidate Name': 'Aarav',
+          'Opening ID': 'OP-001',
+          'Client Name': 'Basecop Luxgery',
+          clientId: 'CL-008',
+          'Designation Applied': 'MIS Executive',
+          'Pipeline Stage': 'Lined up',
+          'Interview Date': '2026-12-05',
+          'Record Status': 'Active'
+        } as Candidate,
+        {
+          'Candidate ID': 'NP-CAN-002002',
+          'Candidate Name': 'Neha',
+          'Client Name': 'Basecop Luxgery',
+          'Designation Applied': 'MIS Executive',
+          'Pipeline Stage': 'Joined',
+          'Selection Status': 'Selected',
+          'Joining Status': 'Joined',
+          'Record Status': 'Active'
+        } as Candidate
+      ];
+
+      const opCounts = computeOpeningPipelineCounts([op as Opening], candidates, [], []);
+      assert.strictEqual(opCounts['OP-001'].linedUp, 2);
+      assert.strictEqual(opCounts['OP-001'].selected, 1);
+      assert.strictEqual(opCounts['OP-001'].joined, 1);
+
+      const clientStats = computeClientLiveStats(
+        [{ clientId: 'CL-008', clientName: 'Basecop Luxgery' } as Client],
+        [op as Opening],
+        candidates,
+        []
+      );
+      assert.strictEqual(clientStats[0].activeOpeningsCount, 1);
+      assert.strictEqual(clientStats[0].linedUpCount, 2);
+      assert.strictEqual(clientStats[0].selectedCount, 1);
+      assert.strictEqual(clientStats[0].joinedCount, 1);
     });
   });
 });

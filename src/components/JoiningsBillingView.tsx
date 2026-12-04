@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import type { Client, JoiningRecord, User as AuthUser } from '../types';
 import { api } from '../services/api';
+import { DateInputIN } from './DateInputIN';
 import { formatINR } from '../utils/formatters';
 import { enrichJoiningRecord, computeBillingSummary, type EnrichedJoining } from '../utils/crmMetrics';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
@@ -474,22 +475,20 @@ export const JoiningsBillingView: React.FC<JoiningsBillingViewProps> = ({
                 </div>
 
                 <div>
-                  <label className="font-semibold block mb-1">Invoice Date</label>
-                  <input
-                    type="date"
+                  <label className="font-semibold block mb-1">Invoice Date (dd/mm/yyyy)</label>
+                  <DateInputIN
                     value={editFormData.invoiceDate || ''}
-                    onChange={(e) => setEditFormData({ ...editFormData, invoiceDate: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
+                    onChange={(iso) => setEditFormData({ ...editFormData, invoiceDate: iso })}
+                    className="px-3 py-2 rounded-lg border border-border bg-background text-sm"
                   />
                 </div>
 
                 <div>
-                  <label className="font-semibold block mb-1">Payment Received Date</label>
-                  <input
-                    type="date"
+                  <label className="font-semibold block mb-1">Payment Received Date (dd/mm/yyyy)</label>
+                  <DateInputIN
                     value={editFormData.paymentReceivedOn || ''}
-                    onChange={(e) => setEditFormData({ ...editFormData, paymentReceivedOn: e.target.value })}
-                    className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
+                    onChange={(iso) => setEditFormData({ ...editFormData, paymentReceivedOn: iso })}
+                    className="px-3 py-2 rounded-lg border border-border bg-background text-sm"
                   />
                 </div>
 

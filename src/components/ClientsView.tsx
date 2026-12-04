@@ -15,7 +15,7 @@ import {
   X,
   Download
 } from 'lucide-react';
-import type { Candidate, Client, JoiningRecord, Opening, User as AuthUser } from '../types';
+import type { Candidate, Client, InterviewItem, JoiningRecord, Opening, User as AuthUser } from '../types';
 import { api } from '../services/api';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
 import { formatINR, parseCurrency } from '../utils/formatters';
@@ -46,6 +46,7 @@ interface ClientsViewProps {
   openings?: Opening[];
   candidates?: Candidate[];
   joinings?: JoiningRecord[];
+  interviews?: InterviewItem[];
   currentUser: AuthUser;
   onRefresh: () => void;
 }
@@ -55,6 +56,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   openings = [],
   candidates = [],
   joinings = [],
+  interviews = [],
   currentUser,
   onRefresh
 }) => {
@@ -78,8 +80,8 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
   const isAdmin = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN';
 
   const normalizedClients = useMemo(
-    () => computeClientLiveStats(clients, openings, candidates, joinings),
-    [clients, openings, candidates, joinings]
+    () => computeClientLiveStats(clients, openings, candidates, joinings, interviews),
+    [clients, openings, candidates, joinings, interviews]
   );
 
   const clientsWithCommercialsCount = useMemo(
@@ -498,6 +500,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                   <input
                     id="cl-name"
                     type="text"
+                    spellCheck={true}
                     required
                     value={clientFormData.clientName || ''}
                     onChange={(e) => setClientFormData({ ...clientFormData, clientName: e.target.value })}
@@ -509,6 +512,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                   <input
                     id="cl-ind"
                     type="text"
+                    spellCheck={true}
                     value={clientFormData.industry || ''}
                     onChange={(e) => setClientFormData({ ...clientFormData, industry: e.target.value })}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm"
@@ -619,6 +623,7 @@ export const ClientsView: React.FC<ClientsViewProps> = ({
                 <textarea
                   id="cl-addr"
                   rows={2}
+                  spellCheck={true}
                   value={clientFormData.billingAddress || ''}
                   onChange={(e) => setClientFormData({ ...clientFormData, billingAddress: e.target.value })}
                   className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm resize-none"

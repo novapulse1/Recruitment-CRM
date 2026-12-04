@@ -37,6 +37,7 @@ import {
   formatDateIST,
   formatRoleDisplay,
   normalizeConnectStatus,
+  normalizeOpeningStatus,
   normalizePersonName,
   parseCandidateIdNumber,
   isSoftDeletedRecord,
@@ -157,6 +158,20 @@ function buildCandidateTimestampFields(data: Record<string, any>, isNew: boolean
 export function normalizeCandidateRecord(cand: Candidate): Candidate {
   if (!cand) return cand;
   const updated: Candidate = { ...cand };
+
+  // Reconcile alternate field names that legacy imports or external scripts may have written
+  if (!updated['Pipeline Stage'] && ((updated as any).pipelineStage || (updated as any).stage)) {
+    updated['Pipeline Stage'] = String((updated as any).pipelineStage || (updated as any).stage);
+  }
+  if (String(updated['Pipeline Stage'] || '').trim().toLowerCase() === 'lined up') {
+    updated['Pipeline Stage'] = 'Interview Scheduled';
+  }
+  if (!updated['Client Name'] && (updated as any).clientName) {
+    updated['Client Name'] = String((updated as any).clientName);
+  }
+  if (!updated['Opening ID'] && (updated as any).openingId) {
+    updated['Opening ID'] = String((updated as any).openingId);
+  }
 
   if (updated['Connect Status'] !== undefined) {
     updated['Connect Status'] = normalizeConnectStatus(updated['Connect Status']);
@@ -985,6 +1000,101 @@ export async function bulkImportCandidatesToFirestore(
   };
 }
 
+// ==================== SEQUENTIAL COUNTERS (OPENINGS & CLIENTS) ====================
+
+async function reserveSequentialEntityId(params: {
+  counterDocId: 'openings' | 'clients';
+  legacyConfigField: 'lastOpeningNum' | 'lastClientNum';
+  collectionName: 'openings' | 'clients';
+  prefix: 'OP' | 'CL';
+  padLength?: number;
+  userEmail?: string;
+}): Promise<string> {
+  const firestore = requireDb();
+  const { counterDocId, legacyConfigField, collectionName, prefix, padLength = 3, userEmail } = params;
+  const idPattern = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+
+  // Seed floor strictly from clean sequential IDs (< 1000) so legacy 4-digit random suffixes (e.g. OP-5759, CL-3237) don't skew sequence
+  let scannedMax = 0;
+  try {
+    const snap = await getDocs(collection(firestore, collectionName));
+    snap.forEach((docSnap) => {
+      const m = idPattern.exec(docSnap.id.trim());
+      if (m) {
+        const num = parseInt(m[1], 10);
+        if (Number.isFinite(num) && num < 1000 && num > scannedMax) {
+          scannedMax = num;
+        }
+      }
+    });
+  } catch (scanErr) {
+    console.warn(`[reserveSequentialEntityId] Could not scan ${collectionName}:`, scanErr);
+  }
+
+  const runCounterTx = async (useLegacyConfig: boolean): Promise<string> => {
+    const counterRef = useLegacyConfig
+      ? doc(firestore, 'config', 'counters')
+      : doc(firestore, 'counters', counterDocId);
+
+    for (let attempt = 0; attempt < 6; attempt++) {
+      const candidateNum = await runTransaction(firestore, async (transaction) => {
+        const snap = await transaction.get(counterRef);
+        const data = snap.exists() ? snap.data() : {};
+        const storedNum = Number(useLegacyConfig ? data?.[legacyConfigField] : data?.lastNum);
+        const base = Math.max(
+          Number.isFinite(storedNum) && storedNum < 1000 ? storedNum : 0,
+          scannedMax
+        );
+        const nextNum = base + 1;
+
+        if (useLegacyConfig) {
+          transaction.set(
+            counterRef,
+            {
+              [legacyConfigField]: nextNum,
+              updatedAt: serverTimestamp(),
+              updatedBy: userEmail || 'system'
+            },
+            { merge: true }
+          );
+        } else {
+          transaction.set(
+            counterRef,
+            {
+              lastNum: nextNum,
+              nextId: `${prefix}-${String(nextNum + 1).padStart(padLength, '0')}`,
+              updatedAt: serverTimestamp(),
+              updatedBy: userEmail || 'system'
+            },
+            { merge: true }
+          );
+        }
+        return nextNum;
+      });
+
+      const candidateId = `${prefix}-${String(candidateNum).padStart(padLength, '0')}`;
+      const existingSnap = await getDoc(doc(firestore, collectionName, candidateId));
+      if (!existingSnap.exists()) {
+        return candidateId;
+      }
+      scannedMax = Math.max(scannedMax, candidateNum);
+    }
+
+    throw new Error(`Failed to reserve non-colliding ${prefix} ID after retries.`);
+  };
+
+  try {
+    return await runCounterTx(false);
+  } catch (err: any) {
+    const msg = String(err?.message || '').toLowerCase();
+    const code = String(err?.code || '').toLowerCase();
+    if (code.includes('permission') || msg.includes('permission')) {
+      return await runCounterTx(true);
+    }
+    throw err;
+  }
+}
+
 // ==================== OPENINGS ====================
 
 export async function getOpeningsFromFirestore(): Promise<Opening[]> {
@@ -992,20 +1102,33 @@ export async function getOpeningsFromFirestore(): Promise<Opening[]> {
   const snapshot = await getDocs(collection(firestore, 'openings'));
   const openings: Opening[] = [];
   snapshot.forEach((docSnap) => {
-    openings.push(docSnap.data() as Opening);
+    const raw = docSnap.data() as Opening;
+    openings.push({
+      ...raw,
+      'Opening ID': raw['Opening ID'] || docSnap.id
+    });
   });
   return openings;
 }
 
 export async function addOpeningToFirestore(opening: Partial<Opening>, user: User): Promise<Opening> {
   const firestore = requireDb();
-  const openingId = opening['Opening ID'] || `OP-${String(Date.now()).slice(-4)}`;
+  const openingId =
+    opening['Opening ID'] ||
+    (await reserveSequentialEntityId({
+      counterDocId: 'openings',
+      legacyConfigField: 'lastOpeningNum',
+      collectionName: 'openings',
+      prefix: 'OP',
+      padLength: 3,
+      userEmail: user.email
+    }));
   const nowStr = formatDateTimeIST(new Date());
 
   const newOpening: Opening = {
     ...opening,
     'Opening ID': openingId,
-    Status: opening.Status || 'Open',
+    Status: normalizeOpeningStatus(opening.Status),
     'Posted On': opening['Posted On'] || nowStr,
     'Last Updated': nowStr
   } as Opening;
@@ -1027,6 +1150,7 @@ export async function updateOpeningInFirestore(
   const merged: Opening = {
     ...existing,
     ...updates,
+    ...(updates.Status !== undefined ? { Status: normalizeOpeningStatus(updates.Status) } : {}),
     'Opening ID': openingId,
     'Last Updated': formatDateTimeIST(new Date())
   };
@@ -1042,14 +1166,27 @@ export async function getClientsFromFirestore(): Promise<Client[]> {
   const snapshot = await getDocs(collection(firestore, 'clients'));
   const clients: Client[] = [];
   snapshot.forEach((docSnap) => {
-    clients.push(docSnap.data() as Client);
+    const raw = docSnap.data() as Client;
+    clients.push({
+      ...raw,
+      clientId: raw.clientId || docSnap.id
+    });
   });
   return clients;
 }
 
 export async function addClientToFirestore(client: Partial<Client>, user: User): Promise<Client> {
   const firestore = requireDb();
-  const clientId = client.clientId || `CL-${String(Date.now()).slice(-4)}`;
+  const clientId =
+    client.clientId ||
+    (await reserveSequentialEntityId({
+      counterDocId: 'clients',
+      legacyConfigField: 'lastClientNum',
+      collectionName: 'clients',
+      prefix: 'CL',
+      padLength: 3,
+      userEmail: user.email
+    }));
   const nowStr = formatDateTimeIST(new Date());
 
   const newClient: Client = {

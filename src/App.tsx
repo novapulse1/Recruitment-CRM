@@ -25,6 +25,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { isFirebaseConfigured } from './services/firebase';
 import { api } from './services/api';
 import { can, canAccessModule } from './services/permissions';
+import { normalizeOpeningStatus } from './utils/formatters';
 import {
   buildNormalizedInterviews,
   computeDashboardMetricsFromCollections,
@@ -130,14 +131,53 @@ export const App: React.FC = () => {
   const [isSearchModalOpen, setIsSearchModalOpen] = useState(false);
   const [isChangePasswordOpen, setIsChangePasswordOpen] = useState(false);
   const [lineUpInitialData, setLineUpInitialData] = useState<Partial<Candidate> | undefined>(undefined);
+  const [lineUpOpening, setLineUpOpening] = useState<Opening | null>(null);
+  const [authLoading, setAuthLoading] = useState<boolean>(() => !api.isAuthChecked());
 
   // Listen to Firebase Auth state
   useEffect(() => {
     const unsubscribe = api.onAuthStateChanged((user) => {
       setCurrentUser(user);
+      setAuthLoading(false);
     });
     return () => unsubscribe();
   }, []);
+
+  // Auth-aware URL routing guard:
+  // - Signed-in on '/' redirects cleanly to '?next=' target or '/dashboard' ('/joinings' for FINANCE)
+  // - Signed-out on a protected path redirects to '/?next=<intended>'
+  useEffect(() => {
+    if (authLoading) return;
+    const validTabs = ['dashboard', 'candidates', 'openings', 'clients', 'interviews', 'reports', 'leads', 'joinings', 'admin', 'rbac'];
+    const pathname = window.location.pathname || '/';
+
+    if (!currentUser.authenticated) {
+      if (pathname !== '/' && pathname !== '') {
+        const nextUrl = `${pathname}${window.location.search || ''}`;
+        window.history.replaceState(null, '', `/?next=${encodeURIComponent(nextUrl)}`);
+      }
+      return;
+    }
+
+    if (pathname === '/' || pathname === '') {
+      const sp = new URLSearchParams(window.location.search);
+      const nextParam = sp.get('next');
+      const fallbackTab = currentUser.role === 'FINANCE' ? 'joinings' : 'dashboard';
+
+      if (nextParam && nextParam.startsWith('/')) {
+        const [rawPath, rawSearch] = nextParam.split('?');
+        const targetTab = rawPath.replace(/^\/+/, '').split('/')[0];
+        if (validTabs.includes(targetTab) && canAccessModule(currentUser, targetTab)) {
+          window.history.replaceState(null, '', rawSearch ? `/${targetTab}?${rawSearch}` : `/${targetTab}`);
+          setActiveTab(targetTab);
+          return;
+        }
+      }
+
+      window.history.replaceState(null, '', `/${fallbackTab}`);
+      setActiveTab(fallbackTab);
+    }
+  }, [authLoading, currentUser]);
 
   // Apply dark mode class to html
   useEffect(() => {
@@ -438,7 +478,10 @@ export const App: React.FC = () => {
         (op.clientId && c.clientId === op.clientId) ||
         String(c.clientName || '').trim().toLowerCase() === String(op['Client Name'] || '').trim().toLowerCase()
     );
+    setLineUpOpening(op);
     setLineUpInitialData({
+      'Opening ID': op['Opening ID'],
+      openingId: op['Opening ID'],
       'Client Name': matchedClient?.clientName || op['Client Name'],
       clientId: op.clientId || matchedClient?.clientId || '',
       'Designation Applied': op['Position / Role'],
@@ -456,11 +499,22 @@ export const App: React.FC = () => {
 
   const handleLoginSuccess = (user: User) => {
     setCurrentUser(user);
-    if (user.role === 'FINANCE') {
-      setActiveTab('joinings');
-    } else {
-      setActiveTab('dashboard');
+    setAuthLoading(false);
+    const validTabs = ['dashboard', 'candidates', 'openings', 'clients', 'interviews', 'reports', 'leads', 'joinings', 'admin', 'rbac'];
+    const sp = new URLSearchParams(window.location.search);
+    const nextParam = sp.get('next');
+    if (nextParam && nextParam.startsWith('/')) {
+      const [rawPath, rawSearch] = nextParam.split('?');
+      const targetTab = rawPath.replace(/^\/+/, '').split('/')[0];
+      if (validTabs.includes(targetTab) && canAccessModule(user, targetTab)) {
+        window.history.replaceState(null, '', rawSearch ? `/${targetTab}?${rawSearch}` : `/${targetTab}`);
+        setActiveTab(targetTab);
+        return;
+      }
     }
+    const targetTab = user.role === 'FINANCE' ? 'joinings' : 'dashboard';
+    window.history.replaceState(null, '', `/${targetTab}`);
+    setActiveTab(targetTab);
   };
 
   const handlePasswordChanged = (updatedUser: User) => {
@@ -475,6 +529,21 @@ export const App: React.FC = () => {
   // Configuration Guard: Firebase credentials missing -> render FirebaseConfigMissing
   if (!isFirebaseConfigured()) {
     return <FirebaseConfigMissing />;
+  }
+
+  // Initial Firebase Auth resolution spinner (prevents flashing LoginPage on refresh)
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center p-4">
+        <div className="flex flex-col items-center gap-3 text-center">
+          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white shadow-md shadow-blue-500/25 font-bold text-lg tracking-wider">
+            NP
+          </div>
+          <RefreshCw className="h-5 w-5 animate-spin text-primary" />
+          <p className="text-xs font-medium text-muted-foreground">Restoring NovaPulse session...</p>
+        </div>
+      </div>
+    );
   }
 
   // Auth Guard: Unauthenticated user -> render LoginPage
@@ -509,7 +578,7 @@ export const App: React.FC = () => {
         setDarkMode={setDarkMode}
         counts={{
           candidates: activeCandidatesCount,
-          openings: openings.filter((o) => String(o.Status || '').toLowerCase() === 'open').length,
+          openings: openings.filter((o) => normalizeOpeningStatus(o.Status) === 'open').length,
           clients: clients.length,
           pendingLeads:
             livePendingLeadsCount ??
@@ -529,6 +598,7 @@ export const App: React.FC = () => {
           onOpenMobileSidebar={() => setMobileOpen(true)}
           onOpenSearch={() => setIsSearchModalOpen(true)}
           onOpenAddModal={() => {
+            setLineUpOpening(null);
             setLineUpInitialData(undefined);
             setIsAddModalOpen(true);
           }}
@@ -646,6 +716,7 @@ export const App: React.FC = () => {
                     users={rbacUsers}
                     onSelectCandidate={(id) => setSelectedCandidateId(id)}
                     onOpenAddModal={() => {
+                      setLineUpOpening(null);
                       setLineUpInitialData(undefined);
                       setIsAddModalOpen(true);
                     }}
@@ -658,8 +729,13 @@ export const App: React.FC = () => {
                   <OpeningsView
                     openings={openings}
                     clients={clients}
+                    candidates={candidates}
+                    interviews={interviews}
+                    joinings={joinings}
                     currentUser={currentUser}
                     onLineUpCandidate={handleLineUpCandidate}
+                    onSelectCandidate={(id) => setSelectedCandidateId(id)}
+                    onNavigate={handleNavigate}
                     onRefresh={() => loadAllData(true)}
                   />
                 )}
@@ -670,6 +746,7 @@ export const App: React.FC = () => {
                     openings={openings}
                     candidates={candidates}
                     joinings={joinings}
+                    interviews={interviews}
                     currentUser={currentUser}
                     onRefresh={() => loadAllData(true)}
                   />
@@ -752,15 +829,21 @@ export const App: React.FC = () => {
         onCandidateUpdated={handleCandidateUpdated}
       />
 
-      {/* Add Candidate Modal */}
+      {/* Add Candidate / Line Up Modal */}
       <AddCandidateModal
         isOpen={isAddModalOpen}
-        onClose={() => setIsAddModalOpen(false)}
+        onClose={() => {
+          setIsAddModalOpen(false);
+          setLineUpOpening(null);
+        }}
         currentUser={currentUser}
         candidates={candidates}
         dropdowns={dropdowns}
         clients={clients}
         openings={openings}
+        hrs={hrs}
+        users={rbacUsers}
+        lineUpOpening={lineUpOpening}
         initialData={lineUpInitialData}
         onCandidateAdded={() => loadAllData(true)}
       />

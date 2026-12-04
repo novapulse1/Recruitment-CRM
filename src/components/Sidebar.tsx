@@ -219,24 +219,6 @@ export const Sidebar: React.FC<SidebarProps> = ({
         </button>
       </div>
 
-      {/* Global Search Shortcut Pill (Hidden for Finance if no candidate access) */}
-      {canAccessModule(currentUser, 'candidates') && (
-        <div className="p-3">
-          <button
-            onClick={onOpenSearch}
-            className="w-full flex items-center justify-between px-3 py-2 rounded-xl border border-border bg-muted/30 hover:bg-muted text-muted-foreground text-xs font-medium transition-all group"
-          >
-            <div className="flex items-center gap-2">
-              <Search className="h-3.5 w-3.5 text-muted-foreground group-hover:text-primary transition-colors" />
-              <span>Search candidates...</span>
-            </div>
-            <kbd className="inline-flex items-center gap-0.5 rounded border border-border bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground font-mono">
-              Ctrl K
-            </kbd>
-          </button>
-        </div>
-      )}
-
       {/* Navigation Links Area */}
       <div className="flex-1 overflow-y-auto px-3 py-2 space-y-6 scrollbar-thin">
         {/* Main Workspace Navigation */}

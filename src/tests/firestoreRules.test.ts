@@ -41,9 +41,11 @@ describe('Firestore Security Rules Policy Clauses', () => {
     assert.match(auditsBlock, /allow update, delete:\s*if\s*false;/);
   });
 
-  it('allows recruiter counter allocation on config/counters and admin updates on config/health', () => {
+  it('allows recruiter counter allocation on counters/* and config/counters, and admin updates on config/health', () => {
+    const dedicatedCountersBlock = extractBlock('match /counters/{counterId}');
     const countersBlock = extractBlock('match /config/counters');
     const healthBlock = extractBlock('match /config/health');
+    assert.match(dedicatedCountersBlock, /allow create, update:\s*if\s*isRecruiter\(\);/);
     assert.match(countersBlock, /allow create, update:\s*if\s*isRecruiter\(\);/);
     assert.match(countersBlock, /allow delete:\s*if\s*false;/);
     assert.match(healthBlock, /allow create, update:\s*if\s*isAdmin\(\) \|\| isManager\(\);/);

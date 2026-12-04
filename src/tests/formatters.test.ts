@@ -11,7 +11,13 @@ import {
   formatPhoneLinkTel,
   calcRate,
   getRateColorClass,
-  calculateInterviewTimeBucket
+  calculateInterviewTimeBucket,
+  normalizeOpeningStatus,
+  formatOpeningStatusLabel,
+  formatOpeningSalaryDisplay,
+  toTitleCaseRole,
+  matchesFuzzySearch,
+  formatDateDDMMYYYY
 } from '../utils/formatters.ts';
 
 describe('Formatters & Normalizers', () => {
@@ -142,6 +148,43 @@ describe('Formatters & Normalizers', () => {
       assert.ok(getRateColorClass(25, 100).includes('amber'));
       assert.ok(getRateColorClass(12, 1051).includes('red'));
       assert.ok(getRateColorClass(0, 0).includes('muted'));
+    });
+  });
+
+  describe('Opening Status Enum, Salary Display, Fuzzy Search & dd/mm/yyyy Formatting', () => {
+    it('unifies Hold / On Hold / Open / Closed statuses into open | on_hold | closed enum', () => {
+      assert.strictEqual(normalizeOpeningStatus('Open'), 'open');
+      assert.strictEqual(normalizeOpeningStatus('Hold'), 'on_hold');
+      assert.strictEqual(normalizeOpeningStatus('On Hold'), 'on_hold');
+      assert.strictEqual(normalizeOpeningStatus('on_hold'), 'on_hold');
+      assert.strictEqual(normalizeOpeningStatus('Closed'), 'closed');
+      assert.strictEqual(formatOpeningStatusLabel('Hold'), 'On Hold');
+    });
+
+    it('formats Indian monthly salary cleanly and returns empty string when unset', () => {
+      assert.strictEqual(formatOpeningSalaryDisplay({ salaryMin: 18000, salaryMax: 25000 }), '₹18,000 – ₹25,000');
+      assert.strictEqual(formatOpeningSalaryDisplay({ 'Salary Slab (₹ / month)': '30000' }), '₹30,000');
+      assert.strictEqual(formatOpeningSalaryDisplay({ 'Salary Slab (₹ / month)': 'Not disclosed' }), '');
+      assert.strictEqual(formatOpeningSalaryDisplay({ 'Salary Slab (₹ / month)': '' }), '');
+    });
+
+    it('Title Cases roles while preserving acronyms and existing data spellings', () => {
+      assert.strictEqual(toTitleCaseRole('MIS Executive'), 'MIS Executive');
+      assert.strictEqual(toTitleCaseRole('inventry or stock manager'), 'Inventry or Stock Manager');
+      assert.strictEqual(toTitleCaseRole('EA'), 'EA');
+    });
+
+    it('matches fuzzy typo queries (fabric->febric, inventory->inventry, karol, excel)', () => {
+      assert.strictEqual(matchesFuzzySearch('fabric', ['Retail febric sales', 'Hasthkala']), true);
+      assert.strictEqual(matchesFuzzySearch('inventory', ['inventry or stock manager', 'Fabiano Appliances']), true);
+      assert.strictEqual(matchesFuzzySearch('karol', ['Delhi (Karol Bagh)', 'Basecop']), true);
+      assert.strictEqual(matchesFuzzySearch('excel', ['Advanced Excel (VLOOKUP)', 'MIS Executive']), true);
+      assert.strictEqual(matchesFuzzySearch('java', ['Retail febric sales', 'Hasthkala']), false);
+    });
+
+    it('formats dates as Indian dd/mm/yyyy in Asia/Kolkata', () => {
+      assert.strictEqual(formatDateDDMMYYYY('2026-12-04'), '04/12/2026');
+      assert.strictEqual(formatDateDDMMYYYY('05-Dec-2026'), '05/12/2026');
     });
   });
 });

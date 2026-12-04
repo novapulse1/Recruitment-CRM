@@ -158,6 +158,12 @@ service cloud.firestore {
     }
 
     // 12. System Configuration & Integrity Counters
+    match /counters/{counterId} {
+      allow read: if isSignedIn();
+      allow create, update: if isRecruiter();
+      allow delete: if false;
+    }
+
     match /config/counters {
       allow read: if isSignedIn();
       allow create, update: if isRecruiter();

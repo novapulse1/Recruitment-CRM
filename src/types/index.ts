@@ -96,6 +96,8 @@ export interface Candidate {
   'Record Status': string;
   'Industry': string;
   clientId?: string;
+  openingId?: string;
+  'Opening ID'?: string;
   isTest?: boolean;
   is_test?: boolean | string;
   [key: string]: any;
@@ -104,7 +106,7 @@ export interface Candidate {
 export interface Opening {
   _rowIndex?: number;
   'Opening ID': string;
-  'Status': 'Open' | 'Closed' | 'Hold' | string;
+  'Status': 'open' | 'on_hold' | 'closed' | 'Open' | 'Closed' | 'Hold' | 'On Hold' | string;
   'Posted On': string;
   'Position / Role': string;
   'Client Name': string;
@@ -115,6 +117,10 @@ export interface Opening {
   'Qualification': string;
   'Experience Required': string;
   'Salary Slab (₹ / month)': string;
+  salaryMin?: number | null;
+  salaryMax?: number | null;
+  salaryNotes?: string;
+  notes?: string;
   'No. of Vacancies': string | number;
   'Shift / Timings': string;
   'Working Days': string;

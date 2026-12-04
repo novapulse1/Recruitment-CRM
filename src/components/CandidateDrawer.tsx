@@ -38,6 +38,7 @@ import {
   shouldAutoConnectCandidate,
   validateInterviewSchedulingFields
 } from '../utils/formatters';
+import { DateInputIN } from './DateInputIN';
 import { getAssignableRecruiters, resolveRecruiterByNameOrEmail } from '../utils/crmMetrics';
 
 interface CandidateDrawerProps {
@@ -758,14 +759,13 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
                       <div>
                         <label className="block text-xs font-semibold text-foreground mb-1">
-                          Interview Date *
+                          Interview Date * (dd/mm/yyyy)
                         </label>
-                        <input
-                          type="date"
-                          value={formData['Interview Date'] ? formData['Interview Date'].split('T')[0] : ''}
-                          onChange={(e) => handleFieldChange('Interview Date', e.target.value)}
+                        <DateInputIN
+                          value={formData['Interview Date'] || ''}
+                          onChange={(iso) => handleFieldChange('Interview Date', iso)}
                           disabled={!isFieldEditable('Interview Date')}
-                          className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
+                          className="px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                         />
                       </div>
                       <div>
@@ -813,13 +813,12 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
-                      <label className="block text-xs font-semibold text-foreground mb-1.5">Interview Date</label>
-                      <input
-                        type="date"
-                        value={formData['Interview Date'] ? formData['Interview Date'].split('T')[0] : ''}
-                        onChange={(e) => handleFieldChange('Interview Date', e.target.value)}
+                      <label className="block text-xs font-semibold text-foreground mb-1.5">Interview Date (dd/mm/yyyy)</label>
+                      <DateInputIN
+                        value={formData['Interview Date'] || ''}
+                        onChange={(iso) => handleFieldChange('Interview Date', iso)}
                         disabled={!isFieldEditable('Interview Date')}
-                        className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
+                        className="px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                       />
                     </div>
 
@@ -883,13 +882,12 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     </div>
 
                     <div>
-                      <label className="block text-xs font-semibold text-foreground mb-1.5">Joining Date</label>
-                      <input
-                        type="date"
-                        value={formData['Joining Date'] ? formData['Joining Date'].split('T')[0] : ''}
-                        onChange={(e) => handleFieldChange('Joining Date', e.target.value)}
+                      <label className="block text-xs font-semibold text-foreground mb-1.5">Joining Date (dd/mm/yyyy)</label>
+                      <DateInputIN
+                        value={formData['Joining Date'] || ''}
+                        onChange={(iso) => handleFieldChange('Joining Date', iso)}
                         disabled={!isFieldEditable('Joining Date')}
-                        className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
+                        className="px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                       />
                     </div>
                   </div>

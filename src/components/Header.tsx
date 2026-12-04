@@ -26,7 +26,7 @@ export const Header: React.FC<HeaderProps> = ({
       case 'candidates':
         return 'Candidate Master';
       case 'openings':
-        return 'Active Job Openings';
+        return 'Openings';
       case 'clients':
         return 'Client Accounts & Commercials';
       case 'interviews':
@@ -105,12 +105,18 @@ export const Header: React.FC<HeaderProps> = ({
         </button>
 
         <div className="min-w-0 flex-1">
-          <h1
-            title={getTabTitle()}
-            className="text-base sm:text-lg font-bold text-foreground leading-tight tracking-tight truncate sm:whitespace-nowrap"
-          >
-            {getTabTitle()}
-          </h1>
+          {activeTab === 'openings' ? (
+            <div className="text-xs font-semibold text-muted-foreground uppercase tracking-wider truncate">
+              Workspace · {getTabTitle()}
+            </div>
+          ) : (
+            <h1
+              title={getTabTitle()}
+              className="text-base sm:text-lg font-bold text-foreground leading-tight tracking-tight truncate sm:whitespace-nowrap"
+            >
+              {getTabTitle()}
+            </h1>
+          )}
           <p className="text-[11px] text-muted-foreground hidden sm:block truncate">
             Connected to Central Recruitment Database
           </p>

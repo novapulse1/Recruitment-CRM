@@ -140,6 +140,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
   });
   const [columnMenuOpen, setColumnMenuOpen] = useState(false);
   const [exportMenuOpen, setExportMenuOpen] = useState(false);
+  const [moreActionsOpen, setMoreActionsOpen] = useState(false);
   const [csvImportOpen, setCsvImportOpen] = useState(false);
 
   // Helper to synchronize URL query parameters
@@ -748,10 +749,10 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
   return (
     <div className="space-y-4">
       {/* Top Action Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-bold text-foreground flex items-center gap-2">
-            <Users className="h-5 w-5 text-primary" />
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <h1 className="text-xl font-bold text-foreground flex items-center gap-2 whitespace-nowrap">
+            <Users className="h-5 w-5 text-primary shrink-0" />
             Candidate Master
           </h1>
           <p className="text-xs text-muted-foreground">
@@ -785,104 +786,180 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
             </button>
           </div>
 
-          {/* Refresh */}
-          <button
-            type="button"
-            onClick={onRefresh}
-            className="p-2 rounded-lg border border-border hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
-            title="Refresh candidate data"
-            aria-label="Refresh candidate data"
-          >
-            <RefreshCw className="h-4 w-4" />
-          </button>
-
-          {/* Column Toggle (Grid view only) */}
-          {viewMode === 'grid' && (
-            <div className="relative">
-              <button
-                onClick={() => setColumnMenuOpen(!columnMenuOpen)}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border hover:bg-muted text-xs font-medium text-foreground transition-colors"
-              >
-                <Columns className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Columns</span>
-              </button>
-
-              {columnMenuOpen && (
-                <div className="absolute right-0 mt-2 w-48 rounded-xl border border-border bg-card p-2 shadow-xl z-20 space-y-1">
-                  <div className="text-[11px] font-semibold text-muted-foreground px-2 py-1">Toggle Columns</div>
-                  {Object.keys(visibleColumns).map((col) => (
-                    <label
-                      key={col}
-                      className="flex items-center gap-2 px-2 py-1 rounded-md text-xs hover:bg-muted cursor-pointer"
-                    >
-                      <input
-                        type="checkbox"
-                        checked={visibleColumns[col]}
-                        onChange={(e) =>
-                          setVisibleColumns({ ...visibleColumns, [col]: e.target.checked })
-                        }
-                        className="rounded border-border text-primary"
-                      />
-                      <span>{col}</span>
-                    </label>
-                  ))}
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* CSV Export Dropdown (Admin only) */}
-          {isAdmin && (
-            <div className="relative">
-              <button
-                onClick={() => setExportMenuOpen(!exportMenuOpen)}
-                className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border hover:bg-muted text-xs font-medium text-foreground transition-colors"
-                title="Export Candidates to CSV"
-              >
-                <Download className="h-3.5 w-3.5" />
-                <span className="hidden sm:inline">Export CSV</span>
-              </button>
-
-              {exportMenuOpen && (
-                <div className="absolute right-0 mt-2 w-56 rounded-xl border border-border bg-card p-2 shadow-xl z-20 space-y-1">
-                  <div className="text-[11px] font-semibold text-muted-foreground px-2 py-1">Export Options</div>
-                  <button
-                    onClick={() => runExport('filtered')}
-                    className="w-full text-left px-2 py-1.5 rounded-md text-xs hover:bg-muted flex items-center justify-between text-foreground"
-                  >
-                    <span>Export filtered</span>
-                    <span className="font-mono text-[10px] text-muted-foreground">({filteredCandidates.length})</span>
-                  </button>
-                  <button
-                    onClick={() => runExport('all')}
-                    className="w-full text-left px-2 py-1.5 rounded-md text-xs hover:bg-muted flex items-center justify-between text-foreground"
-                  >
-                    <span>Export all</span>
-                    <span className="font-mono text-[10px] text-muted-foreground">({candidates.length})</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* CSV Import Button (Admin only) */}
-          {isAdmin && (
+          {/* Desktop Secondary Actions (>= 1100px) */}
+          <div className="hidden min-[1100px]:flex items-center gap-2">
+            {/* Refresh */}
             <button
-              onClick={() => setCsvImportOpen(true)}
-              className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border hover:bg-muted text-xs font-medium text-foreground transition-colors"
-              title="Import Candidates from CSV"
+              type="button"
+              onClick={onRefresh}
+              className="p-2 rounded-lg border border-border hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
+              title="Refresh candidate data"
+              aria-label="Refresh candidate data"
             >
-              <UploadCloud className="h-3.5 w-3.5" />
-              <span className="hidden sm:inline">Import CSV</span>
+              <RefreshCw className="h-4 w-4" />
             </button>
-          )}
+
+            {/* Column Toggle (Grid view only) */}
+            {viewMode === 'grid' && (
+              <div className="relative">
+                <button
+                  onClick={() => setColumnMenuOpen(!columnMenuOpen)}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border hover:bg-muted text-xs font-medium text-foreground transition-colors"
+                >
+                  <Columns className="h-3.5 w-3.5" />
+                  <span>Columns</span>
+                </button>
+
+                {columnMenuOpen && (
+                  <div className="absolute right-0 mt-2 w-48 rounded-xl border border-border bg-card p-2 shadow-xl z-20 space-y-1">
+                    <div className="text-[11px] font-semibold text-muted-foreground px-2 py-1">Toggle Columns</div>
+                    {Object.keys(visibleColumns).map((col) => (
+                      <label
+                        key={col}
+                        className="flex items-center gap-2 px-2 py-1 rounded-md text-xs hover:bg-muted cursor-pointer"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={visibleColumns[col]}
+                          onChange={(e) =>
+                            setVisibleColumns({ ...visibleColumns, [col]: e.target.checked })
+                          }
+                          className="rounded border-border text-primary"
+                        />
+                        <span>{col}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* CSV Export Dropdown (Admin only) */}
+            {isAdmin && (
+              <div className="relative">
+                <button
+                  onClick={() => setExportMenuOpen(!exportMenuOpen)}
+                  className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border hover:bg-muted text-xs font-medium text-foreground transition-colors"
+                  title="Export Candidates to CSV"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>Export CSV</span>
+                </button>
+
+                {exportMenuOpen && (
+                  <div className="absolute right-0 mt-2 w-56 rounded-xl border border-border bg-card p-2 shadow-xl z-20 space-y-1">
+                    <div className="text-[11px] font-semibold text-muted-foreground px-2 py-1">Export Options</div>
+                    <button
+                      onClick={() => runExport('filtered')}
+                      className="w-full text-left px-2 py-1.5 rounded-md text-xs hover:bg-muted flex items-center justify-between text-foreground"
+                    >
+                      <span>Export filtered</span>
+                      <span className="font-mono text-[10px] text-muted-foreground">({filteredCandidates.length})</span>
+                    </button>
+                    <button
+                      onClick={() => runExport('all')}
+                      className="w-full text-left px-2 py-1.5 rounded-md text-xs hover:bg-muted flex items-center justify-between text-foreground"
+                    >
+                      <span>Export all</span>
+                      <span className="font-mono text-[10px] text-muted-foreground">({candidates.length})</span>
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* CSV Import Button (Admin only) */}
+            {isAdmin && (
+              <button
+                onClick={() => setCsvImportOpen(true)}
+                className="flex items-center gap-1.5 px-3 py-2 rounded-lg border border-border hover:bg-muted text-xs font-medium text-foreground transition-colors"
+                title="Import Candidates from CSV"
+              >
+                <UploadCloud className="h-3.5 w-3.5" />
+                <span>Import CSV</span>
+              </button>
+            )}
+          </div>
+
+          {/* Overflow Menu (< 1100px) */}
+          <div className="relative min-[1100px]:hidden">
+            <button
+              type="button"
+              onClick={() => setMoreActionsOpen((v) => !v)}
+              aria-label="More candidate actions"
+              title="More actions"
+              className="p-2 rounded-lg border border-border hover:bg-muted text-muted-foreground hover:text-foreground transition-colors"
+            >
+              <MoreHorizontal className="h-4 w-4" />
+            </button>
+            {moreActionsOpen && (
+              <div className="absolute right-0 mt-2 w-48 rounded-xl border border-border bg-card p-1.5 shadow-xl z-30 space-y-1 text-xs">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoreActionsOpen(false);
+                    onRefresh();
+                  }}
+                  className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-muted flex items-center gap-2 text-foreground"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" /> Refresh Data
+                </button>
+                {viewMode === 'grid' && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMoreActionsOpen(false);
+                      setColumnMenuOpen((v) => !v);
+                    }}
+                    className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-muted flex items-center gap-2 text-foreground"
+                  >
+                    <Columns className="h-3.5 w-3.5" /> Toggle Columns
+                  </button>
+                )}
+                {isAdmin && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreActionsOpen(false);
+                        runExport('filtered');
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-muted flex items-center gap-2 text-foreground"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Export Filtered CSV
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreActionsOpen(false);
+                        runExport('all');
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-muted flex items-center gap-2 text-foreground"
+                    >
+                      <Download className="h-3.5 w-3.5" /> Export All CSV
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMoreActionsOpen(false);
+                        setCsvImportOpen(true);
+                      }}
+                      className="w-full text-left px-2.5 py-2 rounded-lg hover:bg-muted flex items-center gap-2 text-foreground"
+                    >
+                      <UploadCloud className="h-3.5 w-3.5" /> Import CSV
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
 
           {/* Add Candidate Button */}
           <button
             onClick={onOpenAddModal}
-            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-md shadow-primary/20 transition-colors"
+            className="flex items-center gap-1.5 px-4 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-md shadow-primary/20 transition-colors whitespace-nowrap"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-4 w-4 shrink-0" />
             <span>{currentUser.role === 'HR' ? 'Submit Lead' : 'Add Candidate'}</span>
           </button>
         </div>
