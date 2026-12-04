@@ -40,7 +40,7 @@ export const STANDARD_FIELDS: StandardFieldDef[] = [
   {
     key: 'Designation Applied',
     label: 'Designation Applied',
-    aliases: ['designationapplied', 'designation', 'role', 'position', 'jobrole', 'profile', 'appliedfor']
+    aliases: ['designationapplied', 'designation', 'role', 'position', 'jobrole', 'jobtitle', 'appliedfor', 'department', 'profile']
   },
   {
     key: 'Current Location',
@@ -75,12 +75,17 @@ export const STANDARD_FIELDS: StandardFieldDef[] = [
   {
     key: 'Client Name',
     label: 'Client Name',
-    aliases: ['clientname', 'client', 'company', 'companyname', 'organization']
+    aliases: ['clientname', 'client', 'company', 'companyname', 'organization', 'account', 'process', 'employer']
   },
   {
     key: 'Assigned HR',
     label: 'Assigned HR',
-    aliases: ['assignedhr', 'hr', 'recruiter', 'assignedrecruiter', 'hrname', 'recruitername']
+    aliases: ['assignedhr', 'hr', 'recruiter', 'assignedrecruiter', 'hrname', 'recruitername', 'owner', 'assignedto']
+  },
+  {
+    key: 'HR Email',
+    label: 'HR Email',
+    aliases: ['hremail', 'recruiteremail', 'emailhr', 'owneremail']
   },
   {
     key: 'Pipeline Stage',
@@ -110,6 +115,6 @@ export const STANDARD_FIELDS: StandardFieldDef[] = [
   {
     key: 'Industry',
     label: 'Industry',
-    aliases: ['industry', 'domain', 'sector']
+    aliases: ['industry', 'industrysector', 'domain', 'sector', 'vertical', 'category']
   }
 ];

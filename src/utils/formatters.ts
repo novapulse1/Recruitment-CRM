@@ -354,6 +354,72 @@ export function normalizePersonName(name: string | null | undefined): string {
     .join(' ');
 }
 
+export const DEFAULT_ROLE_FALLBACK = '-';
+
+/**
+ * Unified Role display formatter shared across Candidates, Interviews, Reports, and Drawers.
+ */
+export function formatRoleDisplay(role: string | null | undefined): string {
+  const s = String(role || '').trim();
+  if (!s || s === '-' || s.toLowerCase() === 'general' || s.toLowerCase() === 'n/a') {
+    return DEFAULT_ROLE_FALLBACK;
+  }
+  return s;
+}
+
+const AUTO_CONNECT_DISPOSITIONS = new Set(['interested', 'call back', 'callback', 'not interested']);
+
+/**
+ * Returns true when a candidate's disposition or pipeline stage proves call connectivity occurred.
+ */
+export function shouldAutoConnectCandidate(record: Record<string, any> | null | undefined): boolean {
+  if (!record) return false;
+  const disp = String(record['Calling Disposition'] || '').trim().toLowerCase();
+  const subDisp = String(record['Sub-Disposition'] || '').trim().toLowerCase();
+  const stage = String(record['Pipeline Stage'] || '').trim().toLowerCase();
+  const intStatus = String(record['Interview Status'] || '').trim().toLowerCase();
+  const selStatus = String(record['Selection Status'] || '').trim().toLowerCase();
+  const joinStatus = String(record['Joining Status'] || '').trim().toLowerCase();
+
+  if (AUTO_CONNECT_DISPOSITIONS.has(disp)) return true;
+  if (subDisp === 'interview schedule' || subDisp === 'interested' || subDisp === 'call back') return true;
+  if (
+    stage === 'interested' ||
+    stage.includes('interview') ||
+    stage.includes('selected') ||
+    stage.includes('selection') ||
+    stage.includes('joining') ||
+    stage === 'joined'
+  ) {
+    return true;
+  }
+  if (intStatus === 'attended' || selStatus === 'selected' || joinStatus === 'joined') return true;
+  return false;
+}
+
+/**
+ * Computes automatic Pipeline Stage when Assigned HR is added or removed.
+ */
+export function resolveAutoPipelineStage(params: {
+  assignedHR?: string | null;
+  currentStage?: string | null;
+  previousHR?: string | null;
+}): string | undefined {
+  const hr = String(params.assignedHR || '').trim();
+  const prevHr = String(params.previousHR || '').trim();
+  const stage = String(params.currentStage || '').trim();
+  const hasHR = Boolean(hr && hr !== '-' && hr.toLowerCase() !== 'unassigned');
+  const hadHR = Boolean(prevHr && prevHr !== '-' && prevHr.toLowerCase() !== 'unassigned');
+
+  if (hasHR && (!stage || stage.toLowerCase() === 'unassigned')) {
+    return 'Assigned – Not Called';
+  }
+  if (!hasHR && hadHR && (!stage || stage === 'Assigned – Not Called')) {
+    return 'Unassigned';
+  }
+  return undefined;
+}
+
 /**
  * Normalizes Connect Status across drawer, filters, dashboard, and migrations
  * into the canonical enum ('Connect' | 'Not Connect' | 'Pending').
@@ -589,4 +655,81 @@ export function calculateInterviewTimeBucket(
   if (diffDays === 1) return 'Tomorrow';
   if (diffDays <= 7) return 'This Week';
   return 'Upcoming';
+}
+
+/**
+ * Returns true if the interview falls in the current 7-day IST window [today .. today + 6 days]
+ * AND is not overdue/past — ensuring "This Week" always includes Today and Tomorrow.
+ */
+export function isInterviewInThisWeekIST(
+  interviewDateStr: string | null | undefined,
+  interviewStatusOrOverdue?: string | boolean | null,
+  referenceNow: Date = new Date()
+): boolean {
+  if (!interviewDateStr || interviewDateStr.trim() === '-' || interviewDateStr.trim() === '') {
+    return false;
+  }
+  const overdue =
+    typeof interviewStatusOrOverdue === 'boolean'
+      ? interviewStatusOrOverdue
+      : isInterviewOverdue(interviewDateStr, interviewStatusOrOverdue, referenceNow);
+  if (overdue) {
+    return false;
+  }
+  const d = parseDateIST(interviewDateStr);
+  if (!d) return false;
+  const currentToday = getTodayIST(referenceNow);
+  const diffDays = getDaysDifference(currentToday, d);
+  return diffDays >= 0 && diffDays <= 6;
+}
+
+/**
+ * Validates that scheduling an interview has all required business fields
+ * (Client Name, Assigned HR, Candidate Role/Designation, and Interview Date when requested).
+ */
+export function validateInterviewSchedulingFields(params: {
+  clientName?: string | null;
+  assignedHR?: string | null;
+  designation?: string | null;
+  interviewDate?: string | null;
+  requireDate?: boolean;
+}): { valid: boolean; error?: string; normalized: { clientName: string; assignedHR: string; designation: string } } {
+  const clientName = String(params.clientName || '').trim();
+  const assignedHR = String(params.assignedHR || '').trim();
+  const designation = formatRoleDisplay(params.designation);
+  const interviewDate = String(params.interviewDate || '').trim();
+
+  if (params.requireDate && (!interviewDate || interviewDate === '-')) {
+    return {
+      valid: false,
+      error: 'Interview Date is required when scheduling an interview.',
+      normalized: { clientName, assignedHR, designation }
+    };
+  }
+  if (!clientName || clientName === '-' || clientName.toLowerCase() === 'client not set') {
+    return {
+      valid: false,
+      error: 'Cannot schedule interview: Client Name is required.',
+      normalized: { clientName, assignedHR, designation }
+    };
+  }
+  if (!assignedHR || assignedHR === '-' || assignedHR.toLowerCase() === 'unassigned') {
+    return {
+      valid: false,
+      error: 'Cannot schedule interview: Assigned HR is required.',
+      normalized: { clientName, assignedHR, designation }
+    };
+  }
+  if (!designation || designation === '-') {
+    return {
+      valid: false,
+      error: 'Cannot schedule interview: Candidate Role / Designation is required.',
+      normalized: { clientName, assignedHR, designation }
+    };
+  }
+
+  return {
+    valid: true,
+    normalized: { clientName, assignedHR, designation }
+  };
 }

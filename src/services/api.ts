@@ -19,6 +19,7 @@ import { doc, getDoc, setDoc, updateDoc, collection, query, where, getDocs } fro
 import { auth, db, isFirebaseConfigured } from './firebase';
 import * as firestoreService from './firestoreService';
 import { ROLE_PERMISSIONS, can } from './permissions';
+import { formatDateTimeIST } from '../utils/formatters';
 import type {
   Candidate,
   Client,
@@ -230,7 +231,7 @@ class ApiClient {
 
       // Audit Log
       await firestoreService.logAuditEntry({
-        Timestamp: new Date().toLocaleString('en-GB'),
+        Timestamp: formatDateTimeIST(new Date()),
         'Candidate ID': 'AUTH',
         'Candidate Name': emailToUse,
         'Previous Value': 'Unauthenticated',

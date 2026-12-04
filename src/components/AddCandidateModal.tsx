@@ -15,7 +15,14 @@ import type { Candidate, Client, DropdownOption, Opening, User } from '../types'
 import { PIPELINE_STAGES, type PipelineStage } from '../config';
 import { api } from '../services/api';
 import { can } from '../services/permissions';
-import { normalizePhoneNumber, isValidIndianMobile, normalizePersonName } from '../utils/formatters';
+import {
+  normalizePhoneNumber,
+  isValidIndianMobile,
+  normalizePersonName,
+  resolveAutoPipelineStage,
+  shouldAutoConnectCandidate,
+  validateInterviewSchedulingFields
+} from '../utils/formatters';
 
 interface AddCandidateModalProps {
   isOpen: boolean;
@@ -140,11 +147,20 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
 
     const next = { ...formData, [field]: sanitizedValue };
 
-    // Auto-transition: Assigning an HR moves stage from Unassigned to Assigned – Not Called
-    if (field === 'Assigned HR' && sanitizedValue) {
-      if (!formData['Pipeline Stage'] || formData['Pipeline Stage'] === 'Unassigned') {
-        next['Pipeline Stage'] = 'Assigned – Not Called';
+    // Auto-transition: Assigning/unassigning HR syncs Unassigned <-> Assigned – Not Called
+    if (field === 'Assigned HR') {
+      const autoStage = resolveAutoPipelineStage({
+        assignedHR: sanitizedValue,
+        currentStage: formData['Pipeline Stage'],
+        previousHR: formData['Assigned HR']
+      });
+      if (autoStage) {
+        next['Pipeline Stage'] = autoStage;
       }
+    }
+
+    if (shouldAutoConnectCandidate(next)) {
+      next['Connect Status'] = 'Connect';
     }
 
     setFormData(next);
@@ -180,17 +196,31 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
     }
 
     if (formData['Pipeline Stage'] === 'Interview Scheduled') {
-      if (!formData['Interview Date'] || formData['Interview Date'].trim() === '-' || formData['Interview Date'].trim() === '') {
-        alert('Interview Date is required when Pipeline Stage is Interview Scheduled.');
+      const ivCheck = validateInterviewSchedulingFields({
+        clientName: formData['Client Name'],
+        assignedHR: formData['Assigned HR'],
+        designation: formData['Designation Applied'],
+        interviewDate: formData['Interview Date'],
+        requireDate: true
+      });
+      if (!ivCheck.valid) {
+        alert(ivCheck.error);
         return;
       }
     }
 
+    const autoStage = resolveAutoPipelineStage({
+      assignedHR: formData['Assigned HR'],
+      currentStage: formData['Pipeline Stage']
+    });
+    const nextStage = autoStage || formData['Pipeline Stage'];
     const payload: Partial<Candidate> = {
       ...formData,
       'Candidate Name': cleanedName,
       'Mobile Number': phoneDigits,
-      'Alternate Mobile': altPhoneDigits
+      'Alternate Mobile': altPhoneDigits,
+      'Pipeline Stage': nextStage,
+      ...(shouldAutoConnectCandidate({ ...formData, 'Pipeline Stage': nextStage }) ? { 'Connect Status': 'Connect' } : {})
     };
 
     const isSuperAdmin = currentUser.role === 'SUPER_ADMIN';

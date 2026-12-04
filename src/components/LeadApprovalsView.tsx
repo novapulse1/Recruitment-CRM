@@ -20,7 +20,7 @@ import {
 import type { LeadItem, HRRecord, User as AuthUser } from '../types';
 import { api } from '../services/api';
 import { can } from '../services/permissions';
-import { formatDateTimeIST } from '../utils/formatters';
+import { formatDateTimeIST, formatRoleDisplay } from '../utils/formatters';
 
 interface LeadApprovalsViewProps {
   leads: LeadItem[];
@@ -229,7 +229,7 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
                         <div className="text-[11px]">{lead['Email ID'] || '-'}</div>
                       </td>
                       <td className="p-3 text-foreground whitespace-nowrap">
-                        <div className="font-medium">{lead['Designation'] || 'General'}</div>
+                        <div className="font-medium">{formatRoleDisplay(lead['Designation'])}</div>
                         <div className="text-[11px] text-muted-foreground">{lead['Client Name'] || '-'}</div>
                       </td>
                       <td className="p-3 text-muted-foreground whitespace-nowrap">

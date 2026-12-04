@@ -1,6 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert';
-import type { Candidate, Client } from '../types';
+import type { Candidate, Client, HRRecord } from '../types';
 import { validateAndNormalizeCsvRows, buildCsvImportPlan, chunkArray } from '../utils/csvImportEngine.ts';
 
 describe('CSV Import Engine (ID preservation, Upsert, Validation & Normalization)', () => {
@@ -170,5 +170,67 @@ describe('CSV Import Engine (ID preservation, Upsert, Validation & Normalization
     assert.strictEqual(chunkArray(items, 450)[0].length, 450);
     assert.strictEqual(chunkArray(items, 450)[2].length, 50);
     assert.strictEqual(chunkArray(items.slice(0, 65), 30).length, 3);
+  });
+
+  it('auto-resolves HR Email, assigns Assigned – Not Called when HR present, auto-connects progressed rows, and counts missing optional fields', () => {
+    const rawRows = [
+      {
+        'Candidate ID': '',
+        'Candidate Name': 'Ritu Sharma!!',
+        'Mobile Number': '9822334455',
+        'Email ID': 'ritu@example.com',
+        'Role': 'Telecaller',
+        'Client Name': 'HDFC Bank',
+        'Assigned HR': 'Ayushi Thapa',
+        'Calling Disposition': 'Interested',
+        'Connect Status': 'Pending'
+      },
+      {
+        'Candidate ID': '',
+        'Candidate Name': 'Aman Gupta',
+        'Mobile Number': '9822334466',
+        'Email ID': '',
+        'Role': '',
+        'Client Name': '',
+        'Assigned HR': '',
+        'Calling Disposition': '',
+        'Connect Status': ''
+      }
+    ];
+
+    const extendedMapping = {
+      ...mapping,
+      'Assigned HR': 'Assigned HR',
+      'Calling Disposition': 'Calling Disposition'
+    };
+
+    const validated = validateAndNormalizeCsvRows({
+      rawRows,
+      columnMapping: extendedMapping,
+      existingCandidates,
+      availableClientNames: ['HDFC Bank'],
+      uniqueHRs: ['Ayushi Thapa'],
+      hrs: [{ 'HR ID': 'HR-1', 'HR Name': 'Ayushi Thapa', 'HR Email': 'ayushithapa58@gmail.com', 'Active Status': 'Active' } as HRRecord],
+      allowedRoles: ['Telecaller']
+    });
+
+    assert.strictEqual(validated[0].extracted['Candidate Name'], 'Ritu Sharma');
+    assert.strictEqual(validated[0].extracted['HR Email'], 'ayushithapa58@gmail.com');
+    assert.strictEqual(validated[0].extracted['Pipeline Stage'], 'Assigned – Not Called');
+    assert.strictEqual(validated[0].extracted['Connect Status'], 'Connect');
+
+    assert.strictEqual(validated[1].extracted['Pipeline Stage'], 'Unassigned');
+
+    const plan = buildCsvImportPlan({
+      validatedRows: validated,
+      duplicateStrategy: 'skip',
+      clients,
+      detectedByEmail: 'admin@novapulse.co.in'
+    });
+
+    assert.strictEqual(plan.missingFieldCounts.missingClient, 1);
+    assert.strictEqual(plan.missingFieldCounts.missingHR, 1);
+    assert.strictEqual(plan.missingFieldCounts.missingRole, 1);
+    assert.strictEqual(plan.missingFieldCounts.missingIndustry, 2);
   });
 });

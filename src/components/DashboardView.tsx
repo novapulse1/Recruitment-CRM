@@ -130,8 +130,8 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   }, [safeClients]);
 
   const monthOptions = useMemo(
-    () => getAvailableMonthOptions(safeCandidates),
-    [safeCandidates]
+    () => getAvailableMonthOptions([...safeCandidates, ...safeInterviews, ...safeJoinings]),
+    [safeCandidates, safeInterviews, safeJoinings]
   );
 
   // Filter candidates based on dashboard selections (excluding test records)
@@ -253,10 +253,12 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const interviewMetrics = analytics.interviewHealth;
 
   // Live Recruiter Productivity Leaderboard synced with active filters
+  const hasLeaderboardFilter = Boolean(filterHR || filterClient || selectedMonth !== 'All');
   const leaderboardRows = useMemo(() => {
+    if (hasLeaderboardFilter) return analytics.leaderboard;
     if (analytics.leaderboard.length > 0) return analytics.leaderboard;
     return metrics?.leaderboard || [];
-  }, [analytics.leaderboard, metrics]);
+  }, [analytics.leaderboard, metrics, hasLeaderboardFilter]);
 
   // Drop Reasons Breakdown (Filtered to true negative drop/rejections only)
   const activeDropReasons = useMemo(() => {
@@ -660,9 +662,24 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                   <IndianRupee className="h-4 w-4 text-emerald-600" />
                   Commercial Health & Cashflow
                 </h3>
-                <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
-                  Billing Active
-                </span>
+                {commercialHealth.paidRevenue > 0 ||
+                commercialHealth.pendingDue > 0 ||
+                commercialHealth.totalInvoiced > 0 ||
+                commercialHealth.notRaised > 0 ||
+                commercialHealth.projectedSelected > 0 ||
+                safeJoinings.some(
+                  (j) =>
+                    Number(j?.['Billing Amount'] || 0) > 0 ||
+                    (j?.['Invoice Number'] && String(j['Invoice Number']).trim() !== '-')
+                ) ? (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-200">
+                    Billing Active
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-muted text-muted-foreground">
+                    Not Configured
+                  </span>
+                )}
               </div>
               <p className="text-xs text-muted-foreground mt-1">
                 Realized collections vs pending client invoices & pipeline
@@ -1021,7 +1038,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
                           title={`View all candidates assigned to ${hr?.hrName || 'Recruiter'}`}
                         >
                           <span className="h-5 w-5 rounded-full bg-primary/10 text-primary flex items-center justify-center text-[10px] font-bold">
-                            {idx + 1}
+                            {hr?.rank ?? idx + 1}
                           </span>
                           {hr?.hrName || 'Recruiter'}
                         </td>

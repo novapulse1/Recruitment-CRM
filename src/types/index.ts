@@ -97,6 +97,7 @@ export interface Candidate {
   'Industry': string;
   clientId?: string;
   isTest?: boolean;
+  is_test?: boolean | string;
   [key: string]: any;
 }
 
@@ -316,6 +317,7 @@ export interface DashboardMetrics {
     receivedRevenue: number;
   };
   leaderboard: Array<{
+    rank?: number;
     hrName: string;
     sourced: number;
     connected: number;

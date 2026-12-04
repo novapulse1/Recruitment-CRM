@@ -18,11 +18,15 @@ import {
   X,
   Edit3
 } from 'lucide-react';
-import type { Candidate, InterviewItem, User as AuthUser } from '../types';
+import type { Candidate, InterviewItem, Opening, User as AuthUser } from '../types';
 import {
+  formatDateTimeIST,
   formatPhoneLinkTel,
+  formatRoleDisplay,
+  isInterviewInThisWeekIST,
   normalizePhoneNumber,
-  parseDateIST
+  parseDateIST,
+  validateInterviewSchedulingFields
 } from '../utils/formatters';
 import { buildNormalizedInterviews, type NormalizedInterview } from '../utils/crmMetrics';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
@@ -69,16 +73,14 @@ type SortField =
 interface InterviewsViewProps {
   interviews: InterviewItem[];
   candidates?: Candidate[];
+  openings?: Opening[];
   currentUser: AuthUser;
   onSelectCandidate: (candidateId: string) => void;
   onRefresh: () => void;
 }
 
 function getInterviewAttempts(item: { attemptCount?: number; rescheduleCount?: number }): number {
-  return Math.max(
-    item.attemptCount || 1,
-    (item.rescheduleCount || 0) >= 2 ? item.rescheduleCount || 1 : 1
-  );
+  return Math.max(0, Number(item.rescheduleCount ?? item.attemptCount) || 0);
 }
 
 function getStatusBadgeClass(status: string): string {
@@ -112,6 +114,7 @@ function toHtmlDateInput(dateStr: string | undefined): string {
 export const InterviewsView: React.FC<InterviewsViewProps> = ({
   interviews = [],
   candidates = [],
+  openings = [],
   currentUser,
   onSelectCandidate,
   onRefresh
@@ -172,13 +175,15 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
   }, [activeBucket, search, sortConfig]);
 
   const processedInterviews = useMemo(() => {
-    return buildNormalizedInterviews(interviews, candidates);
-  }, [interviews, candidates]);
+    return buildNormalizedInterviews(interviews, candidates, new Date(), openings);
+  }, [interviews, candidates, openings]);
 
   const filtered = useMemo(() => {
     return processedInterviews.filter((item) => {
       if (activeBucket === 'Overdue') {
         if (!item.isOverdue) return false;
+      } else if (activeBucket === 'This Week') {
+        if (!isInterviewInThisWeekIST(item.interviewDate, item.isOverdue)) return false;
       } else if (activeBucket !== 'All' && item.timeBucket !== activeBucket) {
         return false;
       }
@@ -230,7 +235,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
     () => ({
       Today: processedInterviews.filter((i) => i.timeBucket === 'Today').length,
       Tomorrow: processedInterviews.filter((i) => i.timeBucket === 'Tomorrow').length,
-      'This Week': processedInterviews.filter((i) => i.timeBucket === 'This Week').length,
+      'This Week': processedInterviews.filter((i) => isInterviewInThisWeekIST(i.interviewDate, i.isOverdue)).length,
       Overdue: processedInterviews.filter((i) => Boolean(i.isOverdue)).length
     }),
     [processedInterviews]
@@ -293,7 +298,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
         lastCallLogRef.current.set(item.candidateId, now);
         api
           .logAuditEntry({
-            Timestamp: new Date().toLocaleString('en-GB'),
+            Timestamp: formatDateTimeIST(new Date()),
             'Candidate ID': item.candidateId,
             'Candidate Name': item.candidateName,
             Action: 'CALL_ATTEMPT',
@@ -332,6 +337,18 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
       return;
     }
 
+    const ivCheck = validateInterviewSchedulingFields({
+      clientName: rescheduleTarget.clientName,
+      assignedHR: rescheduleTarget.assignedHR,
+      designation: rescheduleTarget.designation,
+      interviewDate: rescheduleDate,
+      requireDate: true
+    });
+    if (!ivCheck.valid) {
+      showNotice('error', ivCheck.error || 'Missing required interview fields.');
+      return;
+    }
+
     try {
       setActionSaving(true);
       const patch: Partial<Candidate> = {
@@ -358,7 +375,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
         hrEmail: rescheduleTarget.hrEmail,
         interviewDate: rescheduleDate,
         interviewStatus: 'Rescheduled',
-        rescheduleCount: (rescheduleTarget.rescheduleCount || 0) + 1,
+        rescheduleCount: getInterviewAttempts(rescheduleTarget) + 1,
         ...(rescheduleNote.trim() ? { remarks: rescheduleNote.trim() } : {})
       });
 
@@ -586,7 +603,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                         {item.candidateName}
                       </h3>
                       <div className="text-xs text-muted-foreground flex items-center gap-1 mt-0.5">
-                        <Briefcase className="h-3.5 w-3.5" /> {item.designation || 'General'}
+                        <Briefcase className="h-3.5 w-3.5" /> {formatRoleDisplay(item.designation)}
                       </div>
                     </div>
 
@@ -606,12 +623,14 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                   </div>
 
                   {/* Reschedule Alert Tag */}
-                  {item.attemptCount > 1 && (
+                  {getInterviewAttempts(item) >= 1 && (
                     <div className="mt-2 text-[10px] font-semibold px-2 py-1 rounded bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200 flex items-center gap-1.5">
                       <RotateCcw className="h-3 w-3 text-amber-600 shrink-0" />
                       <span>
-                        Attempt {item.attemptCount} of {item.attemptCount}
-                        {item.earlierAttempts.length > 0 && ` — Rescheduled from ${item.earlierAttempts[item.earlierAttempts.length - 1]}`}
+                        {getInterviewAttempts(item) === 1
+                          ? 'Rescheduled (1st time)'
+                          : `Rescheduled (${getInterviewAttempts(item)} times)`}
+                        {item.earlierAttempts.length > 0 && ` — Previously ${item.earlierAttempts[item.earlierAttempts.length - 1]}`}
                       </span>
                     </div>
                   )}
@@ -737,7 +756,7 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                           {item.candidateName}
                         </td>
                         <td className="p-3 text-foreground whitespace-nowrap">
-                          {item.designation || 'General'}
+                          {formatRoleDisplay(item.designation)}
                         </td>
                         <td className="p-3 text-foreground whitespace-nowrap">
                           {item.clientName || 'Client not set'}
@@ -771,11 +790,15 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
                               }
                             >
                               <RotateCcw className="h-3 w-3 shrink-0" />
-                              {attempts} of {attempts}
+                              {attempts} Reschedules
+                            </span>
+                          ) : attempts === 1 ? (
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700 dark:bg-amber-950/40 dark:text-amber-300 border border-amber-200 dark:border-amber-800/60">
+                              1 Reschedule
                             </span>
                           ) : (
-                            <span className="font-mono text-[11px] text-muted-foreground">
-                              {attempts} of {attempts}
+                            <span className="text-[11px] text-muted-foreground">
+                              No reschedules
                             </span>
                           )}
                         </td>

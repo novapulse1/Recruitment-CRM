@@ -20,12 +20,17 @@ import {
 import {
   calcRate,
   isInterviewOverdue,
+  isInterviewInThisWeekIST,
   calculateInterviewTimeBucket,
   formatDateTimeIST,
+  formatRoleDisplay,
   getAvailableMonthOptions,
   matchesMonthFilter,
   normalizeConnectStatus,
-  normalizePersonName
+  normalizePersonName,
+  resolveAutoPipelineStage,
+  shouldAutoConnectCandidate,
+  validateInterviewSchedulingFields
 } from '../utils/formatters.ts';
 import type { Candidate, Client, HRRecord, InterviewItem, JoiningRecord, Opening } from '../types/index.ts';
 
@@ -512,6 +517,243 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       );
       const ayushiCard = cards.find((c) => c.hrName === 'Ayushi Thapa');
       assert.strictEqual(ayushiCard?.sourced, 5);
+    });
+  });
+
+  describe('Pipeline Logic, Validation, Test Flagging & Filter Consistency', () => {
+    it('auto-sets Connect Status = Connect for progressed dispositions and stages', () => {
+      assert.strictEqual(
+        shouldAutoConnectCandidate({
+          'Connect Status': 'Pending',
+          'Calling Disposition': 'Interested'
+        }),
+        true
+      );
+      assert.strictEqual(
+        shouldAutoConnectCandidate({
+          'Connect Status': 'Pending',
+          'Calling Disposition': 'Call Back'
+        }),
+        true
+      );
+      assert.strictEqual(
+        shouldAutoConnectCandidate({
+          'Connect Status': 'Pending',
+          'Calling Disposition': 'Not Interested'
+        }),
+        true
+      );
+      assert.strictEqual(
+        shouldAutoConnectCandidate({
+          'Connect Status': 'Pending',
+          'Pipeline Stage': 'Interview Scheduled'
+        }),
+        true
+      );
+      assert.strictEqual(
+        shouldAutoConnectCandidate({
+          'Connect Status': 'Pending',
+          'Calling Disposition': 'Ringing No Response',
+          'Pipeline Stage': 'Assigned – Not Called'
+        }),
+        false
+      );
+    });
+
+    it('auto-transitions Unassigned <-> Assigned – Not Called on HR assignment/unassignment', () => {
+      assert.strictEqual(
+        resolveAutoPipelineStage({
+          assignedHR: 'Ayushi Thapa',
+          currentStage: 'Unassigned'
+        }),
+        'Assigned – Not Called'
+      );
+      assert.strictEqual(
+        resolveAutoPipelineStage({
+          assignedHR: '',
+          previousHR: 'Ayushi Thapa',
+          currentStage: 'Assigned – Not Called'
+        }),
+        'Unassigned'
+      );
+      // Preserves advanced stages when HR is reassigned
+      assert.strictEqual(
+        resolveAutoPipelineStage({
+          assignedHR: 'Jigyasha',
+          previousHR: 'Ayushi Thapa',
+          currentStage: 'Interview Scheduled'
+        }),
+        undefined
+      );
+    });
+
+    it('rejects scheduling interviews with missing Client Name, Assigned HR, or Role', () => {
+      assert.strictEqual(
+        validateInterviewSchedulingFields({
+          clientName: 'Client not set',
+          assignedHR: 'Ayushi Thapa',
+          designation: 'Telecaller',
+          interviewDate: '2026-12-02',
+          requireDate: true
+        }).valid,
+        false
+      );
+      assert.strictEqual(
+        validateInterviewSchedulingFields({
+          clientName: 'HDFC Bank',
+          assignedHR: 'Unassigned',
+          designation: 'Telecaller',
+          interviewDate: '2026-12-02',
+          requireDate: true
+        }).valid,
+        false
+      );
+      assert.strictEqual(
+        validateInterviewSchedulingFields({
+          clientName: 'HDFC Bank',
+          assignedHR: 'Ayushi Thapa',
+          designation: 'General',
+          interviewDate: '2026-12-02',
+          requireDate: true
+        }).valid,
+        false
+      );
+      assert.strictEqual(
+        validateInterviewSchedulingFields({
+          clientName: 'HDFC Bank',
+          assignedHR: 'Ayushi Thapa',
+          designation: 'Telecaller',
+          interviewDate: '2026-12-02',
+          requireDate: true
+        }).valid,
+        true
+      );
+    });
+
+    it('treats initial booking as 0 reschedules and flags >= 2 reschedules cleanly', () => {
+      const candidates: Candidate[] = [
+        {
+          'Candidate ID': 'NP-CAN-001001',
+          'Candidate Name': 'Asha Devi',
+          'Assigned HR': 'Ayushi Thapa',
+          'Client Name': 'HDFC Bank',
+          'Interview Date': '2026-12-02',
+          'Interview Status': 'Scheduled',
+          'Record Status': 'Active'
+        } as Candidate,
+        {
+          'Candidate ID': 'NP-CAN-001002',
+          'Candidate Name': 'Rohan Verma',
+          'Assigned HR': 'Ayushi Thapa',
+          'Client Name': 'HDFC Bank',
+          'Interview Date': '2026-12-03',
+          'Interview Status': 'Rescheduled',
+          'Record Status': 'Active'
+        } as Candidate
+      ];
+      const interviews: InterviewItem[] = [
+        {
+          interviewId: 'INT-1',
+          candidateId: 'NP-CAN-001001',
+          candidateName: 'Asha Devi',
+          interviewDate: '2026-12-02',
+          interviewStatus: 'Scheduled',
+          assignedHR: 'Anshu'
+        } as InterviewItem,
+        {
+          interviewId: 'INT-2',
+          candidateId: 'NP-CAN-001002',
+          candidateName: 'Rohan Verma',
+          interviewDate: '2026-12-03',
+          interviewStatus: 'Rescheduled',
+          rescheduleCount: 2,
+          assignedHR: 'Ayushi Thapa'
+        } as InterviewItem
+      ];
+
+      const normalized = buildNormalizedInterviews(interviews, candidates, DEC_01_2026);
+      const first = normalized.find((i) => i.candidateId === 'NP-CAN-001001');
+      const second = normalized.find((i) => i.candidateId === 'NP-CAN-001002');
+      assert.strictEqual(first?.rescheduleCount, 0);
+      assert.strictEqual(first?.attemptCount, 0);
+      // Credits current Assigned HR from Candidate Master rather than stale interview snapshot
+      assert.strictEqual(first?.assignedHR, 'Ayushi Thapa');
+      assert.strictEqual(formatRoleDisplay(first?.designation), '-');
+      assert.strictEqual(second?.rescheduleCount, 2);
+
+      const health = computeInterviewHealth(candidates, normalized);
+      assert.strictEqual(health.highRescheduled.length, 1);
+    });
+
+    it('includes Today and Tomorrow in This Week IST filter', () => {
+      assert.strictEqual(isInterviewInThisWeekIST('2026-12-01', 'Pending', DEC_01_2026), true);
+      assert.strictEqual(isInterviewInThisWeekIST('2026-12-02', 'Scheduled', DEC_01_2026), true);
+      assert.strictEqual(isInterviewInThisWeekIST('2026-12-07', 'Scheduled', DEC_01_2026), true);
+      assert.strictEqual(isInterviewInThisWeekIST('2026-12-08', 'Scheduled', DEC_01_2026), false);
+      assert.strictEqual(isInterviewInThisWeekIST('2026-11-30', 'Pending', DEC_01_2026), false);
+    });
+
+    it('excludes test candidates (NP-CAN-002516 / Anshu Test), enforces subset funnel invariant, and filters leaderboard', () => {
+      const candidates: Candidate[] = [
+        {
+          'Candidate ID': 'NP-CAN-002516',
+          'Candidate Name': 'Anshu Test',
+          'Connect Status': 'Connect',
+          'Calling Disposition': 'Interested',
+          'Pipeline Stage': 'Interview Scheduled',
+          'Assigned HR': 'Anshu',
+          'Client Name': 'HDFC Bank',
+          'Record Status': 'Active'
+        } as Candidate,
+        {
+          'Candidate ID': 'NP-CAN-001010',
+          'Candidate Name': 'Deepak Sharma',
+          'Connect Status': 'Pending', // Legacy bug: Interested without Connect Status = Connect
+          'Calling Disposition': 'Interested',
+          'Pipeline Stage': 'Interview Scheduled',
+          'Interview Date': '2026-12-02',
+          'Interview Status': 'Scheduled',
+          'Assigned HR': 'Ayushi Thapa',
+          'Client Name': 'HDFC Bank',
+          'Entry Date': '2026-12-01',
+          'Record Status': 'Active'
+        } as Candidate,
+        {
+          'Candidate ID': 'NP-CAN-001011',
+          'Candidate Name': 'Priya Singh',
+          'Connect Status': 'Connect',
+          'Calling Disposition': 'Interested',
+          'Pipeline Stage': 'Joined',
+          'Selection Status': 'Selected',
+          'Joining Status': 'Joined',
+          'Assigned HR': 'Jigyasha',
+          'Client Name': 'Axis Bank',
+          'Entry Date': '2026-12-01',
+          'Record Status': 'Active'
+        } as Candidate
+      ];
+
+      const metrics = computeDashboardAnalytics({
+        candidates,
+        interviews: [],
+        joinings: [],
+        clients: [],
+        hrs: [
+          { 'HR ID': 'HR-1', 'HR Name': 'Ayushi Thapa', 'HR Email': 'ayushithapa58@gmail.com', 'Active Status': 'Active' } as HRRecord,
+          { 'HR ID': 'HR-2', 'HR Name': 'Jigyasha', 'HR Email': 'gjigyasa11@gmail.com', 'Active Status': 'Active' } as HRRecord
+        ],
+        filters: { hr: 'Ayushi Thapa', client: '', month: '2026-12' },
+        referenceNow: DEC_01_2026
+      });
+
+      // Only Deepak matches Ayushi Thapa (Anshu Test excluded; Priya is Jigyasha)
+      assert.strictEqual(metrics.funnel.sourced, 1);
+      assert.ok(metrics.funnel.connected >= metrics.funnel.interested);
+      assert.ok(metrics.funnel.interested >= metrics.funnel.interviewScheduled);
+      assert.strictEqual(metrics.leaderboard.length, 1);
+      assert.strictEqual(metrics.leaderboard[0].hrName, 'Ayushi Thapa');
+      assert.strictEqual(metrics.leaderboard[0].rank, 1);
+      assert.strictEqual(calcRate(1, 0), '—');
     });
   });
 });

@@ -14,7 +14,7 @@ import {
   RefreshCw,
   AlertCircle
 } from 'lucide-react';
-import type { Candidate, Client, DropdownOption, User } from '../types';
+import type { Candidate, Client, DropdownOption, HRRecord, RBACUser, User } from '../types';
 import { api } from '../services/api';
 import { parseCandidateIdNumber, isValidCandidateId } from '../utils/formatters';
 import { STANDARD_FIELDS, type StandardFieldDef } from '../utils/csvImportSchema';
@@ -33,6 +33,8 @@ export interface CsvImportModalProps {
   clients?: Client[];
   dropdowns?: Record<string, DropdownOption[]>;
   uniqueHRs?: string[];
+  hrs?: HRRecord[];
+  users?: (User | RBACUser)[];
   onSuccess: () => void;
 }
 
@@ -46,6 +48,8 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   clients = [],
   dropdowns = {},
   uniqueHRs = [],
+  hrs = [],
+  users = [],
   onSuccess
 }) => {
   const [step, setStep] = useState<ImportStep>('upload');
@@ -335,6 +339,8 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
       availableClientNames,
       clientRemaps,
       uniqueHRs,
+      hrs,
+      users,
       allowedRoles,
       upsertById
     });
@@ -346,6 +352,8 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
     remoteExistingIds,
     availableClientNames,
     uniqueHRs,
+    hrs,
+    users,
     allowedRoles,
     upsertById,
     clientRemaps
@@ -789,6 +797,33 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                   <div className="text-xl font-bold text-rose-800 dark:text-rose-300">{counts.error}</div>
                 </div>
               </div>
+
+              {/* Missing / Unmapped Key Fields Warning Banner */}
+              {(importPlan.missingFieldCounts.missingClient > 0 ||
+                importPlan.missingFieldCounts.missingHR > 0 ||
+                importPlan.missingFieldCounts.missingRole > 0 ||
+                importPlan.missingFieldCounts.missingIndustry > 0) && (
+                <div className="rounded-xl border border-amber-300/60 bg-amber-50/60 dark:bg-amber-950/25 px-4 py-3 text-xs text-amber-900 dark:text-amber-200 flex items-start gap-2.5">
+                  <AlertCircle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    <div className="font-bold">Some rows are missing important optional fields (won't block import):</div>
+                    <div className="flex flex-wrap gap-3 text-[11px]">
+                      {importPlan.missingFieldCounts.missingClient > 0 && (
+                        <span>Client blank: <strong>{importPlan.missingFieldCounts.missingClient}</strong></span>
+                      )}
+                      {importPlan.missingFieldCounts.missingHR > 0 && (
+                        <span>Assigned HR blank (will be Unassigned): <strong>{importPlan.missingFieldCounts.missingHR}</strong></span>
+                      )}
+                      {importPlan.missingFieldCounts.missingRole > 0 && (
+                        <span>Role / Designation blank: <strong>{importPlan.missingFieldCounts.missingRole}</strong></span>
+                      )}
+                      {importPlan.missingFieldCounts.missingIndustry > 0 && (
+                        <span>Industry blank: <strong>{importPlan.missingFieldCounts.missingIndustry}</strong></span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Upsert by Candidate ID Mode Toggle */}
               <div className="rounded-xl border border-border bg-muted/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">

@@ -104,10 +104,10 @@ export const Header: React.FC<HeaderProps> = ({
           <Menu className="h-5 w-5" />
         </button>
 
-        <div className="min-w-0">
+        <div className="min-w-0 flex-1">
           <h1
             title={getTabTitle()}
-            className="text-base sm:text-lg font-bold text-foreground leading-tight tracking-tight truncate"
+            className="text-base sm:text-lg font-bold text-foreground leading-tight tracking-tight truncate sm:whitespace-nowrap"
           >
             {getTabTitle()}
           </h1>
@@ -118,16 +118,17 @@ export const Header: React.FC<HeaderProps> = ({
       </div>
 
       {/* Right: Search, Quick Add, Role Badge */}
-      <div className="flex items-center gap-2 sm:gap-3 shrink-0">
-        {/* Search button (only for roles with candidate view access) */}
+      <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink">
+        {/* Search button (only for roles with candidate view access; shrinks first on narrower screens) */}
         {can(currentUser, 'candidates.view') && (
           <button
             onClick={onOpenSearch}
-            className="hidden sm:flex items-center gap-2 px-3 py-1.5 rounded-xl border border-border bg-muted/40 hover:bg-muted text-muted-foreground text-xs font-medium transition-colors"
+            title="Quick search (Ctrl+K)"
+            className="hidden sm:flex items-center gap-2 px-2.5 lg:px-3 py-1.5 rounded-xl border border-border bg-muted/40 hover:bg-muted text-muted-foreground text-xs font-medium transition-colors min-w-0 shrink"
           >
-            <Search className="h-3.5 w-3.5" />
-            <span>Quick search...</span>
-            <kbd className="rounded border border-border bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground font-mono">
+            <Search className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate hidden md:inline">Quick search...</span>
+            <kbd className="hidden lg:inline-block shrink-0 rounded border border-border bg-background px-1.5 py-0.5 text-[10px] text-muted-foreground font-mono">
               Ctrl K
             </kbd>
           </button>
@@ -137,9 +138,9 @@ export const Header: React.FC<HeaderProps> = ({
         {canCreateCandidate && (
           <button
             onClick={onOpenAddModal}
-            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-sm shadow-primary/25 transition-all"
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-sm shadow-primary/25 transition-all shrink-0 whitespace-nowrap"
           >
-            <Plus className="h-4 w-4" />
+            <Plus className="h-4 w-4 shrink-0" />
             <span className="hidden sm:inline">
               {(currentUser.role === 'HR_RECRUITER' || currentUser.role === 'HR') ? 'Submit Lead' : 'Add Candidate'}
             </span>
@@ -148,7 +149,7 @@ export const Header: React.FC<HeaderProps> = ({
         )}
 
         {/* User Role Tag */}
-        <div className="hidden sm:flex items-center">
+        <div className="hidden lg:flex items-center shrink-0">
           {getRoleBadge(currentUser.role)}
         </div>
       </div>

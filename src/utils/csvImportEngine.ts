@@ -1,4 +1,4 @@
-import type { Candidate, Client, DuplicateLogEntry } from '../types';
+import type { Candidate, Client, DuplicateLogEntry, HRRecord, RBACUser } from '../types';
 import { PIPELINE_STAGES, type PipelineStage } from '../config.ts';
 import {
   normalizePhoneNumber,
@@ -7,9 +7,11 @@ import {
   isValidCandidateId,
   parseCandidateIdNumber,
   normalizePersonName,
-  normalizeConnectStatus
+  normalizeConnectStatus,
+  shouldAutoConnectCandidate,
+  resolveAutoPipelineStage
 } from './formatters.ts';
-import { normalizeRoleWithSynonyms } from './crmMetrics.ts';
+import { normalizeRoleWithSynonyms, resolveRecruiterByNameOrEmail } from './crmMetrics.ts';
 
 export type DuplicateStrategy = 'skip' | 'update' | 'hold';
 
@@ -46,6 +48,12 @@ export interface CsvImportPlan {
   skippedCount: number;
   totalToProcess: number;
   highestImportedIdNum: number;
+  missingFieldCounts: {
+    missingClient: number;
+    missingHR: number;
+    missingRole: number;
+    missingIndustry: number;
+  };
 }
 
 export function chunkArray<T>(items: T[], chunkSize: number): T[][] {
@@ -65,6 +73,8 @@ export function validateAndNormalizeCsvRows(params: {
   availableClientNames?: string[];
   clientRemaps?: Record<string, string>;
   uniqueHRs?: string[];
+  hrs?: HRRecord[];
+  users?: Array<Partial<RBACUser> & { uid?: string; name?: string; email?: string; role?: string }>;
   allowedRoles?: string[];
   upsertById?: boolean;
 }): CsvValidationRow[] {
@@ -76,6 +86,8 @@ export function validateAndNormalizeCsvRows(params: {
     availableClientNames = [],
     clientRemaps = {},
     uniqueHRs = [],
+    hrs = [],
+    users = [],
     allowedRoles = [],
     upsertById = false
   } = params;
@@ -253,19 +265,42 @@ export function validateAndNormalizeCsvRows(params: {
       }
     }
 
-    // 9. HR validation
+    // 9. HR validation & automatic HR Email lookup
     const rawHR = String(extracted['Assigned HR'] || '').trim();
     let unknownHR: string | undefined = undefined;
-    if (rawHR && uniqueHRs.length > 0 && !uniqueHRs.includes(rawHR)) {
-      unknownHR = rawHR;
+    if (rawHR) {
+      const resolvedHR = resolveRecruiterByNameOrEmail(rawHR, hrs, users);
+      if (resolvedHR) {
+        extracted['Assigned HR'] = resolvedHR.hrName;
+        if (!extracted['HR Email']) {
+          extracted['HR Email'] = resolvedHR.hrEmail;
+        }
+      } else if (uniqueHRs.length > 0 && !uniqueHRs.includes(rawHR)) {
+        unknownHR = rawHR;
+      }
     }
 
-    // 10. Pipeline Stage resolution
-    let stage = extracted['Pipeline Stage'];
+    // 10. Pipeline Stage resolution (sensible default when stage missing/invalid)
+    let stage = String(extracted['Pipeline Stage'] || '').trim();
     if (!stage || !PIPELINE_STAGES.includes(stage as PipelineStage)) {
-      stage = rawHR ? 'Assigned – Not Called' : 'Unassigned';
+      if (extracted['Joining Date']) {
+        stage = 'Joined';
+      } else if (extracted['Interview Date']) {
+        stage = 'Interview Scheduled';
+      } else {
+        stage = resolveAutoPipelineStage({ assignedHR: extracted['Assigned HR'], currentStage: '' }) || 'Unassigned';
+      }
+    } else if (extracted['Assigned HR'] && stage === 'Unassigned') {
+      stage = 'Assigned – Not Called';
     }
     extracted['Pipeline Stage'] = stage;
+
+    // 11. Auto Connect Status when disposition/stage already progressed
+    if (shouldAutoConnectCandidate(extracted)) {
+      extracted['Connect Status'] = 'Connect';
+    } else if (!extracted['Connect Status']) {
+      extracted['Connect Status'] = 'Pending';
+    }
 
     let status: CsvValidationRow['status'] = 'Ready';
     if (errors.length > 0) {
@@ -450,6 +485,13 @@ export function buildCsvImportPlan(params: {
   });
 
   const toCreate = [...toCreateWithPreservedId, ...toCreateNeedingNewId];
+  const allPlanned = [...toCreate, ...toUpdate.map((u) => u.patch)];
+  const missingFieldCounts = {
+    missingClient: allPlanned.filter((r) => !String(r['Client Name'] || '').trim()).length,
+    missingHR: allPlanned.filter((r) => !String(r['Assigned HR'] || '').trim()).length,
+    missingRole: allPlanned.filter((r) => !String(r['Designation Applied'] || '').trim()).length,
+    missingIndustry: allPlanned.filter((r) => !String(r['Industry'] || '').trim()).length
+  };
 
   return {
     toCreateWithPreservedId,
@@ -465,6 +507,7 @@ export function buildCsvImportPlan(params: {
     invalidCount,
     skippedCount,
     totalToProcess: toCreate.length + toUpdate.length,
-    highestImportedIdNum
+    highestImportedIdNum,
+    missingFieldCounts
   };
 }

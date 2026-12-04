@@ -23,16 +23,19 @@ import {
   calcRate,
   calculateInterviewTimeBucket,
   formatDateIST,
+  formatRoleDisplay,
   getDaysDifference,
   getReplacementMetrics,
   getTodayIST,
+  isInterviewInThisWeekIST,
   isInterviewOverdue,
   isSoftDeletedRecord,
   matchesMonthFilter,
   normalizeConnectStatus,
   normalizePersonName,
   parseCurrency,
-  parseDateIST
+  parseDateIST,
+  shouldAutoConnectCandidate
 } from './formatters.ts';
 
 export type CanonicalInvoiceStatus = 'Not Raised' | 'Pending' | 'Invoiced' | 'Paid' | 'Overdue';
@@ -84,9 +87,14 @@ export interface ClientWithLiveStats extends Client {
   clientPlacements: JoiningRecord[];
 }
 
+const TEST_NAME_PATTERNS = [/^anshu\s+test$/i, /^smoke\s+test$/i, /\btest\s+candidate\b/i];
+
 export function isTestCandidate(cand: Partial<Candidate> | null | undefined): boolean {
   if (!cand) return false;
   if (cand.isTest === true || String(cand.isTest).toLowerCase() === 'true') return true;
+  if (cand.is_test === true || String(cand.is_test).toLowerCase() === 'true') return true;
+  const name = String(cand['Candidate Name'] || '').trim();
+  if (name && TEST_NAME_PATTERNS.some((rx) => rx.test(name))) return true;
   return false;
 }
 
@@ -506,7 +514,7 @@ export function buildNormalizedInterviews(
           candidateId: id,
           candidateName: c['Candidate Name'] || 'Unknown Candidate',
           mobile: c['Mobile Number'] || '',
-          designation: c['Designation Applied'] || 'General',
+          designation: formatRoleDisplay(c['Designation Applied']),
           clientName: c['Client Name'] || 'Client not set',
           assignedHR: c['Assigned HR'] || 'Unassigned',
           hrEmail: c['HR Email'] || '',
@@ -536,15 +544,17 @@ export function buildNormalizedInterviews(
       '';
 
     const rawLatestRole = String(latest.designation || (latest as any)['Designation Applied'] || (latest as any)['Position / Role'] || '').trim();
+    const cleanLatestRole = formatRoleDisplay(rawLatestRole);
+    const cleanCandRole = formatRoleDisplay(cand?.['Designation Applied']);
     const effectiveDesignation =
-      (rawLatestRole && rawLatestRole !== '-' && rawLatestRole !== 'General' ? rawLatestRole : '') ||
-      String(cand?.['Designation Applied'] || '').trim() ||
-      'General';
+      (cleanLatestRole !== '-' ? cleanLatestRole : '') ||
+      cleanCandRole ||
+      '-';
 
     const linkedOpeningId = String((latest as any).openingId || cand?.openingId || '').trim().toUpperCase();
     const matchedOpening =
       (linkedOpeningId ? openingById.get(linkedOpeningId) : undefined) ||
-      (effectiveDesignation !== 'General' ? openingByRole.get(effectiveDesignation.toLowerCase()) : undefined);
+      (effectiveDesignation !== '-' ? openingByRole.get(effectiveDesignation.toLowerCase()) : undefined);
 
     const rawLatestClient = String(latest.clientName || (latest as any)['Client Name'] || '').trim();
     const cleanLatestClient = rawLatestClient && rawLatestClient !== '-' && rawLatestClient !== 'Client not set' ? rawLatestClient : '';
@@ -559,13 +569,14 @@ export function buildNormalizedInterviews(
       String(cand?.['Mobile Number'] || '').trim() ||
       '';
 
+    // Always credit interviews to candidate's current Assigned HR first (falls back to interview doc)
+    const rawCandHR = String(cand?.['Assigned HR'] || '').trim();
+    const cleanCandHR = rawCandHR && rawCandHR !== '-' && rawCandHR.toLowerCase() !== 'unassigned' ? rawCandHR : '';
     const rawLatestHR = String(latest.assignedHR || (latest as any)['Assigned HR'] || '').trim();
-    const effectiveHR =
-      (rawLatestHR && rawLatestHR !== '-' && rawLatestHR !== 'Unassigned' ? rawLatestHR : '') ||
-      String(cand?.['Assigned HR'] || '').trim() ||
-      'Unassigned';
+    const cleanLatestHR = rawLatestHR && rawLatestHR !== '-' && rawLatestHR.toLowerCase() !== 'unassigned' ? rawLatestHR : '';
+    const effectiveHR = cleanCandHR || cleanLatestHR || 'Unassigned';
 
-    const effectiveHREmail = latest.hrEmail || cand?.['HR Email'] || '';
+    const effectiveHREmail = cand?.['HR Email'] || latest.hrEmail || '';
 
     const candStatus = String(cand?.['Interview Status'] || '').trim();
     const latestStatus = String(latest.interviewStatus || '').trim();
@@ -579,7 +590,8 @@ export function buildNormalizedInterviews(
     const earlierAttempts = items.slice(0, -1).map((i) => i.interviewDate).filter(Boolean);
     const storedReschedule = Number(latest.rescheduleCount) || 0;
     const rescheduleCount = Math.max(items.length - 1, storedReschedule);
-    const attemptCount = Math.max(items.length, rescheduleCount >= 2 ? rescheduleCount : 1);
+    // Initial booking = 0 reschedules; increments only on actual reschedules
+    const attemptCount = rescheduleCount;
 
     deduplicated.push({
       ...latest,
@@ -595,7 +607,7 @@ export function buildNormalizedInterviews(
       isOverdue: overdue,
       attemptCount,
       earlierAttempts,
-      rescheduleFlag: attemptCount >= 2 ? 'HIGH RESCHEDULE' : latest.rescheduleFlag,
+      rescheduleFlag: rescheduleCount >= 2 ? 'HIGH RESCHEDULE' : latest.rescheduleFlag,
       rescheduleCount,
       recordVersion: cand?.['Record Version'] || 1
     });
@@ -898,6 +910,7 @@ export function resolveRecruiterByNameOrEmail(
 }
 
 export interface RecruiterScorecard {
+  rank?: number;
   hrName: string;
   sourced: number;
   connected: number;
@@ -910,6 +923,7 @@ export interface RecruiterScorecard {
 
 /**
  * Shared Recruiter Productivity Scorecard used by Dashboard Leaderboard & Reports Scorecard.
+ * Sorted by Joined (Placements) -> Selected -> Interviews -> Connected -> Sourced, with competition ties.
  */
 export function computeRecruiterScorecards(
   recruiterNames: string[],
@@ -935,7 +949,9 @@ export function computeRecruiterScorecards(
 
     const sourced = hrCands.length;
     const connected = hrCands.filter(
-      (c) => normalizeConnectStatus(c['Connect Status']) === CONNECT_STATUS.CONNECT
+      (c) =>
+        normalizeConnectStatus(c['Connect Status']) === CONNECT_STATUS.CONNECT ||
+        shouldAutoConnectCandidate(c)
     ).length;
     const interviewHealth = computeInterviewHealth(hrCands, hrInts);
     const interviewsCount = interviewHealth.totalLineups;
@@ -962,7 +978,30 @@ export function computeRecruiterScorecards(
     };
   });
 
-  return rows.sort((a, b) => b.joined - a.joined || b.selected - a.selected || b.interviews - a.interviews || b.sourced - a.sourced);
+  rows.sort(
+    (a, b) =>
+      b.joined - a.joined ||
+      b.selected - a.selected ||
+      b.interviews - a.interviews ||
+      b.connected - a.connected ||
+      b.sourced - a.sourced ||
+      a.hrName.localeCompare(b.hrName)
+  );
+
+  return rows.map((row, idx) => {
+    if (idx === 0) return { ...row, rank: 1 };
+    const prev = rows[idx - 1];
+    const tied =
+      row.joined === prev.joined &&
+      row.selected === prev.selected &&
+      row.interviews === prev.interviews &&
+      row.connected === prev.connected &&
+      row.sourced === prev.sourced;
+    const prevRank = (rows[idx - 1] as RecruiterScorecard).rank || idx;
+    const rank = tied ? prevRank : idx + 1;
+    (row as RecruiterScorecard).rank = rank;
+    return { ...row, rank };
+  });
 }
 
 export interface InterviewHealthSummary {
@@ -1043,9 +1082,7 @@ export function computeInterviewHealth(
   });
 
   const totalLineups = lineupMap.size;
-  const highRescheduled = safeInts.filter(
-    (i) => i.attemptCount >= 2 || (i.rescheduleCount || 0) >= 2
-  );
+  const highRescheduled = safeInts.filter((i) => (i.rescheduleCount || 0) >= 2);
   const attendanceRate = calcRate(attended, totalLineups, true);
 
   return {
@@ -1137,12 +1174,32 @@ export function computeDashboardAnalytics(input: DashboardAnalyticsInput) {
   const interviewHealth = computeInterviewHealth(filteredCandidates, filteredInterviews);
 
   const sourced = filteredCandidates.length;
-  const connected = filteredCandidates.filter(
-    (c) => normalizeConnectStatus(c['Connect Status']) === CONNECT_STATUS.CONNECT
-  ).length;
-  const interested = filteredCandidates.filter(
-    (c) => c['Calling Disposition'] === 'Interested' || c['Sub-Disposition'] === 'Interview Schedule'
-  ).length;
+  const interviewScheduled = interviewHealth.totalLineups;
+  const interviewAttended = Math.min(interviewHealth.attended, interviewScheduled);
+  const interested = Math.min(
+    sourced,
+    Math.max(
+      filteredCandidates.filter(
+        (c) =>
+          c['Calling Disposition'] === 'Interested' ||
+          c['Sub-Disposition'] === 'Interview Schedule' ||
+          String(c['Pipeline Stage'] || '').trim().toLowerCase() === 'interested' ||
+          String(c['Pipeline Stage'] || '').trim().toLowerCase().includes('interview')
+      ).length,
+      interviewScheduled
+    )
+  );
+  const connected = Math.min(
+    sourced,
+    Math.max(
+      filteredCandidates.filter(
+        (c) =>
+          normalizeConnectStatus(c['Connect Status']) === CONNECT_STATUS.CONNECT ||
+          shouldAutoConnectCandidate(c)
+      ).length,
+      interested
+    )
+  );
 
   const cohortCandidateIds = new Set(
     filteredCandidates.map((c) => String(c['Candidate ID'] || '').trim().toUpperCase()).filter(Boolean)
@@ -1192,8 +1249,20 @@ export function computeDashboardAnalytics(input: DashboardAnalyticsInput) {
   );
   const projectedSelected = selectedPendingCandidates.length * 25000;
 
-  const hrNames = getActiveRecruiterNames(hrs, users, filteredCandidates);
-  const leaderboard = computeRecruiterScorecards(hrNames, filteredCandidates, filteredInterviews, filteredJoinings);
+  const allHrNames = getActiveRecruiterNames(hrs, users, filteredCandidates);
+  const scopedHrNames = filterHR
+    ? allHrNames.filter((n) => n.trim().toLowerCase() === filterHR)
+    : allHrNames;
+  const rawLeaderboard = computeRecruiterScorecards(
+    scopedHrNames,
+    filteredCandidates,
+    filteredInterviews,
+    filteredJoinings
+  );
+  const leaderboard =
+    filterClient || (filterMonth && filterMonth !== 'All')
+      ? rawLeaderboard.filter((r) => r.sourced > 0 || r.interviews > 0 || r.selected > 0 || r.joined > 0)
+      : rawLeaderboard;
 
   return {
     filteredCandidates,
@@ -1417,7 +1486,7 @@ export function computeDashboardMetricsFromCollections(
       totalCandidates: sourced,
       callsToday: connected,
       interviewsToday: normInterviews.filter((i) => i.timeBucket === 'Today').length,
-      interviewsThisWeek: normInterviews.filter((i) => i.timeBucket === 'This Week').length,
+      interviewsThisWeek: normInterviews.filter((i) => isInterviewInThisWeekIST(i.interviewDate, i.isOverdue, referenceNow)).length,
       selectionsThisMonth: selected,
       joiningsThisMonth: joined,
       totalRevenue: billing.totalInvoiced,
@@ -1436,7 +1505,7 @@ export function computeDashboardMetricsFromCollections(
     joined,
     interviewsToday: normInterviews.filter((i) => i.timeBucket === 'Today').length,
     interviewsTomorrow: normInterviews.filter((i) => i.timeBucket === 'Tomorrow').length,
-    interviewsThisWeek: normInterviews.filter((i) => i.timeBucket === 'This Week').length,
+    interviewsThisWeek: normInterviews.filter((i) => isInterviewInThisWeekIST(i.interviewDate, i.isOverdue, referenceNow)).length,
     overdueFollowups: normInterviews.filter((i) => i.isOverdue).length,
     pendingLeads: 0,
     totalRevenue: billing.totalInvoiced,

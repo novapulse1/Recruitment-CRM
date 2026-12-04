@@ -30,7 +30,14 @@ import {
   CONNECT_STATUS_OPTIONS
 } from '../config';
 import { api } from '../services/api';
-import { formatDateTimeIST, formatPhoneLinkTel, normalizeConnectStatus } from '../utils/formatters';
+import {
+  formatDateTimeIST,
+  formatPhoneLinkTel,
+  normalizeConnectStatus,
+  resolveAutoPipelineStage,
+  shouldAutoConnectCandidate,
+  validateInterviewSchedulingFields
+} from '../utils/formatters';
 import { getAssignableRecruiters, resolveRecruiterByNameOrEmail } from '../utils/crmMetrics';
 
 interface CandidateDrawerProps {
@@ -207,9 +214,14 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
               delete next.hrUid;
             }
           }
-          if (!prev['Pipeline Stage'] || prev['Pipeline Stage'] === 'Unassigned') {
-            next['Pipeline Stage'] = 'Assigned – Not Called';
-          }
+        }
+        const autoStage = resolveAutoPipelineStage({
+          assignedHR: next['Assigned HR'],
+          currentStage: prev['Pipeline Stage'],
+          previousHR: prev['Assigned HR']
+        });
+        if (autoStage) {
+          next['Pipeline Stage'] = autoStage;
         }
       }
 
@@ -266,6 +278,11 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         }
       }
 
+      // Auto-mark Connect Status = "Connect" when disposition or stage implies conversation occurred
+      if (shouldAutoConnectCandidate(next)) {
+        next['Connect Status'] = 'Connect';
+      }
+
       return next;
     });
   };
@@ -302,12 +319,24 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
       setSaving(true);
       setConflictError(null);
 
-      // Validation: Interview Scheduled requires Interview Date
+      // Validation: Interview Scheduled requires Interview Date, Client Name, Assigned HR, and Role
       const targetStage = formData['Pipeline Stage'] || candidate['Pipeline Stage'];
+      const targetSubDisp = formData['Sub-Disposition'] !== undefined ? formData['Sub-Disposition'] : candidate['Sub-Disposition'];
       const interviewDate = formData['Interview Date'] !== undefined ? formData['Interview Date'] : candidate['Interview Date'];
-      if (targetStage === 'Interview Scheduled') {
-        if (!interviewDate || interviewDate.trim() === '-' || interviewDate.trim() === '') {
-          alert('Interview Date is required when candidate is in "Interview Scheduled" stage.');
+      const targetClient = String(formData['Client Name'] !== undefined ? formData['Client Name'] : candidate['Client Name'] || '').trim();
+      const targetHR = String(formData['Assigned HR'] !== undefined ? formData['Assigned HR'] : candidate['Assigned HR'] || '').trim();
+      const targetRole = String(formData['Designation Applied'] !== undefined ? formData['Designation Applied'] : candidate['Designation Applied'] || '').trim();
+
+      if (targetStage === 'Interview Scheduled' || targetSubDisp === 'Interview Schedule') {
+        const ivCheck = validateInterviewSchedulingFields({
+          clientName: targetClient,
+          assignedHR: targetHR,
+          designation: targetRole,
+          interviewDate,
+          requireDate: true
+        });
+        if (!ivCheck.valid) {
+          alert(ivCheck.error);
           setSaving(false);
           return;
         }
@@ -319,6 +348,22 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         if (formData[k] !== undefined && formData[k] !== candidate[k] && !k.startsWith('_')) {
           patch[k] = formData[k];
         }
+      }
+
+      if (patch['Assigned HR'] !== undefined) {
+        const autoStage = resolveAutoPipelineStage({
+          assignedHR: patch['Assigned HR'],
+          currentStage: patch['Pipeline Stage'] ?? candidate['Pipeline Stage'],
+          previousHR: candidate['Assigned HR']
+        });
+        if (autoStage && autoStage !== candidate['Pipeline Stage']) {
+          patch['Pipeline Stage'] = autoStage;
+        }
+      }
+
+      const mergedForConnect = { ...candidate, ...patch };
+      if (shouldAutoConnectCandidate(mergedForConnect)) {
+        patch['Connect Status'] = 'Connect';
       }
 
       if (patch['Assigned HR']) {

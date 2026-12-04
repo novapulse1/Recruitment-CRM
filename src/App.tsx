@@ -679,6 +679,7 @@ export const App: React.FC = () => {
                   <InterviewsView
                     interviews={interviews}
                     candidates={candidates}
+                    openings={openings}
                     currentUser={currentUser}
                     onSelectCandidate={(id) => setSelectedCandidateId(id)}
                     onRefresh={() => loadAllData(true)}

@@ -34,7 +34,14 @@ import {
   Legend
 } from 'recharts';
 import type { Candidate, Client, Opening, JoiningRecord, InterviewItem, HRRecord, RBACUser, User } from '../types';
-import { calcRate, formatINR, getTodayIST, parseDateIST, normalizeConnectStatus } from '../utils/formatters';
+import {
+  calcRate,
+  formatINR,
+  getTodayIST,
+  isInterviewInThisWeekIST,
+  parseDateIST,
+  normalizeConnectStatus
+} from '../utils/formatters';
 import {
   isActiveCandidate,
   getActiveRecruiterNames,
@@ -208,7 +215,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
     const byBucket = {
       Today: list.filter((i) => i.timeBucket === 'Today').length,
       Tomorrow: list.filter((i) => i.timeBucket === 'Tomorrow').length,
-      'This Week': list.filter((i) => i.timeBucket === 'This Week').length,
+      'This Week': list.filter((i) => isInterviewInThisWeekIST(i.interviewDate, i.isOverdue)).length,
       Overdue: list.filter((i) => Boolean(i.isOverdue)).length,
       Upcoming: list.filter((i) => i.timeBucket === 'Upcoming').length,
       Past: list.filter((i) => i.timeBucket === 'Past').length
@@ -225,7 +232,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       return d !== null && d.getTime() >= weekStartMs && d.getTime() <= weekEndMs;
     }).length;
 
-    const highRescheduleList = list.filter((i) => (i.attemptCount || 1) >= 2);
+    const highRescheduleList = list.filter((i) => (i.rescheduleCount ?? 0) >= 2);
     const highRescheduleCount = highRescheduleList.length;
     const droppedHighReschedule = highRescheduleList.filter((i) => {
       const st = String(i.interviewStatus || '').toLowerCase();

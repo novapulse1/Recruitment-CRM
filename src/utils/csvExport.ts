@@ -7,7 +7,7 @@
  */
 
 import { api } from '../services/api';
-import { parseCurrency, formatDateIST, normalizePhoneNumber } from './formatters';
+import { parseCurrency, formatDateIST, formatDateTimeIST, normalizePhoneNumber } from './formatters';
 
 export interface CSVColumn<T = any> {
   key: string;
@@ -87,7 +87,7 @@ export async function downloadCSV<T = any>({
   // Log audit trail entry
   try {
     await api.logAuditEntry({
-      Timestamp: new Date().toLocaleString('en-GB'),
+      Timestamp: formatDateTimeIST(new Date()),
       Action: 'CSV_EXPORT',
       'Action Type': 'EXPORT',
       'Candidate ID': '-',

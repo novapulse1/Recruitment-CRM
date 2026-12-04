@@ -36,7 +36,9 @@ import {
 import { api } from '../services/api';
 import { downloadCSV, type CSVColumn } from '../utils/csvExport';
 import {
+  formatDateTimeIST,
   formatPhoneLinkTel,
+  formatRoleDisplay,
   getAvailableMonthOptions,
   matchesMonthFilter,
   normalizeConnectStatus
@@ -393,7 +395,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
         lastCallAttemptRef.current = { id: candidate['Candidate ID'], at: nowMs };
         try {
           api.logAuditEntry({
-            Timestamp: new Date().toLocaleString('en-GB'),
+            Timestamp: formatDateTimeIST(new Date()),
             'Candidate ID': candidate['Candidate ID'],
             'Candidate Name': candidate['Candidate Name'],
             Action: 'CALL_ATTEMPT',
@@ -1315,8 +1317,8 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                           </td>
                         )}
                         {visibleColumns['Last Updated'] && (
-                          <td className="p-3 text-muted-foreground text-[11px] whitespace-nowrap">
-                            {c['Last Updated'] || '-'}
+                          <td className="p-3 text-muted-foreground text-[11px] whitespace-nowrap font-mono">
+                            {formatDateTimeIST(c['Last Updated'] || c.updatedAt) || '-'}
                           </td>
                         )}
                         <td className="p-3 text-right">
@@ -1424,7 +1426,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                         </div>
 
                         <div className="text-[11px] text-muted-foreground space-y-0.5">
-                          <div className="truncate">{c['Designation Applied'] || 'General'}</div>
+                          <div className="truncate">{formatRoleDisplay(c['Designation Applied'])}</div>
                           {c['Client Name'] && (
                             <div className="font-medium text-foreground truncate">{c['Client Name']}</div>
                           )}
@@ -1472,6 +1474,8 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
           clients={clients}
           dropdowns={dropdowns}
           uniqueHRs={uniqueHRs}
+          hrs={hrs}
+          users={users}
           onSuccess={onRefresh}
         />
       )}

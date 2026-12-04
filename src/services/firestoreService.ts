@@ -35,10 +35,14 @@ import {
   parseAnyTimestamp,
   formatDateTimeIST,
   formatDateIST,
+  formatRoleDisplay,
   normalizeConnectStatus,
   normalizePersonName,
   parseCandidateIdNumber,
-  isSoftDeletedRecord
+  isSoftDeletedRecord,
+  shouldAutoConnectCandidate,
+  resolveAutoPipelineStage,
+  validateInterviewSchedulingFields
 } from '../utils/formatters';
 import {
   buildRecruiterRBACProfile,
@@ -158,18 +162,22 @@ export function normalizeCandidateRecord(cand: Candidate): Candidate {
     updated['Connect Status'] = normalizeConnectStatus(updated['Connect Status']);
   }
 
-  // Hydrate display strings if Firestore Timestamps were written natively
-  if ((!updated['Entry Date'] || String(updated['Entry Date']).startsWith('Timestamp(')) && (updated as any).entryDate) {
-    updated['Entry Date'] = formatDateIST((updated as any).entryDate) || updated['Entry Date'];
+  // Hydrate & normalize display date/datetime strings consistently in Asia/Kolkata (dd-MMM-yyyy / dd-MMM-yyyy HH:mm)
+  if ((updated as any).entryDate || updated['Entry Date']) {
+    const formattedEntry = formatDateIST((updated as any).entryDate || updated['Entry Date']);
+    if (formattedEntry && formattedEntry !== '-') updated['Entry Date'] = formattedEntry;
   }
-  if ((!updated['Interview Date'] || String(updated['Interview Date']).startsWith('Timestamp(')) && (updated as any).interviewDate) {
-    updated['Interview Date'] = formatDateIST((updated as any).interviewDate) || updated['Interview Date'];
+  if ((updated as any).interviewDate || updated['Interview Date']) {
+    const formattedInt = formatDateIST((updated as any).interviewDate || updated['Interview Date']);
+    if (formattedInt && formattedInt !== '-') updated['Interview Date'] = formattedInt;
   }
-  if ((!updated['Joining Date'] || String(updated['Joining Date']).startsWith('Timestamp(')) && (updated as any).joiningDate) {
-    updated['Joining Date'] = formatDateIST((updated as any).joiningDate) || updated['Joining Date'];
+  if ((updated as any).joiningDate || updated['Joining Date']) {
+    const formattedJoin = formatDateIST((updated as any).joiningDate || updated['Joining Date']);
+    if (formattedJoin && formattedJoin !== '-') updated['Joining Date'] = formattedJoin;
   }
-  if ((!updated['Last Updated'] || String(updated['Last Updated']).startsWith('Timestamp(')) && (updated as any).updatedAt) {
-    updated['Last Updated'] = formatDateTimeIST((updated as any).updatedAt) || updated['Last Updated'];
+  if ((updated as any).updatedAt || updated['Last Updated']) {
+    const formattedUpd = formatDateTimeIST(updated['Last Updated'] || (updated as any).updatedAt);
+    if (formattedUpd && formattedUpd !== '-') updated['Last Updated'] = formattedUpd;
   }
 
   // Section 3d: Disposition = "Interview Schedule" -> "Interested" + Sub = "Interview Schedule"
@@ -543,19 +551,28 @@ export async function addCandidateToFirestore(candidate: Partial<Candidate>, use
 
   const nowStr = formatDateTimeIST(new Date());
   const cleanedName = normalizePersonName(candidate['Candidate Name']);
+  const autoStage = resolveAutoPipelineStage({
+    assignedHR: candidate['Assigned HR'],
+    currentStage: candidate['Pipeline Stage']
+  });
+  const effectiveStage = autoStage || candidate['Pipeline Stage'] || 'Unassigned';
+  const candidateWithStage = { ...candidate, 'Pipeline Stage': effectiveStage };
+  const effectiveConnect = shouldAutoConnectCandidate(candidateWithStage)
+    ? 'Connect'
+    : normalizeConnectStatus(candidate['Connect Status']);
 
   const newCandidate: Candidate = {
-    ...candidate,
+    ...candidateWithStage,
     'Candidate ID': candidateId,
     'Candidate Name': cleanedName || candidate['Candidate Name'] || '',
-    'Connect Status': normalizeConnectStatus(candidate['Connect Status']),
+    'Connect Status': effectiveConnect,
     'Entry Date': candidate['Entry Date'] || nowStr,
     'Record Status': candidate['Record Status'] || 'Active',
     'Created By': user.email,
     'Last Updated': nowStr,
     'Last Updated By': user.email,
     'Record Version': 1,
-    ...buildCandidateTimestampFields(candidate as Record<string, any>, true)
+    ...buildCandidateTimestampFields(candidateWithStage as Record<string, any>, true)
   } as Candidate;
 
   // Atomic non-overwriting write to prevent race-condition duplicates
@@ -611,6 +628,24 @@ export async function updateCandidateInFirestore(
   }
   if (normalizedUpdates['Candidate Name'] !== undefined) {
     normalizedUpdates['Candidate Name'] = normalizePersonName(normalizedUpdates['Candidate Name']);
+  }
+
+  // Auto-stage on HR assignment/unassignment unless caller explicitly chose a progressed non-default stage
+  if (normalizedUpdates['Assigned HR'] !== undefined && normalizedUpdates['Pipeline Stage'] === undefined) {
+    const autoStage = resolveAutoPipelineStage({
+      assignedHR: normalizedUpdates['Assigned HR'],
+      currentStage: existing['Pipeline Stage'],
+      previousHR: existing['Assigned HR']
+    });
+    if (autoStage) {
+      normalizedUpdates['Pipeline Stage'] = autoStage;
+    }
+  }
+
+  // Auto-set Connect Status = 'Connect' whenever disposition or pipeline stage progressed
+  const candidateAfterPatch = { ...existing, ...normalizedUpdates };
+  if (shouldAutoConnectCandidate(candidateAfterPatch) && normalizeConnectStatus(candidateAfterPatch['Connect Status']) !== 'Connect') {
+    normalizedUpdates['Connect Status'] = 'Connect';
   }
 
   // Check if any field actually changed before bumping version or updating timestamp
@@ -744,7 +779,7 @@ export async function bulkImportCandidatesToFirestore(
   failedUpdate: { candidateId: string; patch: Partial<Candidate> }[];
 }> {
   const firestore = requireDb();
-  const nowStr = new Date().toLocaleString('en-GB');
+  const nowStr = formatDateTimeIST(new Date());
 
   type BatchOp =
     | { type: 'create'; id: string; candidateName: string; data: Candidate }
@@ -791,10 +826,23 @@ export async function bulkImportCandidatesToFirestore(
         for (const op of chunk) {
           if (op.type === 'create') {
             const cleanedName = op.candidateName || op.data['Candidate Name'] || '';
+            const nextStage = resolveAutoPipelineStage({
+              assignedHR: op.data['Assigned HR'],
+              currentStage: op.data['Pipeline Stage']
+            });
+            const rawConn = normalizeConnectStatus(op.data['Connect Status']);
+            const nextConn = shouldAutoConnectCandidate({
+              ...op.data,
+              'Pipeline Stage': nextStage,
+              'Connect Status': rawConn
+            })
+              ? 'Connect'
+              : rawConn;
             const cand: Record<string, any> = {
               ...op.data,
               'Candidate Name': cleanedName,
-              'Connect Status': normalizeConnectStatus(op.data['Connect Status']),
+              'Pipeline Stage': nextStage,
+              'Connect Status': nextConn,
               'Entry Date': op.data['Entry Date'] || nowStr,
               'Record Status': op.data['Record Status'] || 'Active',
               'Created By': user.email,
@@ -815,8 +863,26 @@ export async function bulkImportCandidatesToFirestore(
             if (op.patch['Candidate Name']) {
               patchWithMeta['Candidate Name'] = normalizePersonName(op.patch['Candidate Name']);
             }
-            if (op.patch['Connect Status'] !== undefined) {
-              patchWithMeta['Connect Status'] = normalizeConnectStatus(op.patch['Connect Status']);
+            if (op.patch['Assigned HR'] !== undefined) {
+              patchWithMeta['Pipeline Stage'] = resolveAutoPipelineStage({
+                assignedHR: op.patch['Assigned HR'],
+                currentStage: op.patch['Pipeline Stage']
+              });
+            }
+            const effectiveConn =
+              op.patch['Connect Status'] !== undefined
+                ? normalizeConnectStatus(op.patch['Connect Status'])
+                : undefined;
+            if (
+              shouldAutoConnectCandidate({
+                'Connect Status': effectiveConn,
+                'Sub-Disposition': op.patch['Sub-Disposition'],
+                'Pipeline Stage': patchWithMeta['Pipeline Stage'] ?? op.patch['Pipeline Stage']
+              })
+            ) {
+              patchWithMeta['Connect Status'] = 'Connect';
+            } else if (effectiveConn !== undefined) {
+              patchWithMeta['Connect Status'] = effectiveConn;
             }
             if (op.patch['Record Version'] !== undefined) {
               patchWithMeta['Record Version'] = op.patch['Record Version'];
@@ -934,7 +1000,7 @@ export async function getOpeningsFromFirestore(): Promise<Opening[]> {
 export async function addOpeningToFirestore(opening: Partial<Opening>, user: User): Promise<Opening> {
   const firestore = requireDb();
   const openingId = opening['Opening ID'] || `OP-${String(Date.now()).slice(-4)}`;
-  const nowStr = new Date().toLocaleString('en-GB');
+  const nowStr = formatDateTimeIST(new Date());
 
   const newOpening: Opening = {
     ...opening,
@@ -962,7 +1028,7 @@ export async function updateOpeningInFirestore(
     ...existing,
     ...updates,
     'Opening ID': openingId,
-    'Last Updated': new Date().toLocaleString('en-GB')
+    'Last Updated': formatDateTimeIST(new Date())
   };
 
   await setDoc(docRef, merged, { merge: true });
@@ -984,7 +1050,7 @@ export async function getClientsFromFirestore(): Promise<Client[]> {
 export async function addClientToFirestore(client: Partial<Client>, user: User): Promise<Client> {
   const firestore = requireDb();
   const clientId = client.clientId || `CL-${String(Date.now()).slice(-4)}`;
-  const nowStr = new Date().toLocaleString('en-GB');
+  const nowStr = formatDateTimeIST(new Date());
 
   const newClient: Client = {
     ...client,
@@ -1034,14 +1100,31 @@ export async function scheduleInterviewInFirestore(
   user: User
 ): Promise<InterviewItem> {
   const firestore = requireDb();
+
+  const check = validateInterviewSchedulingFields({
+    clientName: interview.clientName || (interview as any)['Client Name'],
+    assignedHR: interview.assignedHR || (interview as any)['Assigned HR'],
+    designation: interview.designation || (interview as any)['Designation Applied'],
+    interviewDate: interview.interviewDate || (interview as any)['Interview Date'],
+    requireDate: false
+  });
+  if (!check.valid) {
+    throw new Error(check.error || 'Missing required interview fields.');
+  }
+  const { clientName, assignedHR, designation } = check.normalized;
+
   const interviewId = interview.interviewId || `INT-${String(Date.now()).slice(-6)}`;
   const interviewTs = toFirestoreTimestamp(interview.interviewDate);
 
   const newInterview = {
     ...interview,
+    clientName,
+    assignedHR,
+    designation,
     interviewId,
     interviewStatus: interview.interviewStatus || 'Pending',
-    rescheduleCount: 0,
+    // Initial booking = 0 reschedules; reschedules pass incremented count
+    rescheduleCount: Math.max(0, Number(interview.rescheduleCount) || 0),
     timeBucket: 'Upcoming',
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
@@ -1150,7 +1233,8 @@ export async function approveLeadInFirestore(leadId: string, user: User): Promis
   await updateDoc(docRef, {
     Status: 'Approved',
     'Reviewed By': user.email,
-    'Reviewed At': new Date().toLocaleString('en-GB')
+    'Reviewed At': formatDateTimeIST(new Date()),
+    updatedAt: serverTimestamp()
   });
 }
 
@@ -1161,7 +1245,8 @@ export async function rejectLeadInFirestore(leadId: string, reason: string, user
     Status: 'Rejected',
     'Rejection Reason': reason,
     'Reviewed By': user.email,
-    'Reviewed At': new Date().toLocaleString('en-GB')
+    'Reviewed At': formatDateTimeIST(new Date()),
+    updatedAt: serverTimestamp()
   });
 }
 
