@@ -21,22 +21,22 @@ describe('CSV Engine & Parser', () => {
     }
 
     it('matches exact and alias header names case-insensitively with spaces/underscores', () => {
-      assert.strictEqual(matchHeader('Candidate Name'), 'Candidate Name');
-      assert.strictEqual(matchHeader('candidate_name'), 'Candidate Name');
-      assert.strictEqual(matchHeader('FULL NAME'), 'Candidate Name');
-      assert.strictEqual(matchHeader('Candidate'), 'Candidate Name');
+      assert.strictEqual(matchHeader('Candidate Name'), 'candidateName');
+      assert.strictEqual(matchHeader('candidate_name'), 'candidateName');
+      assert.strictEqual(matchHeader('FULL NAME'), 'candidateName');
+      assert.strictEqual(matchHeader('Candidate'), 'candidateName');
 
-      assert.strictEqual(matchHeader('Mobile Number'), 'Mobile Number');
-      assert.strictEqual(matchHeader('phone'), 'Mobile Number');
-      assert.strictEqual(matchHeader('Contact Number'), 'Mobile Number');
-      assert.strictEqual(matchHeader('mobile_number'), 'Mobile Number');
+      assert.strictEqual(matchHeader('Mobile Number'), 'mobile');
+      assert.strictEqual(matchHeader('phone'), 'mobile');
+      assert.strictEqual(matchHeader('Contact Number'), 'mobile');
+      assert.strictEqual(matchHeader('mobile_number'), 'mobile');
 
-      assert.strictEqual(matchHeader('Email ID'), 'Email ID');
-      assert.strictEqual(matchHeader('email_address'), 'Email ID');
+      assert.strictEqual(matchHeader('Email ID'), 'email');
+      assert.strictEqual(matchHeader('email_address'), 'email');
 
-      assert.strictEqual(matchHeader('Current CTC'), 'Current Salary');
-      assert.strictEqual(matchHeader('Expected CTC'), 'Expected Salary');
-      assert.strictEqual(matchHeader('Pipeline Stage'), 'Pipeline Stage');
+      assert.strictEqual(matchHeader('Current CTC'), 'currentSalary');
+      assert.strictEqual(matchHeader('Expected CTC'), 'expectedSalary');
+      assert.strictEqual(matchHeader('Pipeline Stage'), 'pipelineStage');
     });
 
     it('returns null for unknown columns so user can manually map or skip them', () => {

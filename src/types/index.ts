@@ -1,17 +1,17 @@
 /**
- * NovaPulse Hiring CRM - TypeScript Types
- * Accurately models the exact schema of each tab in the recruitment database
- * and central RBAC user and permission representations.
+ * NovaPulse Hiring CRM - Typed Domain Models (Canonical camelCase Schema)
  */
 
-export type UserRole = 
-  | 'SUPER_ADMIN' 
-  | 'ADMIN' 
-  | 'RECRUITMENT_MANAGER' 
-  | 'HR_RECRUITER' 
-  | 'FINANCE' 
-  | 'DENIED' 
-  | 'HR'; // alias for HR_RECRUITER backwards compatibility
+export type UserRole =
+  | 'SUPER_ADMIN'
+  | 'ADMIN'
+  | 'RECRUITMENT_MANAGER'
+  | 'HR_RECRUITER'
+  | 'FINANCE'
+  | 'DENIED'
+  | 'HR'; // legacy alias for HR_RECRUITER backwards compatibility
+
+export type ConnectStatus = 'Connect' | 'Not Connect' | 'Pending';
 
 export interface User {
   authenticated: boolean;
@@ -60,46 +60,50 @@ export interface RBACOverview {
 }
 
 export interface Candidate {
-  _rowIndex?: number;
-  'Candidate ID': string;
-  'Entry Date': string;
-  'Candidate Name': string;
-  'Mobile Number': string;
-  'Alternate Mobile': string;
-  'Email ID': string;
-  'Designation Applied': string;
-  'Current Location': string;
-  'Experience': string;
-  'Current Salary': string;
-  'Expected Salary': string;
-  'Notice Period': string;
-  'Source': string;
-  'Client Name': string;
-  'Assigned HR': string;
-  'HR Email': string;
-  'Connect Status': string;
-  'Calling Disposition': string;
-  'Sub-Disposition': string;
-  'Call Status': string;
-  'Interview Status': string;
-  'Interview Date': string;
-  'Selection Status': string;
-  'Joining Status': string;
-  'Joining Date': string;
-  'Remarks': string;
-  'Created By': string;
-  'Last Updated': string;
-  'Last Updated By': string;
-  'Record Version': string | number;
-  'Pipeline Stage': string;
-  'Duplicate Of': string;
-  'Record Status': string;
-  'Industry': string;
+  candidateId: string;
+  entryDate: string;
+  entryDateTs?: any;
+  candidateName: string;
+  mobile: string;
+  alternateMobile: string;
+  email: string;
+  designation: string;
+  currentLocation: string;
+  experience: string;
+  currentSalary: string;
+  expectedSalary: string;
+  noticePeriod: string;
+  source: string;
+  clientName: string;
   clientId?: string;
   openingId?: string;
-  'Opening ID'?: string;
+  assignedHR: string;
+  hrEmail: string;
+  hrUid?: string;
+  connectStatus: ConnectStatus | string;
+  callingDisposition: string;
+  subDisposition: string;
+  callStatus: string;
+  interviewStatus: string;
+  interviewDate: string;
+  interviewDateTs?: any;
+  selectionStatus: string;
+  joiningStatus: string;
+  joiningDate: string;
+  joiningDateTs?: any;
+  remarks: string;
+  createdBy: string;
+  createdAt?: any;
+  updatedAt: string;
+  updatedAtTs?: any;
+  updatedBy: string;
+  pipelineStage: string;
+  recordStatus: 'Active' | 'Deleted' | 'Archived' | string;
+  industry: string;
+  deletedAt?: any;
+  deletedBy?: string;
+  deletedReason?: string;
   isTest?: boolean;
-  is_test?: boolean | string;
   [key: string]: any;
 }
 
@@ -120,7 +124,6 @@ export interface OpeningJDFile {
 export type OpeningPriority = 'Urgent' | 'High' | 'Normal' | 'Low';
 
 export interface Opening {
-  _rowIndex?: number;
   'Opening ID': string;
   'Status': 'open' | 'on_hold' | 'closed' | 'Open' | 'Closed' | 'Hold' | 'On Hold' | string;
   'Posted On': string;
@@ -175,7 +178,6 @@ export interface Opening {
 }
 
 export interface Client {
-  _rowIndex?: number;
   clientId: string;
   clientName: string;
   status: string;
@@ -208,7 +210,6 @@ export interface Client {
 }
 
 export interface JoiningRecord {
-  _rowIndex?: number;
   candidateId: string;
   clientId?: string;
   openingId?: string;
@@ -262,76 +263,71 @@ export interface InterviewItem {
 }
 
 export interface LeadItem {
-  _rowIndex?: number;
-  'Lead ID': string;
-  'Received': string;
-  'Submitted By HR': string;
-  'Request Type': string;
-  'Candidate Name': string;
-  'Mobile Number': string;
-  'Alternate Mobile': string;
-  'Email ID': string;
-  'Designation': string;
-  'Location': string;
-  'Experience': string;
-  'Current Salary': string;
-  'Expected Salary': string;
-  'Notice Period': string;
-  'Source': string;
-  'Client Name': string;
-  'Remarks': string;
-  'Duplicate Of': string;
-  'Duplicate With HR': string;
-  'Status': 'Pending' | 'Approved' | 'Rejected' | 'Merged' | string;
-  'Decision': string;
-  'Admin Note': string;
-  'Processed By': string;
-  'Processed At': string;
-  'Candidate ID': string;
-  'Industry': string;
-  'Assign To HR': string;
+  leadId: string;
+  received: string;
+  submittedByHR: string;
+  requestType: 'NEW_CANDIDATE' | string;
+  candidateName: string;
+  mobile: string;
+  alternateMobile: string;
+  email: string;
+  designation: string;
+  location: string;
+  experience: string;
+  currentSalary: string;
+  expectedSalary: string;
+  noticePeriod: string;
+  source: string;
+  clientName: string;
+  remarks: string;
+  status: 'Pending' | 'Approved' | 'Rejected' | 'Merged' | string;
+  decision: string;
+  adminNote: string;
+  processedBy: string;
+  processedAt: string;
+  candidateId: string;
+  industry: string;
+  assignToHR: string;
 }
 
 export interface HRRecord {
-  'HR ID': string;
-  'HR Name': string;
-  'HR Email': string;
-  'HR Spreadsheet ID': string;
-  'HR Spreadsheet URL': string;
-  'Active Status': 'Active' | 'Inactive' | string;
-  'Registration Date': string;
-  'Last Sync': string;
-  'Assigned Candidate Count': string | number;
-  'Sharing Status': string;
-  'Sync Mode': string;
+  hrId: string;
+  hrName: string;
+  hrEmail: string;
+  activeStatus: 'Active' | 'Inactive' | string;
+  registrationDate: string;
+  assignedCandidateCount: number;
 }
 
 export interface AuditLogEntry {
-  'Timestamp': string;
-  'Candidate ID': string;
-  'Candidate Name': string;
-  'Previous Value': string;
-  'New Value': string;
-  'Action': string;
-  'Updated By': string;
-  'HR Name': string;
-  'Source Spreadsheet': string;
-  'Action Type': string;
+  id?: string;
+  timestamp: string;
+  candidateId: string;
+  candidateName: string;
+  previousValue: string;
+  newValue: string;
+  action: string;
+  updatedBy: string;
+  hrName: string;
+  entity: 'candidates' | 'interviews' | 'joinings' | 'hrs' | 'openings' | 'clients' | 'users' | 'leads' | string;
+  actionType: string;
 }
 
 export interface DuplicateLogEntry {
-  'Timestamp': string;
-  'Candidate ID (new/incoming)': string;
-  'Candidate Name': string;
-  'Matched Candidate ID': string;
-  'Matched Candidate Name': string;
-  'Match Type': string;
-  'Matched Value': string;
-  'Detected By': string;
-  'Decision': string;
-  'Reviewed By': string;
-  'Review Date': string;
-  'Notes': string;
+  id?: string;
+  timestamp: string;
+  incomingCandidateId: string;
+  candidateName: string;
+  matchedCandidateId: string;
+  matchedCandidateName: string;
+  matchType: string;
+  matchedValue: string;
+  detectedBy: string;
+  decision: string;
+  actionSource?: string;
+  reviewedBy: string;
+  reviewDate: string;
+  notes: string;
 }
 
 export interface DropdownOption {

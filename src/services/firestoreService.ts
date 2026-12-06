@@ -16,6 +16,7 @@ import {
   setDoc,
   addDoc,
   updateDoc,
+  deleteDoc,
   query,
   where,
   orderBy,
@@ -33,26 +34,52 @@ import { db, storage } from './firebase';
 import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { ROLE_PERMISSIONS, PERMISSIONS } from './permissions';
 import {
-  parseAnyTimestamp,
   formatDateTimeIST,
   formatDateIST,
   formatRoleDisplay,
+  normalizePhoneNumber,
+  isValidIndianMobile,
   normalizeConnectStatus,
   normalizeOpeningStatus,
   normalizePersonName,
   parseCandidateIdNumber,
   isSoftDeletedRecord,
-  shouldAutoConnectCandidate,
-  resolveAutoPipelineStage,
   validateInterviewSchedulingFields
 } from '../utils/formatters';
+import {
+  auditFromFirestore,
+  auditToFirestore,
+  candidateFromFirestore,
+  candidateToFirestore,
+  duplicateFromFirestore,
+  duplicateToFirestore,
+  hrFromFirestore,
+  hrToFirestore,
+  leadFromFirestore,
+  toTimestampOrNull
+} from '../utils/crmSchema';
+import {
+  applyCandidateSaveRules,
+  DEFAULT_DISPOSITION_RULES,
+  type DispositionRule
+} from '../utils/dispositionRules';
+import {
+  buildCandidateKeyDocs,
+  extractCandidateKeys,
+  formatCsvDuplicateReason,
+  formatDuplicateBlockError,
+  getCandidateOwnerHrValue,
+  normalizeEmailStrict,
+  type CandidateKeyField
+} from '../utils/candidateKeys';
 import {
   buildRecruiterRBACProfile,
   computeDashboardMetricsFromCollections,
   deduplicateHRRecords,
+  isTestCandidate,
   planMissingRBACAccountsFromHRs
 } from '../utils/crmMetrics';
-import { chunkArray } from '../utils/csvImportEngine';
+import { chunkArray, type CsvRejectedRow } from '../utils/csvImportEngine';
 import type {
   Candidate,
   Client,
@@ -131,122 +158,49 @@ export async function getManagerTeamFromFirestore(managerEmail: string): Promise
 // ==================== CANDIDATES ====================
 
 function toFirestoreTimestamp(val: unknown): Timestamp | null {
-  const parsed = parseAnyTimestamp(val);
-  return parsed ? Timestamp.fromDate(parsed) : null;
+  return toTimestampOrNull(val);
 }
 
-function buildCandidateTimestampFields(data: Record<string, any>, isNew: boolean): Record<string, any> {
-  const tsFields: Record<string, any> = {
-    updatedAt: serverTimestamp()
-  };
-
-  if (isNew) {
-    tsFields.createdAt = toFirestoreTimestamp(data['Entry Date']) || serverTimestamp();
-  }
-
-  const entryTs = toFirestoreTimestamp(data['Entry Date']);
-  if (entryTs) tsFields.entryDate = entryTs;
-
-  const interviewTs = toFirestoreTimestamp(data['Interview Date']);
-  if (interviewTs) tsFields.interviewDate = interviewTs;
-
-  const joiningTs = toFirestoreTimestamp(data['Joining Date']);
-  if (joiningTs) tsFields.joiningDate = joiningTs;
-
-  return tsFields;
-}
-
-export function normalizeCandidateRecord(cand: Candidate): Candidate {
-  if (!cand) return cand;
-  const updated: Candidate = { ...cand };
-
-  // Reconcile alternate field names that legacy imports or external scripts may have written
-  if (!updated['Pipeline Stage'] && ((updated as any).pipelineStage || (updated as any).stage)) {
-    updated['Pipeline Stage'] = String((updated as any).pipelineStage || (updated as any).stage);
-  }
-  if (String(updated['Pipeline Stage'] || '').trim().toLowerCase() === 'lined up') {
-    updated['Pipeline Stage'] = 'Interview Scheduled';
-  }
-  if (!updated['Client Name'] && (updated as any).clientName) {
-    updated['Client Name'] = String((updated as any).clientName);
-  }
-  if (!updated['Opening ID'] && (updated as any).openingId) {
-    updated['Opening ID'] = String((updated as any).openingId);
-  }
-
-  if (updated['Connect Status'] !== undefined) {
-    updated['Connect Status'] = normalizeConnectStatus(updated['Connect Status']);
-  }
-
-  // Hydrate & normalize display date/datetime strings consistently in Asia/Kolkata (dd-MMM-yyyy / dd-MMM-yyyy HH:mm)
-  if ((updated as any).entryDate || updated['Entry Date']) {
-    const formattedEntry = formatDateIST((updated as any).entryDate || updated['Entry Date']);
-    if (formattedEntry && formattedEntry !== '-') updated['Entry Date'] = formattedEntry;
-  }
-  if ((updated as any).interviewDate || updated['Interview Date']) {
-    const formattedInt = formatDateIST((updated as any).interviewDate || updated['Interview Date']);
-    if (formattedInt && formattedInt !== '-') updated['Interview Date'] = formattedInt;
-  }
-  if ((updated as any).joiningDate || updated['Joining Date']) {
-    const formattedJoin = formatDateIST((updated as any).joiningDate || updated['Joining Date']);
-    if (formattedJoin && formattedJoin !== '-') updated['Joining Date'] = formattedJoin;
-  }
-  if ((updated as any).updatedAt || updated['Last Updated']) {
-    const formattedUpd = formatDateTimeIST(updated['Last Updated'] || (updated as any).updatedAt);
-    if (formattedUpd && formattedUpd !== '-') updated['Last Updated'] = formattedUpd;
-  }
-
-  // Section 3d: Disposition = "Interview Schedule" -> "Interested" + Sub = "Interview Schedule"
-  if (updated['Calling Disposition'] === 'Interview Schedule') {
-    updated['Calling Disposition'] = 'Interested';
-    if (!updated['Sub-Disposition'] || updated['Sub-Disposition'] === 'Interview Schedule') {
-      updated['Sub-Disposition'] = 'Interview Schedule';
-    }
-  }
-
-  // Section 4d: Interview Status = "Not Responding" -> "Other"
-  if (updated['Interview Status'] === 'Not Responding') {
-    updated['Interview Status'] = 'Other';
-  }
-
-  // Section 4a: When an interview is scheduled (Sub-Disposition = Interview Schedule or Interview Date set), default Interview Status to "Pending"
-  const intStatusStr = String(updated['Interview Status'] ?? '').trim();
-  const intDateStr = String(updated['Interview Date'] ?? '').trim();
-  if (
-    (updated['Sub-Disposition'] === 'Interview Schedule' || (intDateStr && intDateStr !== '-')) &&
-    !intStatusStr
-  ) {
-    updated['Interview Status'] = 'Pending';
-  }
-
-  return updated;
-}
-
+/**
+ * Loads active + test candidates (excludes soft-deleted).
+ * Uses dual queries for HR_RECRUITER so pre- and post-migration docs are both matched cleanly.
+ */
 export async function getCandidatesFromFirestore(
   user: User,
   options?: { includeDeleted?: boolean }
 ): Promise<Candidate[]> {
   const firestore = requireDb();
   const candidatesRef = collection(firestore, 'candidates');
-  let q = query(candidatesRef);
+  const docMap = new Map<string, Candidate>();
 
-  // Apply RBAC record scoping: SUPER_ADMIN, ADMIN, RECRUITMENT_MANAGER, FINANCE read full set (manager scoped in memory)
   if (user.role === 'HR_RECRUITER' || user.role === 'HR') {
-    q = query(candidatesRef, where('HR Email', '==', user.email.toLowerCase()));
+    const cleanEmail = user.email.toLowerCase();
+    const [camelSnap, legacySnap] = await Promise.allSettled([
+      getDocs(query(candidatesRef, where('hrEmail', '==', cleanEmail))),
+      getDocs(query(candidatesRef, where('HR Email', '==', cleanEmail)))
+    ]);
+    [camelSnap, legacySnap].forEach((res) => {
+      if (res.status === 'fulfilled') {
+        res.value.forEach((docSnap) => {
+          const parsed = candidateFromFirestore(docSnap.id, docSnap.data());
+          if (options?.includeDeleted || !isSoftDeletedRecord(parsed)) {
+            docMap.set(docSnap.id, parsed);
+          }
+        });
+      }
+    });
+    return Array.from(docMap.values());
   }
 
-  const snapshot = await getDocs(q);
+  const snapshot = await getDocs(query(candidatesRef));
   const candidates: Candidate[] = [];
   snapshot.forEach((docSnap) => {
-    const raw = docSnap.data() as Candidate;
-    const withId = raw && !raw['Candidate ID'] ? { ...raw, 'Candidate ID': docSnap.id } : raw;
-    const normalized = normalizeCandidateRecord(withId);
-    if (options?.includeDeleted || !isSoftDeletedRecord(normalized)) {
-      candidates.push(normalized);
+    const parsed = candidateFromFirestore(docSnap.id, docSnap.data());
+    if (options?.includeDeleted || !isSoftDeletedRecord(parsed)) {
+      candidates.push(parsed);
     }
   });
 
-  // For managers: filter team recruiters using Firestore config/team_mappings
   if (user.role === 'RECRUITMENT_MANAGER') {
     const mappedTeam =
       user.teamRecruiterEmails && user.teamRecruiterEmails.length > 0
@@ -254,7 +208,7 @@ export async function getCandidatesFromFirestore(
         : await getManagerTeamFromFirestore(user.email);
     const team = mappedTeam.map((e) => e.trim().toLowerCase()).filter(Boolean);
     return candidates.filter((c) => {
-      const cEmail = String(c['HR Email'] || '').trim().toLowerCase();
+      const cEmail = String(c.hrEmail || '').trim().toLowerCase();
       return team.includes(cEmail) || cEmail === user.email.toLowerCase();
     });
   }
@@ -280,9 +234,9 @@ export async function getCandidatesPageFromFirestore(params: {
   const constraints: any[] = [];
 
   if (user.role === 'HR_RECRUITER' || user.role === 'HR') {
-    constraints.push(where('HR Email', '==', user.email.toLowerCase()));
+    constraints.push(where('hrEmail', '==', user.email.toLowerCase()));
   }
-  constraints.push(orderBy('Candidate ID', 'desc'));
+  constraints.push(orderBy('createdAt', 'desc'));
   if (cursor) constraints.push(startAfter(cursor));
   constraints.push(limit(pageSize + 1));
 
@@ -293,11 +247,9 @@ export async function getCandidatesPageFromFirestore(params: {
 
   const candidates: Candidate[] = [];
   pageDocs.forEach((docSnap) => {
-    const raw = docSnap.data() as Candidate;
-    const withId = raw && !raw['Candidate ID'] ? { ...raw, 'Candidate ID': docSnap.id } : raw;
-    const normalized = normalizeCandidateRecord(withId);
-    if (!isSoftDeletedRecord(normalized)) {
-      candidates.push(normalized);
+    const parsed = candidateFromFirestore(docSnap.id, docSnap.data());
+    if (!isSoftDeletedRecord(parsed)) {
+      candidates.push(parsed);
     }
   });
 
@@ -305,8 +257,7 @@ export async function getCandidatesPageFromFirestore(params: {
 }
 
 /**
- * Fetches a single candidate by document ID (or fallback Candidate ID query)
- * along with candidate-scoped audits and interviews — avoids full collection downloads.
+ * Fetches a single candidate by document ID along with candidate-scoped audits & interviews.
  */
 export async function getCandidateByIdFromFirestore(
   candidateId: string,
@@ -325,27 +276,32 @@ export async function getCandidateByIdFromFirestore(
   const candRef = doc(firestore, 'candidates', cleanId);
   const candSnap = await getDoc(candRef);
 
-  let rawCandidate: Candidate | null = null;
+  let rawCandidateData: Record<string, any> | null = null;
+  let resolvedDocId = cleanId;
   if (candSnap.exists()) {
-    const data = candSnap.data() as Candidate;
-    rawCandidate = !data['Candidate ID'] ? { ...data, 'Candidate ID': candSnap.id } : data;
+    rawCandidateData = candSnap.data();
+    resolvedDocId = candSnap.id;
   } else {
-    const fallbackSnap = await getDocs(
-      query(collection(firestore, 'candidates'), where('Candidate ID', '==', cleanId), limit(1))
-    );
-    if (!fallbackSnap.empty) {
-      const first = fallbackSnap.docs[0];
-      const data = first.data() as Candidate;
-      rawCandidate = !data['Candidate ID'] ? { ...data, 'Candidate ID': cleanId } : data;
+    const [camelFallback, legacyFallback] = await Promise.allSettled([
+      getDocs(query(collection(firestore, 'candidates'), where('candidateId', '==', cleanId), limit(1))),
+      getDocs(query(collection(firestore, 'candidates'), where('Candidate ID', '==', cleanId), limit(1)))
+    ]);
+    const matchSnap =
+      (camelFallback.status === 'fulfilled' && !camelFallback.value.empty && camelFallback.value.docs[0]) ||
+      (legacyFallback.status === 'fulfilled' && !legacyFallback.value.empty && legacyFallback.value.docs[0]) ||
+      null;
+    if (matchSnap) {
+      rawCandidateData = matchSnap.data();
+      resolvedDocId = matchSnap.id;
     }
   }
 
-  if (!rawCandidate) {
+  if (!rawCandidateData) {
     throw new Error(`Candidate ${cleanId} not found`);
   }
 
-  const candidate = normalizeCandidateRecord(rawCandidate);
-  const candHrEmail = String(candidate['HR Email'] || '').trim().toLowerCase();
+  const candidate = candidateFromFirestore(resolvedDocId, rawCandidateData);
+  const candHrEmail = String(candidate.hrEmail || '').trim().toLowerCase();
   const userEmail = String(user.email || '').trim().toLowerCase();
 
   if ((user.role === 'HR_RECRUITER' || user.role === 'HR') && candHrEmail !== userEmail) {
@@ -362,24 +318,23 @@ export async function getCandidateByIdFromFirestore(
     }
   }
 
-  const [auditsResult, interviewsResult] = await Promise.allSettled([
+  const [auditsCamel, auditsLegacy, interviewsResult] = await Promise.allSettled([
+    getDocs(query(collection(firestore, 'audits'), where('candidateId', '==', cleanId), limit(100))),
     getDocs(query(collection(firestore, 'audits'), where('Candidate ID', '==', cleanId), limit(100))),
     getDocs(query(collection(firestore, 'interviews'), where('candidateId', '==', cleanId), limit(50)))
   ]);
 
-  const audits: (AuditLogEntry & { _sortMs?: number })[] = [];
-  if (auditsResult.status === 'fulfilled') {
-    auditsResult.value.forEach((d) => {
-      const data = d.data() as any;
-      const parsedTime = parseAnyTimestamp(data.createdAt) || parseAnyTimestamp(data.Timestamp);
-      audits.push({
-        ...data,
-        Timestamp: parsedTime ? formatDateTimeIST(parsedTime) : String(data.Timestamp || '-'),
-        _sortMs: parsedTime ? parsedTime.getTime() : 0
+  const auditMap = new Map<string, AuditLogEntry>();
+  [auditsCamel, auditsLegacy].forEach((res) => {
+    if (res.status === 'fulfilled') {
+      res.value.forEach((d) => {
+        auditMap.set(d.id, auditFromFirestore(d.id, d.data()));
       });
-    });
-    audits.sort((a, b) => (b._sortMs || 0) - (a._sortMs || 0));
-  }
+    }
+  });
+  const audits = Array.from(auditMap.values()).sort((a, b) =>
+    String(b.timestamp || '').localeCompare(String(a.timestamp || ''))
+  );
 
   const interviews: InterviewItem[] = [];
   if (interviewsResult.status === 'fulfilled') {
@@ -390,7 +345,7 @@ export async function getCandidateByIdFromFirestore(
 
   return {
     candidate,
-    audits: audits.map(({ _sortMs, ...rest }) => rest as AuditLogEntry),
+    audits,
     interviews
   };
 }
@@ -398,8 +353,7 @@ export async function getCandidateByIdFromFirestore(
 const FIRESTORE_IN_QUERY_LIMIT = 30;
 
 /**
- * Checks a list of Candidate IDs against Firestore (`candidates` doc IDs, `Candidate ID` field,
- * and `joinings` `candidateId`) using batched `in` queries of up to 30 IDs per query.
+ * Checks a list of Candidate IDs against Firestore using batched 30-ID `in` queries.
  */
 export async function batchCheckExistingCandidateIds(candidateIds: string[]): Promise<Set<string>> {
   const firestore = requireDb();
@@ -415,14 +369,19 @@ export async function batchCheckExistingCandidateIds(candidateIds: string[]): Pr
 
   const chunks = chunkArray(cleaned, FIRESTORE_IN_QUERY_LIMIT);
   for (const chunk of chunks) {
-    const [candDocSnap, candFieldSnap, joinFieldSnap] = await Promise.all([
+    const [candDocSnap, candCamelSnap, candLegacySnap, joinFieldSnap] = await Promise.all([
       getDocs(query(collection(firestore, 'candidates'), where(documentId(), 'in', chunk))),
+      getDocs(query(collection(firestore, 'candidates'), where('candidateId', 'in', chunk))),
       getDocs(query(collection(firestore, 'candidates'), where('Candidate ID', 'in', chunk))),
       getDocs(query(collection(firestore, 'joinings'), where('candidateId', 'in', chunk)))
     ]);
 
     candDocSnap.forEach((d) => existing.add(d.id.trim().toUpperCase()));
-    candFieldSnap.forEach((d) => {
+    candCamelSnap.forEach((d) => {
+      const cid = String(d.data()?.candidateId || d.id || '').trim().toUpperCase();
+      if (cid) existing.add(cid);
+    });
+    candLegacySnap.forEach((d) => {
       const cid = String(d.data()?.['Candidate ID'] || d.id || '').trim().toUpperCase();
       if (cid) existing.add(cid);
     });
@@ -548,208 +507,578 @@ export async function reserveCandidateIds(count: number = 1, userEmail?: string)
   );
 }
 
-export async function addCandidateToFirestore(candidate: Partial<Candidate>, user: User): Promise<Candidate> {
+export class DuplicateCandidateError extends Error {
+  matchedCandidateId: string;
+  matchedCandidateName: string;
+  matchedOwnerHr: string;
+  matchField: CandidateKeyField;
+  matchedValue: string;
+
+  constructor(params: {
+    matchedCandidateId: string;
+    matchedCandidateName: string;
+    matchedOwnerHr: string;
+    matchField: CandidateKeyField;
+    matchedValue: string;
+  }) {
+    super(
+      formatDuplicateBlockError({
+        candidateId: params.matchedCandidateId,
+        candidateName: params.matchedCandidateName,
+        ownerHr: params.matchedOwnerHr
+      })
+    );
+    this.name = 'DuplicateCandidateError';
+    this.matchedCandidateId = params.matchedCandidateId;
+    this.matchedCandidateName = params.matchedCandidateName;
+    this.matchedOwnerHr = params.matchedOwnerHr;
+    this.matchField = params.matchField;
+    this.matchedValue = params.matchedValue;
+  }
+}
+
+let dispositionRulesCache: { data: DispositionRule[]; expiresAt: number } | null = null;
+
+export async function getDispositionRulesFromFirestore(forceRefresh = false): Promise<DispositionRule[]> {
+  if (!forceRefresh && dispositionRulesCache && dispositionRulesCache.expiresAt > Date.now()) {
+    return dispositionRulesCache.data;
+  }
+  try {
+    const firestore = requireDb();
+    const snap = await getDoc(doc(firestore, 'config', 'disposition_rules'));
+    if (snap.exists() && Array.isArray(snap.data()?.rules) && snap.data().rules.length > 0) {
+      const rules = snap.data().rules as DispositionRule[];
+      dispositionRulesCache = { data: rules, expiresAt: Date.now() + 5 * 60 * 1000 };
+      return rules;
+    }
+  } catch (err) {
+    console.warn('[getDispositionRulesFromFirestore] Falling back to default rules:', err);
+  }
+  const defaults = DEFAULT_DISPOSITION_RULES.map((r) => ({
+    ...r,
+    allowedSubDispositions: r.allowedSubDispositions.map((s) => ({ ...s }))
+  }));
+  dispositionRulesCache = { data: defaults, expiresAt: Date.now() + 5 * 60 * 1000 };
+  return defaults;
+}
+
+export async function saveDispositionRulesInFirestore(
+  rules: DispositionRule[],
+  user: User
+): Promise<DispositionRule[]> {
   const firestore = requireDb();
-  let candidateId = String(candidate['Candidate ID'] || '').trim();
+  await setDoc(
+    doc(firestore, 'config', 'disposition_rules'),
+    {
+      rules,
+      updatedAt: serverTimestamp(),
+      updatedBy: user.email
+    },
+    { merge: true }
+  );
+  dispositionRulesCache = { data: rules, expiresAt: Date.now() + 5 * 60 * 1000 };
+  await logAuditEntry({
+    candidateId: 'CONFIG',
+    candidateName: 'Disposition Rules Table',
+    previousValue: 'Previous rule configuration',
+    newValue: `Updated ${rules.length} disposition rule definitions`,
+    action: 'DISPOSITION_RULES_UPDATED',
+    updatedBy: user.email,
+    hrName: user.name || user.email,
+    entity: 'config',
+    actionType: 'CONFIG'
+  });
+  return rules;
+}
+
+export async function logDuplicateAttemptToFirestore(entry: {
+  incomingCandidateId?: string;
+  incomingName?: string;
+  matchedCandidateId: string;
+  matchedCandidateName?: string;
+  matchedOwnerHr?: string;
+  matchType: CandidateKeyField;
+  matchedValue: string;
+  detectedBy: string;
+  actionSource: 'ADD_CANDIDATE' | 'EDIT_CANDIDATE' | 'CSV_IMPORT' | 'ATOMIC_TX';
+  notes?: string;
+}): Promise<void> {
+  try {
+    const firestore = requireDb();
+    await addDoc(
+      collection(firestore, 'duplicates'),
+      duplicateToFirestore({
+        incomingCandidateId: entry.incomingCandidateId || 'NEW_ENTRY',
+        candidateName: entry.incomingName || '',
+        matchedCandidateId: entry.matchedCandidateId,
+        matchedCandidateName: entry.matchedCandidateName || '',
+        matchType: entry.matchType,
+        matchedValue: entry.matchedValue,
+        detectedBy: entry.detectedBy,
+        decision: 'REJECTED',
+        actionSource: entry.actionSource,
+        reviewedBy: entry.detectedBy,
+        notes:
+          entry.notes ||
+          formatCsvDuplicateReason({
+            candidateId: entry.matchedCandidateId,
+            candidateName: entry.matchedCandidateName,
+            ownerHr: entry.matchedOwnerHr
+          })
+      })
+    );
+  } catch (err) {
+    console.warn('[logDuplicateAttemptToFirestore] Failed to log duplicate:', err);
+  }
+}
+
+async function assertKeysAvailableInTransaction(
+  firestore: ReturnType<typeof requireDb>,
+  transaction: any,
+  candidateId: string,
+  incomingKeys: ReturnType<typeof extractCandidateKeys>
+): Promise<void> {
+  if (incomingKeys.length === 0) return;
+  const keySnaps = await Promise.all(
+    incomingKeys.map((k) => transaction.get(doc(firestore, 'candidateKeys', k.keyId)))
+  );
+
+  // Collect conflicting candidateIds so we read them before any transaction writes
+  const conflictingIndices: number[] = [];
+  keySnaps.forEach((snap, idx) => {
+    if (snap.exists()) {
+      const existingCid = String(snap.data()?.candidateId || '').trim().toUpperCase();
+      if (existingCid && existingCid !== candidateId.toUpperCase()) {
+        conflictingIndices.push(idx);
+      }
+    }
+  });
+
+  if (conflictingIndices.length === 0) return;
+
+  const ownerSnaps = await Promise.all(
+    conflictingIndices.map((idx) => {
+      const refCid = String(keySnaps[idx].data()?.candidateId || '').trim();
+      return transaction.get(doc(firestore, 'candidates', refCid));
+    })
+  );
+
+  for (let i = 0; i < conflictingIndices.length; i++) {
+    const keyIdx = conflictingIndices[i];
+    const keySnapData = keySnaps[keyIdx].data() || {};
+    const ownerSnap = ownerSnaps[i];
+    if (ownerSnap.exists() && !isSoftDeletedRecord(ownerSnap.data())) {
+      const ownerData = ownerSnap.data() || {};
+      const matchedName = String(
+        ownerData.candidateName || ownerData['Candidate Name'] || keySnapData.candidateName || keySnapData.candidateId
+      );
+      const matchedOwnerHr = getCandidateOwnerHrValue(ownerData) || String(keySnapData.ownerHr || 'Unassigned');
+      throw new DuplicateCandidateError({
+        matchedCandidateId: String(keySnapData.candidateId),
+        matchedCandidateName: matchedName,
+        matchedOwnerHr,
+        matchField: incomingKeys[keyIdx].field,
+        matchedValue: incomingKeys[keyIdx].value
+      });
+    }
+  }
+}
+
+export async function addCandidateToFirestore(
+  candidate: Partial<Candidate> & Record<string, any>,
+  user: User
+): Promise<Candidate> {
+  const firestore = requireDb();
+  const cleanMobile = normalizePhoneNumber(candidate.mobile ?? candidate['Mobile Number']);
+  if (!isValidIndianMobile(cleanMobile)) {
+    throw new Error('Mobile Number must be a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+  }
+
+  const rawAlt = String(candidate.alternateMobile ?? candidate['Alternate Mobile'] ?? '').trim();
+  const cleanAlt = rawAlt ? normalizePhoneNumber(rawAlt) : '';
+  if (rawAlt && !isValidIndianMobile(cleanAlt)) {
+    throw new Error('Alternate Mobile must be a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+  }
+
+  const cleanEmail = normalizeEmailStrict(candidate.email ?? candidate['Email ID']);
+  let candidateId = String(candidate.candidateId ?? candidate['Candidate ID'] ?? '').trim().toUpperCase();
 
   if (!candidateId) {
     const [allocatedId] = await reserveCandidateIds(1, user.email);
     candidateId = allocatedId;
-  } else {
-    const [existingDoc, existingQuery] = await Promise.all([
-      getDoc(doc(firestore, 'candidates', candidateId)),
-      getDocs(query(collection(firestore, 'candidates'), where('Candidate ID', '==', candidateId), limit(1)))
-    ]);
-    if (existingDoc.exists() || !existingQuery.empty) {
-      throw new Error(`Candidate with ID ${candidateId} already exists in Firestore. Duplicate IDs are not permitted.`);
-    }
   }
 
-  const nowStr = formatDateTimeIST(new Date());
-  const cleanedName = normalizePersonName(candidate['Candidate Name']);
-  const autoStage = resolveAutoPipelineStage({
-    assignedHR: candidate['Assigned HR'],
-    currentStage: candidate['Pipeline Stage']
+  const cleanedName = normalizePersonName(candidate.candidateName ?? candidate['Candidate Name'] ?? '');
+  const rules = await getDispositionRulesFromFirestore();
+
+  const normalizedIncoming: Partial<Candidate> = {
+    candidateId,
+    candidateName: cleanedName,
+    mobile: cleanMobile,
+    alternateMobile: cleanAlt,
+    email: cleanEmail,
+    designation: String(candidate.designation ?? candidate['Designation Applied'] ?? '').trim(),
+    currentLocation: String(candidate.currentLocation ?? candidate['Current Location'] ?? '').trim(),
+    experience: String(candidate.experience ?? candidate['Experience'] ?? '').trim(),
+    currentSalary: String(candidate.currentSalary ?? candidate['Current Salary'] ?? '').trim(),
+    expectedSalary: String(candidate.expectedSalary ?? candidate['Expected Salary'] ?? '').trim(),
+    noticePeriod: String(candidate.noticePeriod ?? candidate['Notice Period'] ?? '').trim(),
+    source: String(candidate.source ?? candidate['Source'] ?? '').trim(),
+    clientName: String(candidate.clientName ?? candidate['Client Name'] ?? '').trim(),
+    ...(candidate.clientId ? { clientId: String(candidate.clientId).trim() } : {}),
+    ...(candidate.openingId ?? candidate['Opening ID']
+      ? { openingId: String(candidate.openingId ?? candidate['Opening ID']).trim() }
+      : {}),
+    assignedHR: String(candidate.assignedHR ?? candidate['Assigned HR'] ?? '').trim(),
+    hrEmail: String(candidate.hrEmail ?? candidate['HR Email'] ?? '').trim().toLowerCase(),
+    ...(candidate.hrUid ? { hrUid: String(candidate.hrUid).trim() } : {}),
+    callingDisposition: String(candidate.callingDisposition ?? candidate['Calling Disposition'] ?? 'Not Called').trim() || 'Not Called',
+    subDisposition: String(candidate.subDisposition ?? candidate['Sub-Disposition'] ?? '').trim(),
+    ...(candidate.callStatus !== undefined || candidate['Call Status'] !== undefined
+      ? { callStatus: String(candidate.callStatus ?? candidate['Call Status'] ?? '').trim() }
+      : {}),
+    ...(candidate.connectStatus !== undefined || candidate['Connect Status'] !== undefined
+      ? { connectStatus: normalizeConnectStatus(candidate.connectStatus ?? candidate['Connect Status']) }
+      : {}),
+    ...(candidate.pipelineStage !== undefined || candidate['Pipeline Stage'] !== undefined
+      ? { pipelineStage: String(candidate.pipelineStage ?? candidate['Pipeline Stage'] ?? '').trim() }
+      : {}),
+    interviewStatus: String(candidate.interviewStatus ?? candidate['Interview Status'] ?? '').trim(),
+    interviewDate: String(candidate.interviewDate ?? candidate['Interview Date'] ?? '').trim(),
+    selectionStatus: String(candidate.selectionStatus ?? candidate['Selection Status'] ?? '').trim(),
+    joiningStatus: String(candidate.joiningStatus ?? candidate['Joining Status'] ?? '').trim(),
+    joiningDate: String(candidate.joiningDate ?? candidate['Joining Date'] ?? '').trim(),
+    remarks: String(candidate.remarks ?? candidate['Remarks'] ?? '').trim(),
+    entryDate: candidate.entryDate ?? candidate['Entry Date'],
+    recordStatus: String(candidate.recordStatus ?? candidate['Record Status'] ?? 'Active').trim() || 'Active',
+    industry: String(candidate.industry ?? candidate['Industry'] ?? '').trim(),
+    ...(candidate.isTest !== undefined ? { isTest: Boolean(candidate.isTest) } : {})
+  };
+
+  const { resolvedPatch, derivedChanges } = applyCandidateSaveRules({
+    existing: null,
+    incomingPatch: normalizedIncoming,
+    rules
   });
-  const effectiveStage = autoStage || candidate['Pipeline Stage'] || 'Unassigned';
-  const candidateWithStage = { ...candidate, 'Pipeline Stage': effectiveStage };
-  const effectiveConnect = shouldAutoConnectCandidate(candidateWithStage)
-    ? 'Connect'
-    : normalizeConnectStatus(candidate['Connect Status']);
 
-  const newCandidate: Candidate = {
-    ...candidateWithStage,
-    'Candidate ID': candidateId,
-    'Candidate Name': cleanedName || candidate['Candidate Name'] || '',
-    'Connect Status': effectiveConnect,
-    'Entry Date': candidate['Entry Date'] || nowStr,
-    'Record Status': candidate['Record Status'] || 'Active',
-    'Created By': user.email,
-    'Last Updated': nowStr,
-    'Last Updated By': user.email,
-    'Record Version': 1,
-    ...buildCandidateTimestampFields(candidateWithStage as Record<string, any>, true)
-  } as Candidate;
+  const mergedCandidateModel: Partial<Candidate> = {
+    ...normalizedIncoming,
+    ...resolvedPatch,
+    candidateId,
+    connectStatus: normalizeConnectStatus(resolvedPatch.connectStatus ?? normalizedIncoming.connectStatus ?? 'Pending'),
+    pipelineStage: resolvedPatch.pipelineStage || normalizedIncoming.pipelineStage || 'Unassigned',
+    recordStatus: normalizedIncoming.recordStatus || 'Active',
+    createdBy: user.email,
+    updatedBy: user.email
+  };
 
-  // Atomic non-overwriting write to prevent race-condition duplicates
-  const cleanCandidate: Record<string, any> = {};
-  Object.entries(newCandidate).forEach(([k, v]) => {
-    if (v !== undefined) cleanCandidate[k] = v;
+  const firestorePayload = candidateToFirestore(mergedCandidateModel, {
+    isCreate: true,
+    userEmail: user.email
   });
 
   const candRef = doc(firestore, 'candidates', candidateId);
-  await runTransaction(firestore, async (transaction) => {
-    const snap = await transaction.get(candRef);
-    if (snap.exists()) {
-      throw new Error(`Candidate with ID ${candidateId} already exists in Firestore. Duplicate IDs are not permitted.`);
+  const incomingKeys = extractCandidateKeys(mergedCandidateModel);
+  const keyDocs = buildCandidateKeyDocs(mergedCandidateModel);
+
+  try {
+    await runTransaction(firestore, async (transaction) => {
+      const snap = await transaction.get(candRef);
+      if (snap.exists() && !isSoftDeletedRecord(snap.data())) {
+        throw new Error(`Candidate with ID ${candidateId} already exists in Firestore. Duplicate IDs are not permitted.`);
+      }
+
+      await assertKeysAvailableInTransaction(firestore, transaction, candidateId, incomingKeys);
+
+      transaction.set(candRef, firestorePayload);
+      for (const kDoc of keyDocs) {
+        transaction.set(doc(firestore, 'candidateKeys', kDoc.keyId), {
+          ...kDoc,
+          updatedAt: serverTimestamp()
+        });
+      }
+    });
+  } catch (err: any) {
+    if (err instanceof DuplicateCandidateError) {
+      await logDuplicateAttemptToFirestore({
+        incomingCandidateId: candidateId,
+        incomingName: cleanedName,
+        matchedCandidateId: err.matchedCandidateId,
+        matchedCandidateName: err.matchedCandidateName,
+        matchedOwnerHr: err.matchedOwnerHr,
+        matchType: err.matchField,
+        matchedValue: err.matchedValue,
+        detectedBy: user.email,
+        actionSource: 'ADD_CANDIDATE',
+        notes: err.message
+      });
     }
-    transaction.set(candRef, cleanCandidate);
-  });
+    throw err;
+  }
 
-  // Audit Log
   await logAuditEntry({
-    Timestamp: nowStr,
-    'Candidate ID': candidateId,
-    'Candidate Name': newCandidate['Candidate Name'] || '',
-    'Previous Value': 'None',
-    'New Value': 'Record Created in Firestore',
-    Action: 'RECORD_CREATED',
-    'Updated By': user.email,
-    'HR Name': user.name,
-    'Source Spreadsheet': 'CANDIDATES',
-    'Action Type': 'DATA'
+    candidateId,
+    candidateName: cleanedName,
+    previousValue: 'None',
+    newValue: 'Record Created in Firestore',
+    action: 'RECORD_CREATED',
+    updatedBy: user.email,
+    hrName: user.name,
+    entity: 'candidates',
+    actionType: 'DATA'
   });
 
-  return normalizeCandidateRecord(newCandidate);
+  for (const dc of derivedChanges) {
+    await logAuditEntry({
+      candidateId,
+      candidateName: cleanedName,
+      previousValue: dc.previousValue,
+      newValue: dc.auditMessage,
+      action: 'RULE_DERIVED',
+      updatedBy: user.email,
+      hrName: user.name,
+      entity: 'candidates',
+      actionType: 'RULE'
+    });
+  }
+
+  return candidateFromFirestore(candidateId, {
+    ...firestorePayload,
+    entryDate: mergedCandidateModel.entryDate || formatDateIST(new Date()),
+    updatedAt: formatDateTimeIST(new Date())
+  });
 }
 
 export async function updateCandidateInFirestore(
   candidateId: string,
-  updates: Partial<Candidate>,
+  updates: Partial<Candidate> & Record<string, any>,
   user: User
 ): Promise<Candidate> {
   const firestore = requireDb();
   const docRef = doc(firestore, 'candidates', candidateId);
-  const existingSnap = await getDoc(docRef);
 
-  if (!existingSnap.exists()) {
-    throw new Error(`Candidate with ID ${candidateId} not found in Firestore.`);
+  const normalizedUpdates: Partial<Candidate> = {};
+  const setIfDefined = <K extends keyof Candidate>(camelKey: K, legacyKey?: string) => {
+    if (updates[camelKey] !== undefined) {
+      normalizedUpdates[camelKey] = updates[camelKey];
+    } else if (legacyKey && updates[legacyKey] !== undefined) {
+      normalizedUpdates[camelKey] = updates[legacyKey];
+    }
+  };
+
+  setIfDefined('candidateName', 'Candidate Name');
+  setIfDefined('mobile', 'Mobile Number');
+  setIfDefined('alternateMobile', 'Alternate Mobile');
+  setIfDefined('email', 'Email ID');
+  setIfDefined('designation', 'Designation Applied');
+  setIfDefined('currentLocation', 'Current Location');
+  setIfDefined('experience', 'Experience');
+  setIfDefined('currentSalary', 'Current Salary');
+  setIfDefined('expectedSalary', 'Expected Salary');
+  setIfDefined('noticePeriod', 'Notice Period');
+  setIfDefined('source', 'Source');
+  setIfDefined('clientName', 'Client Name');
+  setIfDefined('clientId');
+  setIfDefined('openingId', 'Opening ID');
+  setIfDefined('assignedHR', 'Assigned HR');
+  setIfDefined('hrEmail', 'HR Email');
+  setIfDefined('hrUid');
+  setIfDefined('connectStatus', 'Connect Status');
+  setIfDefined('callingDisposition', 'Calling Disposition');
+  setIfDefined('subDisposition', 'Sub-Disposition');
+  setIfDefined('callStatus', 'Call Status');
+  setIfDefined('interviewStatus', 'Interview Status');
+  setIfDefined('interviewDate', 'Interview Date');
+  setIfDefined('selectionStatus', 'Selection Status');
+  setIfDefined('joiningStatus', 'Joining Status');
+  setIfDefined('joiningDate', 'Joining Date');
+  setIfDefined('remarks', 'Remarks');
+  setIfDefined('pipelineStage', 'Pipeline Stage');
+  setIfDefined('recordStatus', 'Record Status');
+  setIfDefined('industry', 'Industry');
+  setIfDefined('entryDate', 'Entry Date');
+
+  if (normalizedUpdates.connectStatus !== undefined) {
+    normalizedUpdates.connectStatus = normalizeConnectStatus(normalizedUpdates.connectStatus);
+  }
+  if (normalizedUpdates.candidateName !== undefined) {
+    normalizedUpdates.candidateName = normalizePersonName(normalizedUpdates.candidateName);
+  }
+  if (normalizedUpdates.mobile !== undefined) {
+    const cleanP = normalizePhoneNumber(normalizedUpdates.mobile);
+    if (!isValidIndianMobile(cleanP)) {
+      throw new Error('Mobile Number must be a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+    }
+    normalizedUpdates.mobile = cleanP;
+  }
+  if (normalizedUpdates.alternateMobile !== undefined) {
+    const rawAlt = String(normalizedUpdates.alternateMobile || '').trim();
+    const cleanAlt = rawAlt ? normalizePhoneNumber(rawAlt) : '';
+    if (rawAlt && !isValidIndianMobile(cleanAlt)) {
+      throw new Error('Alternate Mobile must be a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+    }
+    normalizedUpdates.alternateMobile = cleanAlt;
+  }
+  if (normalizedUpdates.email !== undefined) {
+    normalizedUpdates.email = normalizeEmailStrict(normalizedUpdates.email);
+  }
+  if (normalizedUpdates.hrEmail !== undefined) {
+    normalizedUpdates.hrEmail = String(normalizedUpdates.hrEmail || '').trim().toLowerCase();
   }
 
-  const existing = existingSnap.data() as Candidate;
+  const rules = await getDispositionRulesFromFirestore();
+  let txResult: {
+    noChange: boolean;
+    existing: Candidate;
+    merged: Candidate;
+    derivedChanges: ReturnType<typeof applyCandidateSaveRules>['derivedChanges'];
+  } | null = null;
 
-  const normalizedUpdates: Partial<Candidate> = { ...updates };
-  if (normalizedUpdates['Connect Status'] !== undefined) {
-    normalizedUpdates['Connect Status'] = normalizeConnectStatus(normalizedUpdates['Connect Status']);
-  }
-  if (normalizedUpdates['Candidate Name'] !== undefined) {
-    normalizedUpdates['Candidate Name'] = normalizePersonName(normalizedUpdates['Candidate Name']);
-  }
+  try {
+    txResult = await runTransaction(firestore, async (transaction) => {
+      const existingSnap = await transaction.get(docRef);
+      if (!existingSnap.exists()) {
+        throw new Error(`Candidate with ID ${candidateId} not found in Firestore.`);
+      }
+      const rawExisting = existingSnap.data();
+      const existing = candidateFromFirestore(candidateId, rawExisting);
 
-  // Auto-stage on HR assignment/unassignment unless caller explicitly chose a progressed non-default stage
-  if (normalizedUpdates['Assigned HR'] !== undefined && normalizedUpdates['Pipeline Stage'] === undefined) {
-    const autoStage = resolveAutoPipelineStage({
-      assignedHR: normalizedUpdates['Assigned HR'],
-      currentStage: existing['Pipeline Stage'],
-      previousHR: existing['Assigned HR']
+      const { resolvedPatch, derivedChanges } = applyCandidateSaveRules({
+        existing,
+        incomingPatch: normalizedUpdates,
+        rules
+      });
+
+      let hasRealChange = false;
+      for (const [k, v] of Object.entries(resolvedPatch)) {
+        if (k.startsWith('_') || k === 'updatedAt' || k === 'updatedBy') continue;
+        if (String(v ?? '') !== String((existing as any)[k] ?? '')) {
+          hasRealChange = true;
+          break;
+        }
+      }
+
+      if (!hasRealChange) {
+        return { noChange: true, existing, merged: existing, derivedChanges: [] };
+      }
+
+      const candidateAfterPatch: Candidate = {
+        ...existing,
+        ...resolvedPatch,
+        candidateId
+      };
+
+      const oldKeys = extractCandidateKeys(rawExisting);
+      const newKeys = extractCandidateKeys(candidateAfterPatch);
+      const newKeyIdSet = new Set(newKeys.map((k) => k.keyId));
+      const keysToRemove = oldKeys.filter((k) => !newKeyIdSet.has(k.keyId));
+
+      await assertKeysAvailableInTransaction(firestore, transaction, candidateId, newKeys);
+
+      const oldKeySnaps = await Promise.all(
+        keysToRemove.map((k) => transaction.get(doc(firestore, 'candidateKeys', k.keyId)))
+      );
+
+      const patchToWrite = candidateToFirestore(
+        { ...resolvedPatch, candidateId },
+        { isCreate: false, userEmail: user.email }
+      );
+
+      for (let i = 0; i < keysToRemove.length; i++) {
+        const snap = oldKeySnaps[i];
+        if (snap.exists() && String(snap.data()?.candidateId || '').toUpperCase() === candidateId.toUpperCase()) {
+          transaction.delete(doc(firestore, 'candidateKeys', keysToRemove[i].keyId));
+        }
+      }
+
+      const newKeyDocs = buildCandidateKeyDocs(candidateAfterPatch);
+      for (const kDoc of newKeyDocs) {
+        transaction.set(doc(firestore, 'candidateKeys', kDoc.keyId), {
+          ...kDoc,
+          updatedAt: serverTimestamp()
+        });
+      }
+
+      transaction.update(docRef, patchToWrite);
+
+      const merged: Candidate = {
+        ...candidateAfterPatch,
+        updatedAt: formatDateTimeIST(new Date()),
+        updatedBy: user.email
+      };
+
+      return { noChange: false, existing, merged, derivedChanges };
     });
-    if (autoStage) {
-      normalizedUpdates['Pipeline Stage'] = autoStage;
+  } catch (err: any) {
+    if (err instanceof DuplicateCandidateError) {
+      await logDuplicateAttemptToFirestore({
+        incomingCandidateId: candidateId,
+        incomingName: String(normalizedUpdates.candidateName || ''),
+        matchedCandidateId: err.matchedCandidateId,
+        matchedCandidateName: err.matchedCandidateName,
+        matchedOwnerHr: err.matchedOwnerHr,
+        matchType: err.matchField,
+        matchedValue: err.matchedValue,
+        detectedBy: user.email,
+        actionSource: 'EDIT_CANDIDATE',
+        notes: err.message
+      });
     }
+    throw err;
   }
 
-  // Auto-set Connect Status = 'Connect' whenever disposition or pipeline stage progressed
-  const candidateAfterPatch = { ...existing, ...normalizedUpdates };
-  if (shouldAutoConnectCandidate(candidateAfterPatch) && normalizeConnectStatus(candidateAfterPatch['Connect Status']) !== 'Connect') {
-    normalizedUpdates['Connect Status'] = 'Connect';
+  if (txResult.noChange) {
+    return txResult.existing;
   }
 
-  // Check if any field actually changed before bumping version or updating timestamp
-  let hasRealChange = false;
-  for (const key of Object.keys(normalizedUpdates)) {
-    if (key.startsWith('_') || key === 'Last Updated' || key === 'Last Updated By' || key === 'Record Version') continue;
-    if (String(normalizedUpdates[key] ?? '') !== String((existing as any)[key] ?? '')) {
-      hasRealChange = true;
-      break;
-    }
-  }
+  const { existing, merged, derivedChanges } = txResult;
 
-  if (!hasRealChange) {
-    return normalizeCandidateRecord(existing);
-  }
-
-  const nowStr = formatDateTimeIST(new Date());
-  const nextVersion = (Number(existing['Record Version']) || 1) + 1;
-
-  // Build partial Firestore patch with ONLY changed fields + metadata (never write undefined values)
-  const rawPatch: Record<string, any> = {};
-  Object.entries(normalizedUpdates).forEach(([k, v]) => {
-    if (v !== undefined && !k.startsWith('_')) {
-      rawPatch[k] = v;
-    }
-  });
-
-  const patchToWrite: Record<string, any> = {
-    ...rawPatch,
-    'Candidate ID': candidateId,
-    'Last Updated': nowStr,
-    'Last Updated By': user.email,
-    'Record Version': nextVersion,
-    ...buildCandidateTimestampFields(normalizedUpdates as Record<string, any>, false)
-  };
-
-  Object.keys(patchToWrite).forEach((k) => {
-    if (patchToWrite[k] === undefined) {
-      delete patchToWrite[k];
-    }
-  });
-
-  await updateDoc(docRef, patchToWrite);
-
-  const merged: Candidate = {
-    ...existing,
-    ...rawPatch,
-    'Candidate ID': candidateId,
-    'Last Updated': nowStr,
-    'Last Updated By': user.email,
-    'Record Version': nextVersion
-  };
-
-  // Audit Log
   await logAuditEntry({
-    Timestamp: nowStr,
-    'Candidate ID': candidateId,
-    'Candidate Name': merged['Candidate Name'] || '',
-    'Previous Value': existing['Pipeline Stage'] || existing['Calling Disposition'] || 'Active',
-    'New Value': normalizedUpdates['Pipeline Stage'] || normalizedUpdates['Calling Disposition'] || normalizedUpdates['Record Status'] || 'Updated',
-    Action: 'FIELD_UPDATED',
-    'Updated By': user.email,
-    'HR Name': user.name,
-    'Source Spreadsheet': 'CANDIDATES',
-    'Action Type': 'DATA'
+    candidateId,
+    candidateName: merged.candidateName || '',
+    previousValue: existing.pipelineStage || existing.callingDisposition || 'Active',
+    newValue: merged.pipelineStage || merged.callingDisposition || merged.recordStatus || 'Updated',
+    action: 'FIELD_UPDATED',
+    updatedBy: user.email,
+    hrName: user.name,
+    entity: 'candidates',
+    actionType: 'DATA'
   });
 
-  // Auto-sync Joinings & Billing record when candidate marks Joined (carrying linked Opening ID & Client)
+  for (const dc of derivedChanges) {
+    await logAuditEntry({
+      candidateId,
+      candidateName: merged.candidateName || '',
+      previousValue: dc.previousValue,
+      newValue: dc.auditMessage,
+      action: 'RULE_DERIVED',
+      updatedBy: user.email,
+      hrName: user.name,
+      entity: 'candidates',
+      actionType: 'RULE'
+    });
+  }
+
   const becameJoined =
-    merged['Joining Status'] === 'Joined' ||
-    String(merged['Pipeline Stage'] || '').trim().toLowerCase() === 'joined';
+    merged.joiningStatus === 'Joined' ||
+    String(merged.pipelineStage || '').trim().toLowerCase() === 'joined';
   if (becameJoined) {
     try {
       const joiningRef = doc(firestore, 'joinings', candidateId);
       const joinSnap = await getDoc(joiningRef);
-      const linkedOpeningId = merged['Opening ID'] || merged.openingId || '';
+      const linkedOpeningId = merged.openingId || '';
       if (!joinSnap.exists()) {
         await setDoc(
           joiningRef,
           {
             candidateId,
-            candidateName: merged['Candidate Name'] || '',
-            clientName: merged['Client Name'] || '',
+            candidateName: merged.candidateName || '',
+            clientName: merged.clientName || '',
             ...(merged.clientId ? { clientId: merged.clientId } : {}),
             ...(linkedOpeningId ? { openingId: linkedOpeningId } : {}),
-            designation: merged['Designation Applied'] || '',
-            assignedHR: merged['Assigned HR'] || '',
-            joiningDate: merged['Joining Date'] || formatDateIST(new Date()),
+            designation: merged.designation || '',
+            assignedHR: merged.assignedHR || '',
+            joiningDate: merged.joiningDate || formatDateIST(new Date()),
             invoiceStatus: 'Not Raised',
             employmentStatus: 'Active',
             updatedAt: serverTimestamp(),
@@ -765,11 +1094,11 @@ export async function updateCandidateInFirestore(
     }
   }
 
-  return normalizeCandidateRecord(merged);
+  return merged;
 }
 
 /**
- * Soft-deletes a candidate (Record Status = "Deleted") without physically deleting the Firestore document.
+ * Soft-deletes a candidate (recordStatus = "Deleted") and atomically releases its unique keys.
  */
 export async function softDeleteCandidateInFirestore(
   candidateId: string,
@@ -778,47 +1107,70 @@ export async function softDeleteCandidateInFirestore(
 ): Promise<Candidate> {
   const firestore = requireDb();
   const docRef = doc(firestore, 'candidates', candidateId);
-  const existingSnap = await getDoc(docRef);
-  if (!existingSnap.exists()) {
-    throw new Error(`Candidate with ID ${candidateId} not found in Firestore.`);
-  }
-  const existing = existingSnap.data() as Candidate;
-  const nowStr = formatDateTimeIST(new Date());
 
-  const merged: Record<string, any> = {
-    ...existing,
-    'Candidate ID': candidateId,
-    'Record Status': 'Deleted',
-    deletedAt: serverTimestamp(),
-    deletedBy: user.email,
-    deletedReason: reason,
-    updatedAt: serverTimestamp(),
-    'Last Updated': nowStr,
-    'Last Updated By': user.email,
-    'Record Version': (Number(existing['Record Version']) || 1) + 1
-  };
+  const result = await runTransaction(firestore, async (transaction) => {
+    const existingSnap = await transaction.get(docRef);
+    if (!existingSnap.exists()) {
+      throw new Error(`Candidate with ID ${candidateId} not found in Firestore.`);
+    }
+    const rawExisting = existingSnap.data();
+    const existing = candidateFromFirestore(candidateId, rawExisting);
+    const keysToRelease = extractCandidateKeys(rawExisting);
+    const keySnaps = await Promise.all(
+      keysToRelease.map((k) => transaction.get(doc(firestore, 'candidateKeys', k.keyId)))
+    );
 
-  await setDoc(docRef, merged, { merge: true });
+    const softDeletePatch = {
+      candidateId,
+      recordStatus: 'Deleted',
+      deletedAt: serverTimestamp(),
+      deletedBy: user.email,
+      deletedReason: reason,
+      updatedAt: serverTimestamp(),
+      updatedBy: user.email
+    };
 
-  await logAuditEntry({
-    Timestamp: nowStr,
-    'Candidate ID': candidateId,
-    'Candidate Name': existing['Candidate Name'] || '',
-    'Previous Value': existing['Record Status'] || 'Active',
-    'New Value': `Deleted (${reason})`,
-    Action: 'SOFT_DELETE',
-    'Updated By': user.email,
-    'HR Name': user.name || user.email,
-    'Source Spreadsheet': 'CANDIDATES',
-    'Action Type': 'DATA'
+    for (let i = 0; i < keysToRelease.length; i++) {
+      if (
+        keySnaps[i].exists() &&
+        String(keySnaps[i].data()?.candidateId || '').toUpperCase() === candidateId.toUpperCase()
+      ) {
+        transaction.delete(doc(firestore, 'candidateKeys', keysToRelease[i].keyId));
+      }
+    }
+
+    transaction.update(docRef, softDeletePatch);
+    return {
+      existing,
+      merged: {
+        ...existing,
+        recordStatus: 'Deleted',
+        deletedBy: user.email,
+        deletedReason: reason,
+        updatedAt: formatDateTimeIST(new Date()),
+        updatedBy: user.email
+      } as Candidate
+    };
   });
 
-  return merged as Candidate;
+  await logAuditEntry({
+    candidateId,
+    candidateName: result.existing.candidateName || '',
+    previousValue: result.existing.recordStatus || 'Active',
+    newValue: `Deleted (${reason})`,
+    action: 'SOFT_DELETE',
+    updatedBy: user.email,
+    hrName: user.name || user.email,
+    entity: 'candidates',
+    actionType: 'DATA'
+  });
+
+  return result.merged;
 }
 
 export async function bulkImportCandidatesToFirestore(
   toCreate: Candidate[],
-  toUpdate: { candidateId: string; patch: Partial<Candidate> }[],
+  toUpdate: { candidateId: string; patch: Partial<Candidate>; rowNumber?: number; raw?: Record<string, any> }[],
   user: User,
   onProgress?: (progress: { current: number; total: number; percent: number }) => void,
   options?: { duplicateLogs?: Partial<DuplicateLogEntry>[] }
@@ -826,29 +1178,33 @@ export async function bulkImportCandidatesToFirestore(
   createdCount: number;
   updatedCount: number;
   failedCount: number;
+  runtimeRejectedRows: CsvRejectedRow[];
   failedErrors: { id?: string; error: string }[];
   failedCreate: Candidate[];
   failedUpdate: { candidateId: string; patch: Partial<Candidate> }[];
 }> {
   const firestore = requireDb();
-  const nowStr = formatDateTimeIST(new Date());
+  const rules = await getDispositionRulesFromFirestore();
 
-  type BatchOp =
-    | { type: 'create'; id: string; candidateName: string; data: Candidate }
-    | { type: 'update'; id: string; candidateName: string; patch: Partial<Candidate> };
+  type TxOp =
+    | { type: 'create'; id: string; candidateName: string; rowNumber: number; data: Candidate }
+    | { type: 'update'; id: string; candidateName: string; rowNumber: number; patch: Partial<Candidate>; raw?: Record<string, any> };
 
-  const allOps: BatchOp[] = [
-    ...toCreate.map((c) => ({
+  const allOps: TxOp[] = [
+    ...toCreate.map((c, idx) => ({
       type: 'create' as const,
-      id: c['Candidate ID'],
-      candidateName: normalizePersonName(c['Candidate Name']),
+      id: String(c.candidateId || (c as any)['Candidate ID'] || '').trim().toUpperCase(),
+      candidateName: normalizePersonName(c.candidateName || (c as any)['Candidate Name'] || ''),
+      rowNumber: Number((c as any)._sourceRowNumber) || idx + 1,
       data: c
     })),
-    ...toUpdate.map((u) => ({
+    ...toUpdate.map((u, idx) => ({
       type: 'update' as const,
-      id: u.candidateId,
-      candidateName: normalizePersonName(u.patch['Candidate Name']),
-      patch: u.patch
+      id: String(u.candidateId || '').trim().toUpperCase(),
+      candidateName: normalizePersonName(u.patch.candidateName || (u.patch as any)['Candidate Name'] || ''),
+      rowNumber: u.rowNumber || toCreate.length + idx + 1,
+      patch: u.patch,
+      raw: u.raw
     }))
   ];
 
@@ -860,146 +1216,231 @@ export async function bulkImportCandidatesToFirestore(
   const failedErrors: { id?: string; error: string }[] = [];
   const failedCreate: Candidate[] = [];
   const failedUpdate: { candidateId: string; patch: Partial<Candidate> }[] = [];
-  const succeededOps: BatchOp[] = [];
+  const succeededOps: (TxOp & { derivedChanges?: ReturnType<typeof applyCandidateSaveRules>['derivedChanges'] })[] = [];
+  const runtimeRejectedRows: CsvRejectedRow[] = [];
+  const runtimeDuplicateLogs: Partial<DuplicateLogEntry>[] = [];
 
-  const CHUNK_SIZE = 450; // Safe margin under Firestore's 500 ops/batch limit
-  const chunks = chunkArray(allOps, CHUNK_SIZE);
+  const CONCURRENCY = 10;
+  const opWaves = chunkArray(allOps, CONCURRENCY);
 
-  for (let chunkIdx = 0; chunkIdx < chunks.length; chunkIdx++) {
-    const chunk = chunks[chunkIdx];
-    let attempts = 0;
-    const maxAttempts = 3;
-    let success = false;
+  for (const wave of opWaves) {
+    await Promise.all(
+      wave.map(async (op) => {
+        let attempts = 0;
+        const maxAttempts = 3;
+        let done = false;
 
-    while (attempts < maxAttempts && !success) {
-      attempts++;
-      try {
-        const batch = writeBatch(firestore);
-        for (const op of chunk) {
-          if (op.type === 'create') {
-            const cleanedName = op.candidateName || op.data['Candidate Name'] || '';
-            const nextStage = resolveAutoPipelineStage({
-              assignedHR: op.data['Assigned HR'],
-              currentStage: op.data['Pipeline Stage']
-            });
-            const rawConn = normalizeConnectStatus(op.data['Connect Status']);
-            const nextConn = shouldAutoConnectCandidate({
-              ...op.data,
-              'Pipeline Stage': nextStage,
-              'Connect Status': rawConn
-            })
-              ? 'Connect'
-              : rawConn;
-            const cand: Record<string, any> = {
-              ...op.data,
-              'Candidate Name': cleanedName,
-              'Pipeline Stage': nextStage,
-              'Connect Status': nextConn,
-              'Entry Date': op.data['Entry Date'] || nowStr,
-              'Record Status': op.data['Record Status'] || 'Active',
-              'Created By': user.email,
-              'Last Updated': nowStr,
-              'Last Updated By': user.email,
-              'Record Version': 1,
-              ...buildCandidateTimestampFields(op.data, true)
-            };
-            batch.set(doc(firestore, 'candidates', op.id), cand);
-          } else {
-            const docRef = doc(firestore, 'candidates', op.id);
-            const patchWithMeta: Record<string, any> = {
-              ...op.patch,
-              'Last Updated': nowStr,
-              'Last Updated By': user.email,
-              ...buildCandidateTimestampFields(op.patch, false)
-            };
-            if (op.patch['Candidate Name']) {
-              patchWithMeta['Candidate Name'] = normalizePersonName(op.patch['Candidate Name']);
-            }
-            if (op.patch['Assigned HR'] !== undefined) {
-              patchWithMeta['Pipeline Stage'] = resolveAutoPipelineStage({
-                assignedHR: op.patch['Assigned HR'],
-                currentStage: op.patch['Pipeline Stage']
+        while (attempts < maxAttempts && !done) {
+          attempts++;
+          try {
+            if (op.type === 'create') {
+              const incomingModel = candidateFromFirestore(op.id, { ...op.data, candidateId: op.id });
+              incomingModel.candidateName = op.candidateName || incomingModel.candidateName;
+              const { resolvedPatch, derivedChanges } = applyCandidateSaveRules({
+                existing: null,
+                incomingPatch: incomingModel,
+                rules
               });
-            }
-            const effectiveConn =
-              op.patch['Connect Status'] !== undefined
-                ? normalizeConnectStatus(op.patch['Connect Status'])
-                : undefined;
-            if (
-              shouldAutoConnectCandidate({
-                'Connect Status': effectiveConn,
-                'Sub-Disposition': op.patch['Sub-Disposition'],
-                'Pipeline Stage': patchWithMeta['Pipeline Stage'] ?? op.patch['Pipeline Stage']
-              })
-            ) {
-              patchWithMeta['Connect Status'] = 'Connect';
-            } else if (effectiveConn !== undefined) {
-              patchWithMeta['Connect Status'] = effectiveConn;
-            }
-            if (op.patch['Record Version'] !== undefined) {
-              patchWithMeta['Record Version'] = op.patch['Record Version'];
-            }
-            batch.set(docRef, patchWithMeta, { merge: true });
-          }
-        }
-        await batch.commit();
-        success = true;
 
-        for (const op of chunk) {
-          if (op.type === 'create') createdCount++;
-          else updatedCount++;
-          succeededOps.push(op);
-        }
-      } catch (err: any) {
-        console.warn(
-          `[bulkImportCandidates] Batch ${chunkIdx + 1}/${chunks.length} attempt ${attempts} failed:`,
-          err.message
-        );
-        if (attempts < maxAttempts) {
-          await new Promise((res) => setTimeout(res, 200 * Math.pow(2, attempts)));
-        } else {
-          failedCount += chunk.length;
-          failedErrors.push({
-            id: `Batch ${chunkIdx + 1} (${chunk.length} rows)`,
-            error: err?.message || 'Batch commit failed after 3 attempts'
-          });
-          for (const op of chunk) {
-            if (op.type === 'create') failedCreate.push(op.data);
-            else failedUpdate.push({ candidateId: op.id, patch: op.patch });
+              const finalModel: Partial<Candidate> = {
+                ...incomingModel,
+                ...resolvedPatch,
+                candidateId: op.id,
+                recordStatus: incomingModel.recordStatus || 'Active',
+                createdBy: user.email,
+                updatedBy: user.email
+              };
+              const firestoreDoc = candidateToFirestore(finalModel, { isCreate: true, userEmail: user.email });
+              const incomingKeys = extractCandidateKeys(finalModel);
+              const keyDocs = buildCandidateKeyDocs(finalModel);
+              const candRef = doc(firestore, 'candidates', op.id);
+
+              await runTransaction(firestore, async (transaction) => {
+                const candSnap = await transaction.get(candRef);
+                if (candSnap.exists() && !isSoftDeletedRecord(candSnap.data())) {
+                  const existingData = candSnap.data() || {};
+                  throw new DuplicateCandidateError({
+                    matchedCandidateId: op.id,
+                    matchedCandidateName: String(existingData.candidateName || existingData['Candidate Name'] || op.id),
+                    matchedOwnerHr: getCandidateOwnerHrValue(existingData),
+                    matchField: 'Candidate ID',
+                    matchedValue: op.id
+                  });
+                }
+
+                await assertKeysAvailableInTransaction(firestore, transaction, op.id, incomingKeys);
+
+                transaction.set(candRef, firestoreDoc);
+                for (const kDoc of keyDocs) {
+                  transaction.set(doc(firestore, 'candidateKeys', kDoc.keyId), {
+                    ...kDoc,
+                    updatedAt: serverTimestamp()
+                  });
+                }
+              });
+
+              createdCount++;
+              succeededOps.push({ ...op, derivedChanges });
+              done = true;
+            } else {
+              const docRef = doc(firestore, 'candidates', op.id);
+              let opDerivedChanges: ReturnType<typeof applyCandidateSaveRules>['derivedChanges'] = [];
+              await runTransaction(firestore, async (transaction) => {
+                const existingSnap = await transaction.get(docRef);
+                if (!existingSnap.exists()) {
+                  throw new Error(`Candidate ${op.id} not found for Upsert.`);
+                }
+                const rawExisting = existingSnap.data();
+                const existing = candidateFromFirestore(op.id, rawExisting);
+
+                const cleanPatch: Partial<Candidate> = { ...op.patch };
+                if (cleanPatch.candidateName) {
+                  cleanPatch.candidateName = normalizePersonName(cleanPatch.candidateName);
+                }
+
+                const { resolvedPatch, derivedChanges } = applyCandidateSaveRules({
+                  existing,
+                  incomingPatch: cleanPatch,
+                  rules
+                });
+                opDerivedChanges = derivedChanges;
+
+                const mergedAfter: Candidate = { ...existing, ...resolvedPatch, candidateId: op.id };
+                const oldKeys = extractCandidateKeys(rawExisting);
+                const newKeys = extractCandidateKeys(mergedAfter);
+                const newKeyIds = new Set(newKeys.map((k) => k.keyId));
+                const keysToRemove = oldKeys.filter((k) => !newKeyIds.has(k.keyId));
+
+                await assertKeysAvailableInTransaction(firestore, transaction, op.id, newKeys);
+                const oldKeySnaps = await Promise.all(
+                  keysToRemove.map((k) => transaction.get(doc(firestore, 'candidateKeys', k.keyId)))
+                );
+
+                const firestorePatch = candidateToFirestore(
+                  { ...resolvedPatch, candidateId: op.id },
+                  { isCreate: false, userEmail: user.email }
+                );
+
+                for (let i = 0; i < keysToRemove.length; i++) {
+                  if (
+                    oldKeySnaps[i].exists() &&
+                    String(oldKeySnaps[i].data()?.candidateId || '').toUpperCase() === op.id.toUpperCase()
+                  ) {
+                    transaction.delete(doc(firestore, 'candidateKeys', keysToRemove[i].keyId));
+                  }
+                }
+                for (const kDoc of buildCandidateKeyDocs(mergedAfter)) {
+                  transaction.set(doc(firestore, 'candidateKeys', kDoc.keyId), {
+                    ...kDoc,
+                    updatedAt: serverTimestamp()
+                  });
+                }
+                transaction.update(docRef, firestorePatch);
+              });
+
+              updatedCount++;
+              succeededOps.push({ ...op, derivedChanges: opDerivedChanges });
+              done = true;
+            }
+          } catch (err: any) {
+            if (err instanceof DuplicateCandidateError) {
+              const reason = formatCsvDuplicateReason({
+                candidateId: err.matchedCandidateId,
+                candidateName: err.matchedCandidateName,
+                ownerHr: err.matchedOwnerHr
+              });
+              runtimeRejectedRows.push({
+                rowIndex: op.rowNumber - 1,
+                rowNumber: op.rowNumber,
+                candidateName: op.candidateName || op.id,
+                matchedField: err.matchField,
+                matchedValue: err.matchedValue,
+                reason,
+                existingCandidateId: err.matchedCandidateId,
+                existingCandidateName: err.matchedCandidateName,
+                existingOwnerHr: err.matchedOwnerHr,
+                raw: op.type === 'create' ? op.data : op.raw || {}
+              });
+              runtimeDuplicateLogs.push({
+                incomingCandidateId: op.id || `CSV_ROW_${op.rowNumber}`,
+                candidateName: op.candidateName || '',
+                matchedCandidateId: err.matchedCandidateId,
+                matchedCandidateName: err.matchedCandidateName,
+                matchType: err.matchField,
+                matchedValue: err.matchedValue,
+                detectedBy: user.email,
+                decision: 'REJECTED',
+                actionSource: 'CSV_IMPORT',
+                reviewedBy: user.email,
+                notes: reason
+              });
+              done = true;
+            } else if (attempts < maxAttempts) {
+              await new Promise((res) => setTimeout(res, 150 * Math.pow(2, attempts)));
+            } else {
+              failedCount++;
+              failedErrors.push({
+                id: op.id || `Row ${op.rowNumber}`,
+                error: err?.message || 'Transaction failed after 3 attempts'
+              });
+              if (op.type === 'create') failedCreate.push(op.data);
+              else failedUpdate.push({ candidateId: op.id, patch: op.patch });
+              done = true;
+            }
           }
         }
+
+        processedOps++;
+        if (onProgress) {
+          onProgress({
+            current: Math.min(processedOps, totalOps),
+            total: totalOps,
+            percent: totalOps > 0 ? Math.round((Math.min(processedOps, totalOps) / totalOps) * 100) : 100
+          });
+        }
+      })
+    );
+  }
+
+  const CHUNK_SIZE = 450;
+
+  try {
+    const auditPayloads: Record<string, any>[] = [];
+    for (const op of succeededOps) {
+      auditPayloads.push(
+        auditToFirestore({
+          candidateId: op.id,
+          candidateName: op.candidateName || op.id,
+          previousValue: op.type === 'create' ? 'None' : 'Existing Candidate Record',
+          newValue: op.type === 'create' ? 'Created via CSV Import' : 'Updated via CSV Import',
+          action: 'IMPORT',
+          updatedBy: user.email,
+          hrName: user.name || user.email,
+          entity: 'candidates',
+          actionType: 'DATA'
+        })
+      );
+      for (const dc of op.derivedChanges || []) {
+        auditPayloads.push(
+          auditToFirestore({
+            candidateId: op.id,
+            candidateName: op.candidateName || op.id,
+            previousValue: dc.previousValue,
+            newValue: dc.auditMessage,
+            action: 'RULE_DERIVED',
+            updatedBy: user.email,
+            hrName: user.name || user.email,
+            entity: 'candidates',
+            actionType: 'RULE'
+          })
+        );
       }
     }
 
-    processedOps += chunk.length;
-    if (onProgress) {
-      onProgress({
-        current: Math.min(processedOps, totalOps),
-        total: totalOps,
-        percent: totalOps > 0 ? Math.round((Math.min(processedOps, totalOps) / totalOps) * 100) : 100
-      });
-    }
-  }
-
-  // Write 1 Action: "IMPORT" audit entry per created/updated candidate in 450-sized batches
-  try {
-    for (const auditChunk of chunkArray(succeededOps, CHUNK_SIZE)) {
+    for (const auditChunk of chunkArray(auditPayloads, CHUNK_SIZE)) {
       const auditBatch = writeBatch(firestore);
-      for (const op of auditChunk) {
-        const auditRef = doc(collection(firestore, 'audits'));
-        auditBatch.set(auditRef, {
-          Timestamp: nowStr,
-          createdAt: serverTimestamp(),
-          'Candidate ID': op.id,
-          'Candidate Name': op.candidateName || op.id,
-          'Previous Value': op.type === 'create' ? 'None' : 'Existing Candidate Record',
-          'New Value': op.type === 'create' ? 'Created via CSV Import' : 'Updated via CSV Import',
-          Action: 'IMPORT',
-          'Updated By': user.email,
-          'HR Name': user.name || user.email,
-          'Source Spreadsheet': 'CANDIDATES',
-          'Action Type': 'DATA'
-        });
+      for (const payload of auditChunk) {
+        auditBatch.set(doc(collection(firestore, 'audits')), payload);
       }
       await auditBatch.commit();
     }
@@ -1007,18 +1448,13 @@ export async function bulkImportCandidatesToFirestore(
     console.warn('[bulkImportCandidates] Failed to log per-candidate IMPORT audit entries:', auditErr);
   }
 
-  // Log duplicate phone/email detections to `duplicates` collection
-  if (options?.duplicateLogs && options.duplicateLogs.length > 0) {
+  const allDuplicateLogs = [...(options?.duplicateLogs || []), ...runtimeDuplicateLogs];
+  if (allDuplicateLogs.length > 0) {
     try {
-      for (const dupChunk of chunkArray(options.duplicateLogs, CHUNK_SIZE)) {
+      for (const dupChunk of chunkArray(allDuplicateLogs, CHUNK_SIZE)) {
         const dupBatch = writeBatch(firestore);
         for (const dup of dupChunk) {
-          const dupRef = doc(collection(firestore, 'duplicates'));
-          dupBatch.set(dupRef, {
-            ...dup,
-            Timestamp: dup.Timestamp || nowStr,
-            createdAt: serverTimestamp()
-          });
+          dupBatch.set(doc(collection(firestore, 'duplicates')), duplicateToFirestore(dup));
         }
         await dupBatch.commit();
       }
@@ -1031,6 +1467,7 @@ export async function bulkImportCandidatesToFirestore(
     createdCount,
     updatedCount,
     failedCount,
+    runtimeRejectedRows,
     failedErrors,
     failedCreate,
     failedUpdate
@@ -1167,7 +1604,7 @@ export async function addOpeningToFirestore(opening: Partial<Opening>, user: Use
     'Opening ID': openingId,
     Status: normalizeOpeningStatus(opening.Status),
     'Posted On': opening['Posted On'] || nowStr,
-    'Last Updated': nowStr
+    updatedAt: serverTimestamp() as any
   } as Opening;
 
   await setDoc(doc(firestore, 'openings', openingId), newOpening);
@@ -1189,8 +1626,9 @@ export async function updateOpeningInFirestore(
     ...updates,
     ...(updates.Status !== undefined ? { Status: normalizeOpeningStatus(updates.Status) } : {}),
     'Opening ID': openingId,
-    'Last Updated': formatDateTimeIST(new Date())
-  };
+    updatedAt: serverTimestamp() as any,
+    updatedBy: user.email
+  } as Opening;
 
   await setDoc(docRef, merged, { merge: true });
   return merged;
@@ -1426,37 +1864,107 @@ export async function getLeadsFromFirestore(): Promise<LeadItem[]> {
   const snapshot = await getDocs(collection(firestore, 'leads'));
   const leads: LeadItem[] = [];
   snapshot.forEach((docSnap) => {
-    leads.push(docSnap.data() as LeadItem);
+    leads.push(leadFromFirestore(docSnap.id, docSnap.data()));
   });
   return leads;
 }
 
-export async function submitLeadToFirestore(lead: Partial<LeadItem>, user: User): Promise<LeadItem> {
+export async function submitLeadToFirestore(lead: Partial<LeadItem> & Record<string, any>, user: User): Promise<LeadItem> {
   const firestore = requireDb();
-  const leadId = lead['Lead ID'] || `NP-LEAD-${String(Date.now()).slice(-6)}`;
-  const nowStr = formatDateTimeIST(new Date());
+  const leadId = String(lead.leadId || lead['Lead ID'] || `NP-LEAD-${String(Date.now()).slice(-6)}`).trim();
+  const cleanMobile = normalizePhoneNumber(lead.mobile ?? lead['Mobile Number']);
+  if (!isValidIndianMobile(cleanMobile)) {
+    throw new Error('Mobile Number must be a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+  }
+  const rawAlt = String(lead.alternateMobile ?? lead['Alternate Mobile'] ?? '').trim();
+  const cleanAlt = rawAlt ? normalizePhoneNumber(rawAlt) : '';
+  if (rawAlt && !isValidIndianMobile(cleanAlt)) {
+    throw new Error('Alternate Mobile must be a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+  }
+  const cleanEmail = normalizeEmailStrict(lead.email ?? lead['Email ID']);
+  const candidateName = normalizePersonName(lead.candidateName ?? lead['Candidate Name'] ?? '');
 
-  const newLead = {
-    ...lead,
-    'Lead ID': leadId,
-    Received: nowStr,
-    'Submitted By HR': user.name || user.email,
-    Status: 'Pending',
+  // Strict duplicate guard against active candidateKeys (unless explicit UPDATE_EXISTING request)
+  if (String(lead.requestType || lead['Request Type'] || 'NEW_CANDIDATE') !== 'UPDATE_EXISTING') {
+    const keysToCheck = extractCandidateKeys({
+      mobile: cleanMobile,
+      alternateMobile: cleanAlt,
+      email: cleanEmail
+    });
+    for (const k of keysToCheck) {
+      const kSnap = await getDoc(doc(firestore, 'candidateKeys', k.keyId));
+      if (kSnap.exists()) {
+        const kd = kSnap.data() || {};
+        const matchedId = String(kd.candidateId || '').trim();
+        if (matchedId) {
+          const candSnap = await getDoc(doc(firestore, 'candidates', matchedId));
+          if (candSnap.exists() && !isSoftDeletedRecord(candSnap.data())) {
+            const cData = candSnap.data() || {};
+            const err = new DuplicateCandidateError({
+              matchedCandidateId: matchedId,
+              matchedCandidateName: String(cData.candidateName || cData['Candidate Name'] || matchedId),
+              matchedOwnerHr: getCandidateOwnerHrValue(cData),
+              matchField: k.field,
+              matchedValue: k.value
+            });
+            await logDuplicateAttemptToFirestore({
+              incomingCandidateId: leadId,
+              incomingName: candidateName,
+              matchedCandidateId: err.matchedCandidateId,
+              matchedCandidateName: err.matchedCandidateName,
+              matchedOwnerHr: err.matchedOwnerHr,
+              matchType: err.matchField,
+              matchedValue: err.matchedValue,
+              detectedBy: user.email,
+              actionSource: 'ADD_CANDIDATE',
+              notes: `Lead rejected: ${err.message}`
+            });
+            throw err;
+          }
+        }
+      }
+    }
+  }
+
+  const newLeadPayload: Record<string, any> = {
+    leadId,
+    received: serverTimestamp(),
+    submittedByHR: user.name || user.email,
+    requestType: String(lead.requestType || lead['Request Type'] || 'NEW_CANDIDATE'),
+    candidateName,
+    mobile: cleanMobile,
+    alternateMobile: cleanAlt,
+    email: cleanEmail,
+    designation: String(lead.designation ?? lead.Designation ?? '').trim(),
+    location: String(lead.location ?? lead.Location ?? '').trim(),
+    experience: String(lead.experience ?? lead.Experience ?? '').trim(),
+    currentSalary: String(lead.currentSalary ?? lead['Current Salary'] ?? '').trim(),
+    expectedSalary: String(lead.expectedSalary ?? lead['Expected Salary'] ?? '').trim(),
+    noticePeriod: String(lead.noticePeriod ?? lead['Notice Period'] ?? '').trim(),
+    source: String(lead.source ?? lead.Source ?? '').trim(),
+    clientName: String(lead.clientName ?? lead['Client Name'] ?? '').trim(),
+    remarks: String(lead.remarks ?? lead.Remarks ?? '').trim(),
+    status: 'Pending',
+    industry: String(lead.industry ?? lead.Industry ?? '').trim(),
+    assignToHR: String(lead.assignToHR ?? lead['Assign To HR'] ?? '').trim(),
+    ...(lead.candidateId ?? lead['Candidate ID']
+      ? { candidateId: String(lead.candidateId ?? lead['Candidate ID']).trim() }
+      : {}),
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp()
-  } as LeadItem & Record<string, any>;
+  };
 
-  await setDoc(doc(firestore, 'leads', leadId), newLead);
-  return newLead;
+  await setDoc(doc(firestore, 'leads', leadId), newLeadPayload);
+  return leadFromFirestore(leadId, { ...newLeadPayload, received: formatDateTimeIST(new Date()) });
 }
 
 export async function approveLeadInFirestore(leadId: string, user: User): Promise<void> {
   const firestore = requireDb();
   const docRef = doc(firestore, 'leads', leadId);
   await updateDoc(docRef, {
-    Status: 'Approved',
-    'Reviewed By': user.email,
-    'Reviewed At': formatDateTimeIST(new Date()),
+    status: 'Approved',
+    processedBy: user.email,
+    processedAt: serverTimestamp(),
     updatedAt: serverTimestamp()
   });
 }
@@ -1465,10 +1973,11 @@ export async function rejectLeadInFirestore(leadId: string, reason: string, user
   const firestore = requireDb();
   const docRef = doc(firestore, 'leads', leadId);
   await updateDoc(docRef, {
-    Status: 'Rejected',
-    'Rejection Reason': reason,
-    'Reviewed By': user.email,
-    'Reviewed At': formatDateTimeIST(new Date()),
+    status: 'Rejected',
+    adminNote: reason,
+    rejectionReason: reason,
+    processedBy: user.email,
+    processedAt: serverTimestamp(),
     updatedAt: serverTimestamp()
   });
 }
@@ -1480,17 +1989,7 @@ export async function getHRsFromFirestore(candidates?: Candidate[]): Promise<HRR
   const snapshot = await getDocs(collection(firestore, 'hrs'));
   const hrs: HRRecord[] = [];
   snapshot.forEach((docSnap) => {
-    const data = docSnap.data() as HRRecord;
-    const rawCount = data['Assigned Candidate Count'];
-    const numericCount = typeof rawCount === 'number' ? rawCount : Number(String(rawCount || '0').replace(/[^0-9.-]/g, '')) || 0;
-    hrs.push({
-      ...data,
-      'HR ID': data['HR ID'] || (data as any).hrId || docSnap.id,
-      'HR Name': data['HR Name'] || (data as any).name || '',
-      'HR Email': String(data['HR Email'] || (data as any).email || '').trim().toLowerCase(),
-      'Active Status': data['Active Status'] || (data as any).status || 'Active',
-      'Assigned Candidate Count': numericCount
-    });
+    hrs.push(hrFromFirestore(docSnap.id, docSnap.data()));
   });
   return deduplicateHRRecords(hrs, candidates);
 }
@@ -1535,15 +2034,15 @@ export async function ensureRecruiterRBACAccountInFirestore(params: {
   });
 
   await logAuditEntry({
-    'Candidate ID': 'RBAC',
-    'Candidate Name': `${profile.name} (${profile.email})`,
-    'Previous Value': 'None',
-    'New Value': `HR_RECRUITER | Active | Self Pipeline (${profile.email}) | Must Change Password`,
-    Action: 'RBAC_ACCOUNT_CREATED',
-    'Updated By': params.createdByEmail || 'system',
-    'HR Name': profile.name,
-    'Source Spreadsheet': 'USERS',
-    'Action Type': 'SECURITY'
+    candidateId: 'RBAC',
+    candidateName: `${profile.name} (${profile.email})`,
+    previousValue: 'None',
+    newValue: `HR_RECRUITER | Active | Self Pipeline (${profile.email}) | Must Change Password`,
+    action: 'RBAC_ACCOUNT_CREATED',
+    updatedBy: params.createdByEmail || 'system',
+    hrName: profile.name,
+    entity: 'users',
+    actionType: 'SECURITY'
   });
 
   return { created: true, email: profile.email };
@@ -1564,16 +2063,7 @@ export async function syncMissingHRsToRBACFromFirestore(user: User): Promise<{
     getDocs(collection(firestore, 'users'))
   ]);
 
-  const hrs: HRRecord[] = hrSnap.docs.map((d) => {
-    const data = d.data() as HRRecord;
-    return {
-      ...data,
-      'HR ID': data['HR ID'] || (data as any).hrId || d.id,
-      'HR Name': data['HR Name'] || (data as any).name || '',
-      'HR Email': String(data['HR Email'] || (data as any).email || '').trim().toLowerCase(),
-      'Active Status': data['Active Status'] || (data as any).status || 'Active'
-    };
-  });
+  const hrs: HRRecord[] = hrSnap.docs.map((d) => hrFromFirestore(d.id, d.data()));
 
   const existingUsers = userSnap.docs.map((d) => ({
     email: String(d.data()?.email || d.id || '').trim().toLowerCase()
@@ -1599,15 +2089,15 @@ export async function syncMissingHRsToRBACFromFirestore(user: User): Promise<{
 
   const createdEmails = toCreate.map((u) => u.email);
   await logAuditEntry({
-    'Candidate ID': 'RBAC_SYNC',
-    'Candidate Name': `Synced ${createdEmails.length} HR(s) to RBAC`,
-    'Previous Value': 'Missing RBAC accounts',
-    'New Value': createdEmails.join(', '),
-    Action: 'SYNC_HRS_TO_RBAC',
-    'Updated By': user.email,
-    'HR Name': user.name || user.email,
-    'Source Spreadsheet': 'USERS',
-    'Action Type': 'SECURITY'
+    candidateId: 'RBAC_SYNC',
+    candidateName: `Synced ${createdEmails.length} HR(s) to RBAC`,
+    previousValue: 'Missing RBAC accounts',
+    newValue: createdEmails.join(', '),
+    action: 'SYNC_HRS_TO_RBAC',
+    updatedBy: user.email,
+    hrName: user.name || user.email,
+    entity: 'users',
+    actionType: 'SECURITY'
   });
 
   return {
@@ -1618,52 +2108,58 @@ export async function syncMissingHRsToRBACFromFirestore(user: User): Promise<{
 }
 
 export async function addHRToFirestore(
-  hr: Partial<HRRecord>,
+  hr: Partial<HRRecord> & Record<string, any>,
   user: User
 ): Promise<HRRecord & { _rbacCreated?: boolean }> {
   const firestore = requireDb();
-  const rawEmail = String((hr as any).email || hr['HR Email'] || '').trim().toLowerCase();
-  const rawName = normalizePersonName(String((hr as any).name || hr['HR Name'] || ''));
-  const requestedHrId = String((hr as any).hrId || hr['HR ID'] || '').trim().toUpperCase();
+  const rawEmail = String(hr.hrEmail || hr.email || hr['HR Email'] || '').trim().toLowerCase();
+  const rawName = normalizePersonName(String(hr.hrName || hr.name || hr['HR Name'] || ''));
+  const requestedHrId = String(hr.hrId || hr['HR ID'] || '').trim().toUpperCase();
 
   const existingAll = await getDocs(collection(firestore, 'hrs'));
 
-  // Prevent duplicate HR Registry records for the same email or canonical HR ID
   const duplicateDoc = existingAll.docs.find((d) => {
     const data = d.data();
-    const docEmail = String(data['HR Email'] || data.email || '').trim().toLowerCase();
-    const docHrId = String(data['HR ID'] || data.hrId || d.id).trim().toUpperCase();
+    const docEmail = String(data.hrEmail || data['HR Email'] || data.email || '').trim().toLowerCase();
+    const docHrId = String(data.hrId || data['HR ID'] || d.id).trim().toUpperCase();
     return (rawEmail && docEmail === rawEmail) || (requestedHrId && docHrId === requestedHrId);
   });
 
   if (duplicateDoc) {
-    const existingData = duplicateDoc.data() as HRRecord;
-    const canonicalHrId = String(existingData['HR ID'] || duplicateDoc.id).trim().toUpperCase();
-    const numericCount = Number(existingData['Assigned Candidate Count'] || 0) || 0;
-    const merged: HRRecord & Record<string, any> = {
-      ...existingData,
-      'HR ID': canonicalHrId,
-      'HR Name': rawName || existingData['HR Name'] || (existingData as any).name || '',
-      'HR Email': rawEmail || String(existingData['HR Email'] || '').trim().toLowerCase(),
-      'Active Status': 'Active',
-      'Assigned Candidate Count': numericCount,
-      updatedAt: serverTimestamp()
-    };
-    // Always write using canonical HR ID doc key
-    await setDoc(doc(firestore, 'hrs', canonicalHrId), merged, { merge: true });
+    const existingHr = hrFromFirestore(duplicateDoc.id, duplicateDoc.data());
+    const canonicalHrId = existingHr.hrId || duplicateDoc.id.toUpperCase();
+    const payload = hrToFirestore(
+      {
+        hrId: canonicalHrId,
+        hrName: rawName || existingHr.hrName,
+        hrEmail: rawEmail || existingHr.hrEmail,
+        activeStatus: 'Active',
+        assignedCandidateCount: existingHr.assignedCandidateCount || 0
+      },
+      { isCreate: false, userEmail: user.email }
+    );
+    await setDoc(doc(firestore, 'hrs', canonicalHrId), payload, { merge: true });
     const rbacRes = await ensureRecruiterRBACAccountInFirestore({
       hrId: canonicalHrId,
-      name: merged['HR Name'],
-      email: merged['HR Email'],
-      activeStatus: merged['Active Status'],
+      name: payload.hrName,
+      email: payload.hrEmail,
+      activeStatus: payload.activeStatus,
       createdByEmail: user.email
     });
-    return { ...merged, _rbacCreated: rbacRes.created };
+    return {
+      hrId: canonicalHrId,
+      hrName: payload.hrName,
+      hrEmail: payload.hrEmail,
+      activeStatus: payload.activeStatus,
+      registrationDate: existingHr.registrationDate || formatDateTimeIST(new Date()),
+      assignedCandidateCount: payload.assignedCandidateCount,
+      _rbacCreated: rbacRes.created
+    };
   }
 
   let maxNum = 0;
   existingAll.forEach((d) => {
-    const idCandidate = String(d.data()?.['HR ID'] || d.id || '');
+    const idCandidate = String(d.data()?.hrId || d.data()?.['HR ID'] || d.id || '');
     const m = idCandidate.match(/NP-HR-(\d+)/i);
     if (m) {
       const n = parseInt(m[1], 10);
@@ -1672,65 +2168,68 @@ export async function addHRToFirestore(
   });
 
   const hrId = requestedHrId || `NP-HR-${String(maxNum + 1).padStart(3, '0')}`;
-  const nowStr = formatDateTimeIST(new Date());
-  const newHR: HRRecord & Record<string, any> = {
-    'HR ID': hrId,
-    'HR Name': rawName,
-    'HR Email': rawEmail,
-    'HR Spreadsheet ID': '',
-    'HR Spreadsheet URL': '',
-    'Active Status': (hr as any).status || hr['Active Status'] || 'Active',
-    'Registration Date': nowStr,
-    'Last Sync': nowStr,
-    'Assigned Candidate Count': Number(hr['Assigned Candidate Count'] || 0) || 0,
-    'Sharing Status': `SHARED – EDITOR (${rawEmail})`,
-    'Sync Mode': 'FIRESTORE LIVE',
-    createdAt: serverTimestamp(),
-    updatedAt: serverTimestamp()
-  };
+  const activeStatus = hr.activeStatus || hr.status || hr['Active Status'] || 'Active';
+  const assignedCandidateCount = Number(hr.assignedCandidateCount ?? hr['Assigned Candidate Count'] ?? 0) || 0;
+  const payload = hrToFirestore(
+    {
+      hrId,
+      hrName: rawName,
+      hrEmail: rawEmail,
+      activeStatus,
+      assignedCandidateCount
+    },
+    { isCreate: true, userEmail: user.email }
+  );
 
-  await setDoc(doc(firestore, 'hrs', hrId), newHR);
+  await setDoc(doc(firestore, 'hrs', hrId), payload);
   const rbacRes = await ensureRecruiterRBACAccountInFirestore({
     hrId,
     name: rawName,
     email: rawEmail,
-    activeStatus: newHR['Active Status'],
+    activeStatus,
     createdByEmail: user.email
   });
 
-  return { ...newHR, _rbacCreated: rbacRes.created };
+  return {
+    hrId,
+    hrName: rawName,
+    hrEmail: rawEmail,
+    activeStatus,
+    registrationDate: formatDateTimeIST(new Date()),
+    assignedCandidateCount,
+    _rbacCreated: rbacRes.created
+  };
 }
 
-export async function updateHRInFirestore(hrId: string, updates: Partial<HRRecord> & { status?: string }, user: User): Promise<HRRecord> {
+export async function updateHRInFirestore(
+  hrId: string,
+  updates: Partial<HRRecord> & { status?: string; [k: string]: any },
+  user: User
+): Promise<HRRecord> {
   const firestore = requireDb();
   const docRef = doc(firestore, 'hrs', hrId);
   const snap = await getDoc(docRef);
-  const existing = (snap.exists() ? snap.data() : {}) as HRRecord;
+  const existing = snap.exists() ? hrFromFirestore(hrId, snap.data()) : ({ hrId, hrName: '', hrEmail: '', activeStatus: 'Active', assignedCandidateCount: 0 } as HRRecord);
 
-  const activeStatus = updates['Active Status'] || updates.status || existing['Active Status'] || 'Active';
-  const rawCount = updates['Assigned Candidate Count'] ?? existing['Assigned Candidate Count'] ?? 0;
-  const numericCount = typeof rawCount === 'number' ? rawCount : Number(String(rawCount).replace(/[^0-9.-]/g, '')) || 0;
-
-  const merged: HRRecord & Record<string, any> = {
-    ...existing,
-    ...updates,
-    'HR ID': hrId,
-    'Active Status': activeStatus,
-    'Assigned Candidate Count': numericCount,
-    updatedAt: serverTimestamp(),
-    updatedBy: user.email
+  const nextHr: HRRecord = {
+    hrId,
+    hrName: String(updates.hrName ?? updates['HR Name'] ?? existing.hrName ?? '').trim(),
+    hrEmail: String(updates.hrEmail ?? updates['HR Email'] ?? existing.hrEmail ?? '').trim().toLowerCase(),
+    activeStatus: updates.activeStatus || updates.status || updates['Active Status'] || existing.activeStatus || 'Active',
+    registrationDate: existing.registrationDate || formatDateTimeIST(new Date()),
+    assignedCandidateCount: Number(updates.assignedCandidateCount ?? updates['Assigned Candidate Count'] ?? existing.assignedCandidateCount ?? 0) || 0
   };
 
-  await setDoc(docRef, merged, { merge: true });
-  return merged;
+  await setDoc(docRef, hrToFirestore(nextHr, { isCreate: false, userEmail: user.email }), { merge: true });
+  return nextHr;
 }
 
 // ==================== AUDITS & DUPLICATES ====================
 
 export async function logAuditEntry(entry: Partial<AuditLogEntry>): Promise<void> {
   try {
-    if (entry.Action === 'CALL_ATTEMPT') {
-      const candKey = `${String(entry['Candidate ID'] || '').trim()}|${String(entry['Updated By'] || '').trim().toLowerCase()}`;
+    if (entry.action === 'CALL_ATTEMPT') {
+      const candKey = `${String(entry.candidateId || '').trim()}|${String(entry.updatedBy || '').trim().toLowerCase()}`;
       const now = Date.now();
       const prevAt = recentCallAttemptTimestamps.get(candKey) || 0;
       if (now - prevAt < CALL_AUDIT_COOLDOWN_MS) {
@@ -1740,11 +2239,7 @@ export async function logAuditEntry(entry: Partial<AuditLogEntry>): Promise<void
     }
 
     const firestore = requireDb();
-    await addDoc(collection(firestore, 'audits'), {
-      ...entry,
-      Timestamp: entry.Timestamp || formatDateTimeIST(new Date()),
-      createdAt: serverTimestamp()
-    });
+    await addDoc(collection(firestore, 'audits'), auditToFirestore(entry));
   } catch (err) {
     console.warn('Failed to write audit entry to Firestore:', err);
   }
@@ -1785,13 +2280,18 @@ export async function getAuditsPageFromFirestore(params: {
 
   const audits: (AuditLogEntry & { _sortMs?: number })[] = [];
   pageDocs.forEach((docSnap) => {
+    const parsed = auditFromFirestore(docSnap.id, docSnap.data());
     const data = docSnap.data() as any;
-    const parsedTime = parseAnyTimestamp(data.createdAt) || parseAnyTimestamp(data.Timestamp);
-    const formattedTs = parsedTime ? formatDateTimeIST(parsedTime) : String(data.Timestamp || '-');
+    const rawTs = data.createdAt || data.timestamp || data.Timestamp;
+    let sortMs = 0;
+    if (rawTs?.toDate) sortMs = rawTs.toDate().getTime();
+    else if (parsed.timestamp && parsed.timestamp !== '-') {
+      const m = parsed.timestamp.match(/^(\d{2})\/(\d{2})\/(\d{4})/);
+      if (m) sortMs = new Date(Number(m[3]), Number(m[2]) - 1, Number(m[1])).getTime();
+    }
     audits.push({
-      ...data,
-      Timestamp: formattedTs,
-      _sortMs: parsedTime ? parsedTime.getTime() : 0
+      ...parsed,
+      _sortMs: sortMs
     });
   });
 
@@ -1808,7 +2308,7 @@ export async function getDuplicatesFromFirestore(): Promise<DuplicateLogEntry[]>
   const snapshot = await getDocs(collection(firestore, 'duplicates'));
   const duplicates: DuplicateLogEntry[] = [];
   snapshot.forEach((docSnap) => {
-    duplicates.push(docSnap.data() as DuplicateLogEntry);
+    duplicates.push(duplicateFromFirestore(docSnap.id, docSnap.data()));
   });
   return duplicates;
 }
@@ -1822,6 +2322,7 @@ let teamMappingsCache: { data: Record<string, string[]>; expiresAt: number } | n
 export function invalidateMetadataCache(): void {
   dropdownsCache = null;
   teamMappingsCache = null;
+  dispositionRulesCache = null;
 }
 
 export async function getDropdownsFromFirestore(forceRefresh = false): Promise<Record<string, DropdownOption[]>> {
@@ -1839,6 +2340,7 @@ export async function getDropdownsFromFirestore(forceRefresh = false): Promise<R
   // Default dropdown seed
   const defaultDropdowns: Record<string, DropdownOption[]> = {
     'Calling Disposition': [
+      { List: 'Calling Disposition', Option: 'Not Called', Active: 'TRUE', System: 'TRUE' },
       { List: 'Calling Disposition', Option: 'Interested', Active: 'TRUE', System: 'TRUE' },
       { List: 'Calling Disposition', Option: 'Not Interested', Active: 'TRUE', System: 'TRUE' },
       { List: 'Calling Disposition', Option: 'Call Back', Active: 'TRUE', System: 'TRUE' },
@@ -1846,21 +2348,16 @@ export async function getDropdownsFromFirestore(forceRefresh = false): Promise<R
       { List: 'Calling Disposition', Option: 'Not Connected', Active: 'TRUE', System: 'TRUE' }
     ],
     'Sub-Disposition': [
-      // Under Interested
       { List: 'Sub-Disposition', Option: 'Interested', 'Parent Disposition': 'Interested', 'Call Status': 'Interested', Active: 'TRUE', System: 'TRUE' },
       { List: 'Sub-Disposition', Option: 'Interview Schedule', 'Parent Disposition': 'Interested', 'Call Status': 'Lineup', Active: 'TRUE', System: 'TRUE' },
-      // Under Not Interested
       { List: 'Sub-Disposition', Option: 'Salary Issue', 'Parent Disposition': 'Not Interested', 'Call Status': 'Not Interested', Active: 'TRUE', System: 'TRUE' },
       { List: 'Sub-Disposition', Option: 'Location Issue', 'Parent Disposition': 'Not Interested', 'Call Status': 'Not Interested', Active: 'TRUE', System: 'TRUE' },
       { List: 'Sub-Disposition', Option: 'Not Interested', 'Parent Disposition': 'Not Interested', 'Call Status': 'Not Interested', Active: 'TRUE', System: 'TRUE' },
       { List: 'Sub-Disposition', Option: 'Working', 'Parent Disposition': 'Not Interested', 'Call Status': 'Not Interested', Active: 'TRUE', System: 'TRUE' },
       { List: 'Sub-Disposition', Option: 'Other', 'Parent Disposition': 'Not Interested', 'Call Status': 'Not Interested', Active: 'TRUE', System: 'TRUE' },
-      // Under Call Back
       { List: 'Sub-Disposition', Option: 'Call Back', 'Parent Disposition': 'Call Back', 'Call Status': 'Call Back', Active: 'TRUE', System: 'TRUE' },
-      // Under Not Prospect
       { List: 'Sub-Disposition', Option: 'Not Eligible', 'Parent Disposition': 'Not Prospect', 'Call Status': 'Not Prospect', Active: 'TRUE', System: 'TRUE' },
       { List: 'Sub-Disposition', Option: 'Irrelevant Profile', 'Parent Disposition': 'Not Prospect', 'Call Status': 'Not Prospect', Active: 'TRUE', System: 'TRUE' },
-      // Under Not Connected
       { List: 'Sub-Disposition', Option: 'Ringing', 'Parent Disposition': 'Not Connected', 'Call Status': 'Ringing', Active: 'TRUE', System: 'TRUE' },
       { List: 'Sub-Disposition', Option: 'Switched Off', 'Parent Disposition': 'Not Connected', 'Call Status': 'Switched Off', Active: 'TRUE', System: 'TRUE' },
       { List: 'Sub-Disposition', Option: 'Not Reachable', 'Parent Disposition': 'Not Connected', 'Call Status': 'Not Reachable', Active: 'TRUE', System: 'TRUE' },
@@ -1895,7 +2392,6 @@ export async function getDropdownsFromFirestore(forceRefresh = false): Promise<R
     ]
   };
 
-  // Seed default dropdowns
   await setDoc(doc(firestore, 'dropdowns', 'categories'), defaultDropdowns);
   return defaultDropdowns;
 }
@@ -1965,92 +2461,6 @@ export async function getHealthConfigFromFirestore(): Promise<HealthConfigDoc | 
 }
 
 /**
- * Updates config/health.lastKnownCounts ONLY if candidate count has not dropped by >20%
- * (unless explicitly forced by admin after intentional archive), protecting the anomaly baseline.
- */
-export async function updateHealthLastKnownCounts(
-  counts: { candidates: number; interviews: number; joinings: number; hrs: number },
-  userEmail: string,
-  forceReset = false
-): Promise<void> {
-  try {
-    const firestore = requireDb();
-    const healthRef = doc(firestore, 'config', 'health');
-    const snap = await getDoc(healthRef);
-    const existingCount = snap.exists() ? Number(snap.data()?.lastKnownCounts?.candidates || 0) : 0;
-
-    if (!forceReset && existingCount > 0 && counts.candidates < existingCount * 0.8) {
-      return; // Preserve higher watermark baseline during a suspicious >20% drop
-    }
-
-    await setDoc(
-      healthRef,
-      {
-        lastKnownCounts: counts,
-        updatedAt: serverTimestamp(),
-        updatedBy: userEmail
-      },
-      { merge: true }
-    );
-  } catch (err) {
-    console.warn('[updateHealthLastKnownCounts] Non-fatal error:', err);
-  }
-}
-
-export async function relinkOrphanRecordInFirestore(
-  type: 'interview' | 'joining',
-  recordId: string,
-  newCandidateId: string,
-  user: User
-): Promise<void> {
-  const firestore = requireDb();
-  const cleanNewId = String(newCandidateId || '').trim().toUpperCase();
-  if (!cleanNewId) throw new Error('Target Candidate ID is required');
-
-  const candSnap = await getDoc(doc(firestore, 'candidates', cleanNewId));
-  if (!candSnap.exists()) {
-    throw new Error(`Candidate ${cleanNewId} does not exist in Firestore.`);
-  }
-  const cand = candSnap.data() as Candidate;
-
-  if (type === 'interview') {
-    await setDoc(
-      doc(firestore, 'interviews', recordId),
-      {
-        candidateId: cleanNewId,
-        candidateName: cand['Candidate Name'] || '',
-        updatedAt: serverTimestamp(),
-        updatedBy: user.email
-      },
-      { merge: true }
-    );
-  } else {
-    await setDoc(
-      doc(firestore, 'joinings', recordId),
-      {
-        candidateId: cleanNewId,
-        candidateName: cand['Candidate Name'] || '',
-        updatedAt: serverTimestamp(),
-        updatedBy: user.email
-      },
-      { merge: true }
-    );
-  }
-
-  await logAuditEntry({
-    'Candidate ID': cleanNewId,
-    'Candidate Name': cand['Candidate Name'] || '',
-    'Previous Value': `Orphaned ${type} (${recordId})`,
-    'New Value': `Relinked to ${cleanNewId}`,
-    Action: 'ORPHAN_RELINK',
-    'Updated By': user.email,
-    'HR Name': user.name || user.email,
-    'Source Spreadsheet': type === 'interview' ? 'INTERVIEWS' : 'JOININGS',
-    'Action Type': 'DATA'
-  });
-}
-
-/**
  * Server-side aggregate KPI tile counts using Firebase getCountFromServer().
  */
 export async function getKpiCountsFromFirestore(user: User): Promise<{
@@ -2065,16 +2475,16 @@ export async function getKpiCountsFromFirestore(user: User): Promise<{
   const firestore = requireDb();
   const candCol = collection(firestore, 'candidates');
   const isHr = user.role === 'HR_RECRUITER' || user.role === 'HR';
-  const baseScope = isHr ? [where('HR Email', '==', user.email.toLowerCase())] : [];
+  const baseScope = isHr ? [where('hrEmail', '==', user.email.toLowerCase())] : [];
 
   const [totalSnap, connSnap, selSnap, joinCandSnap, intSnap, joinSnap, leadSnap] = await Promise.allSettled([
     getCountFromServer(query(candCol, ...baseScope)),
-    getCountFromServer(query(candCol, ...baseScope, where('Connect Status', '==', 'Connect'))),
-    getCountFromServer(query(candCol, ...baseScope, where('Selection Status', '==', 'Selected'))),
-    getCountFromServer(query(candCol, ...baseScope, where('Joining Status', '==', 'Joined'))),
+    getCountFromServer(query(candCol, ...baseScope, where('connectStatus', '==', 'Connect'))),
+    getCountFromServer(query(candCol, ...baseScope, where('selectionStatus', '==', 'Selected'))),
+    getCountFromServer(query(candCol, ...baseScope, where('joiningStatus', '==', 'Joined'))),
     getCountFromServer(collection(firestore, 'interviews')),
     getCountFromServer(collection(firestore, 'joinings')),
-    getCountFromServer(query(collection(firestore, 'leads'), where('Status', '==', 'Pending')))
+    getCountFromServer(query(collection(firestore, 'leads'), where('status', '==', 'Pending')))
   ]);
 
   const countVal = (res: PromiseSettledResult<any>) =>
@@ -2092,14 +2502,20 @@ export async function getKpiCountsFromFirestore(user: User): Promise<{
 }
 
 /**
- * Real-time listener ONLY for pending lead approvals count.
+ * Real-time listener ONLY for pending lead approvals count (supports camelCase & legacy Status).
  */
 export function subscribeToPendingLeadsCount(onChange: (count: number) => void): () => void {
   const firestore = requireDb();
-  const q = query(collection(firestore, 'leads'), where('Status', '==', 'Pending'));
   return onSnapshot(
-    q,
-    (snap) => onChange(snap.size),
+    collection(firestore, 'leads'),
+    (snap) => {
+      let count = 0;
+      snap.forEach((d) => {
+        const st = String(d.data()?.status || d.data()?.Status || '').trim();
+        if (st === 'Pending') count++;
+      });
+      onChange(count);
+    },
     (err) => console.warn('[subscribeToPendingLeadsCount] Listener warning:', err.message)
   );
 }
@@ -2123,6 +2539,7 @@ export async function exportFullBackupFromFirestore(user: User): Promise<Record<
   const firestore = requireDb();
   const collectionsToExport = [
     'candidates',
+    'candidateKeys',
     'interviews',
     'joinings',
     'hrs',
@@ -2187,7 +2604,6 @@ export async function getRBACOverviewFromFirestore(user: User): Promise<RBACOver
     }
   });
 
-  // Deduplicate users by email, preferring documents with UID / last_login
   const userByEmail = new Map<string, RBACUser & { _hasLogin?: boolean; _isUidDoc?: boolean }>();
 
   snapshot.forEach((docSnap) => {
@@ -2239,7 +2655,6 @@ export async function getRBACOverviewFromFirestore(user: User): Promise<RBACOver
 
   const users: RBACUser[] = Array.from(userByEmail.values()).map(({ _hasLogin, _isUidDoc, ...u }) => u);
 
-  // Fallback seed team users if Firestore users collection is currently empty
   if (users.length === 0) {
     const defaultTeamUsers: RBACUser[] = [
       { user_id: 'superadmin', email: 'novapulse739@gmail.com', name: 'Super Administrator', role: 'SUPER_ADMIN', status: 'Active' },
@@ -2258,19 +2673,5 @@ export async function getRBACOverviewFromFirestore(user: User): Promise<RBACOver
     allPermissions: PERMISSIONS as unknown as Record<string, string>,
     teamMapping,
     rbacEnabled: true
-  };
-}
-
-// Deprecated: UI button removed per security requirement A3.
-// Master data migration is executed via standalone server script scripts/migrate_master_to_firestore.cjs
-export async function importLocalDataToFirestore(_user: User): Promise<{
-  success: boolean;
-  imported: Record<string, number>;
-  message: string;
-}> {
-  return {
-    success: true,
-    imported: {},
-    message: 'Master database import from UI has been decommissioned. Use CSV import or server migration script.'
   };
 }

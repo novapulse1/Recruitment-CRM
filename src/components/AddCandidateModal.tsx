@@ -7,22 +7,22 @@ import {
   Send,
   Search,
   Users,
-  Briefcase
+  Briefcase,
+  ExternalLink
 } from 'lucide-react';
 import type { Candidate, Client, DropdownOption, HRRecord, Opening, RBACUser, User } from '../types';
 import { PIPELINE_STAGES } from '../config';
 import { api } from '../services/api';
-import { can } from '../services/permissions';
 import {
-  formatDateDDMMYYYY,
   isValidIndianMobile,
   matchesFuzzySearch,
   normalizePersonName,
   normalizePhoneNumber,
-  resolveAutoPipelineStage,
-  shouldAutoConnectCandidate,
   validateInterviewSchedulingFields
 } from '../utils/formatters';
+import {
+  findCandidateDuplicateMatch
+} from '../utils/candidateKeys';
 import { getAssignableRecruiters, isActiveCandidate, resolveRecruiterByNameOrEmail } from '../utils/crmMetrics';
 import { DateInputIN } from './DateInputIN';
 
@@ -39,31 +39,34 @@ interface AddCandidateModalProps {
   lineUpOpening?: Opening | null;
   initialData?: Partial<Candidate>;
   onCandidateAdded: () => void;
+  onViewExistingCandidate?: (candidateId: string) => void;
 }
 
 const buildEmptyForm = (currentUser: User): Partial<Candidate> => {
   const isRecruiterRole = currentUser.role === 'HR' || currentUser.role === 'HR_RECRUITER';
   return {
-    'Candidate Name': '',
-    'Mobile Number': '',
-    'Alternate Mobile': '',
-    'Email ID': '',
-    'Designation Applied': '',
-    'Current Location': '',
-    Experience: '',
-    'Current Salary': '',
-    'Expected Salary': '',
-    'Notice Period': '',
-    Source: 'Apna',
-    'Client Name': '',
+    candidateName: '',
+    mobile: '',
+    alternateMobile: '',
+    email: '',
+    designation: '',
+    currentLocation: '',
+    experience: '',
+    currentSalary: '',
+    expectedSalary: '',
+    noticePeriod: '',
+    source: 'Apna',
+    clientName: '',
     clientId: '',
-    'Opening ID': '',
-    Industry: '',
-    Remarks: '',
-    'Pipeline Stage': isRecruiterRole ? 'Assigned – Not Called' : 'Unassigned',
-    'Assigned HR': isRecruiterRole ? currentUser.name : '',
-    'HR Email': isRecruiterRole ? currentUser.email : '',
-    'Interview Date': ''
+    openingId: '',
+    industry: '',
+    remarks: '',
+    callingDisposition: 'Not Called',
+    connectStatus: 'Pending',
+    pipelineStage: isRecruiterRole ? 'Assigned – Not Called' : 'Unassigned',
+    assignedHR: isRecruiterRole ? currentUser.name : '',
+    hrEmail: isRecruiterRole ? currentUser.email : '',
+    interviewDate: ''
   };
 };
 
@@ -79,15 +82,14 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
   users = [],
   lineUpOpening = null,
   initialData,
-  onCandidateAdded
+  onCandidateAdded,
+  onViewExistingCandidate
 }) => {
   const [activeTab, setActiveTab] = useState<'existing' | 'new'>('new');
   const [formData, setFormData] = useState<Partial<Candidate>>(() => buildEmptyForm(currentUser));
   const [customDesignation, setCustomDesignation] = useState(false);
-  const [duplicateMatch, setDuplicateMatch] = useState<Candidate | null>(null);
-  const [matchField, setMatchField] = useState<string>('');
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  const [allowOverride, setAllowOverride] = useState(false);
 
   // Pick-existing-candidate state (for Line up dialog)
   const [existingSearch, setExistingSearch] = useState('');
@@ -124,16 +126,14 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
       setFormData({
         ...base,
         ...initialData,
-        'Assigned HR': initialData['Assigned HR'] || base['Assigned HR'] || (isRecruiterRole ? currentUser.name : ''),
-        'HR Email': initialData['HR Email'] || base['HR Email'] || (isRecruiterRole ? currentUser.email : '')
+        assignedHR: initialData.assignedHR || base.assignedHR || (isRecruiterRole ? currentUser.name : ''),
+        hrEmail: initialData.hrEmail || base.hrEmail || (isRecruiterRole ? currentUser.email : '')
       });
     } else {
       setFormData(base);
     }
     setCustomDesignation(false);
-    setDuplicateMatch(null);
-    setMatchField('');
-    setAllowOverride(false);
+    setSubmitError(null);
     setExistingSearch('');
     setSelectedExistingId('');
     setLineUpInterviewDate('');
@@ -146,7 +146,7 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
     const pool = (candidates || []).filter((c) => {
       if (!c || !isActiveCandidate(c)) return false;
       if (isRecruiterRole) {
-        const email = String(c['HR Email'] || '').trim().toLowerCase();
+        const email = String(c.hrEmail || '').trim().toLowerCase();
         if (email !== String(currentUser.email || '').trim().toLowerCase()) return false;
       }
       return true;
@@ -159,124 +159,85 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
     return pool
       .filter((c) =>
         matchesFuzzySearch(existingSearch, [
-          c['Candidate ID'],
-          c['Candidate Name'],
-          c['Mobile Number'],
-          c['Designation Applied'],
-          c['Client Name'],
-          c['Pipeline Stage']
+          c.candidateId,
+          c.candidateName,
+          c.mobile,
+          c.designation,
+          c.clientName,
+          c.pipelineStage
         ])
       )
       .slice(0, 60);
   }, [candidates, existingSearch, isRecruiterRole, currentUser.email]);
 
   const selectedExistingCandidate = useMemo(
-    () => (candidates || []).find((c) => c['Candidate ID'] === selectedExistingId) || null,
+    () => (candidates || []).find((c) => c.candidateId === selectedExistingId) || null,
     [candidates, selectedExistingId]
   );
 
   // Auto-default Assigned HR from chosen existing candidate if not explicitly chosen
   useEffect(() => {
     if (selectedExistingCandidate) {
-      if (selectedExistingCandidate['Assigned HR']) {
-        setLineUpAssignedHR(selectedExistingCandidate['Assigned HR']);
+      if (selectedExistingCandidate.assignedHR) {
+        setLineUpAssignedHR(selectedExistingCandidate.assignedHR);
       } else if (isRecruiterRole) {
         setLineUpAssignedHR(currentUser.name);
       }
-      if (selectedExistingCandidate['Interview Date'] && selectedExistingCandidate['Interview Date'] !== '-') {
-        setLineUpInterviewDate((prev) => prev || selectedExistingCandidate['Interview Date']);
+      if (selectedExistingCandidate.interviewDate && selectedExistingCandidate.interviewDate !== '-') {
+        setLineUpInterviewDate((prev) => prev || selectedExistingCandidate.interviewDate);
       }
     }
   }, [selectedExistingCandidate, isRecruiterRole, currentUser.name]);
 
+  // Real-time reactive cross-field duplicate check (Mobile Number, Alternate Mobile, Email ID)
+  const duplicateInfo = useMemo(
+    () =>
+      findCandidateDuplicateMatch({
+        mobile: formData.mobile || '',
+        altMobile: formData.alternateMobile || '',
+        email: formData.email || '',
+        existingCandidates: candidates
+      }),
+    [formData.mobile, formData.alternateMobile, formData.email, candidates]
+  );
+
   if (!isOpen) return null;
 
-  // Real-time live duplicate check
-  const checkDuplicate = (phone: string, altPhone: string, email: string) => {
-    const cleanP = normalizePhoneNumber(phone);
-    const cleanAlt = normalizePhoneNumber(altPhone);
-    const cleanE = email ? email.trim().toLowerCase() : '';
-
-    if (!cleanP && !cleanAlt && !cleanE) {
-      setDuplicateMatch(null);
-      setMatchField('');
-      return;
-    }
-
-    const match = (candidates || []).find((c) => {
-      const cP = normalizePhoneNumber(c['Mobile Number']);
-      const cAlt = normalizePhoneNumber(c['Alternate Mobile']);
-      const cE = String(c['Email ID'] || '').trim().toLowerCase();
-
-      if (cleanP && (cleanP === cP || cleanP === cAlt)) {
-        setMatchField('Mobile Number');
-        return true;
-      }
-      if (cleanAlt && (cleanAlt === cP || cleanAlt === cAlt)) {
-        setMatchField('Alternate Mobile');
-        return true;
-      }
-      if (cleanE && cleanE !== '-' && cleanE === cE) {
-        setMatchField('Email ID');
-        return true;
-      }
-      return false;
-    });
-
-    if (match) {
-      setDuplicateMatch(match);
-    } else {
-      setDuplicateMatch(null);
-      setMatchField('');
-    }
-  };
-
   const handleChange = (field: string, value: string) => {
+    setSubmitError(null);
     let sanitizedValue = value;
-    if (field === 'Mobile Number' || field === 'Alternate Mobile') {
+    if (field === 'mobile' || field === 'alternateMobile') {
       sanitizedValue = value.replace(/\D/g, '').slice(0, 10);
     }
 
     const next: Partial<Candidate> = { ...formData, [field]: sanitizedValue };
 
-    if (field === 'Assigned HR') {
+    if (field === 'assignedHR') {
       const resolved = resolveRecruiterByNameOrEmail(sanitizedValue, hrs, users);
       if (resolved) {
-        next['Assigned HR'] = resolved.hrName;
-        next['HR Email'] = resolved.hrEmail;
+        next.assignedHR = resolved.hrName;
+        next.hrEmail = resolved.hrEmail;
+        if (resolved.uid) next.hrUid = resolved.uid;
+        if (!formData.pipelineStage || formData.pipelineStage === 'Unassigned') {
+          next.pipelineStage = 'Assigned – Not Called';
+        }
       } else if (!sanitizedValue) {
-        next['HR Email'] = '';
+        next.hrEmail = '';
+        if (formData.pipelineStage === 'Assigned – Not Called') {
+          next.pipelineStage = 'Unassigned';
+        }
       }
-      const autoStage = resolveAutoPipelineStage({
-        assignedHR: next['Assigned HR'],
-        currentStage: formData['Pipeline Stage'],
-        previousHR: formData['Assigned HR']
-      });
-      if (autoStage) {
-        next['Pipeline Stage'] = autoStage;
-      }
-    }
-
-    if (shouldAutoConnectCandidate(next)) {
-      next['Connect Status'] = 'Connect';
     }
 
     setFormData(next);
-
-    if (field === 'Mobile Number' || field === 'Alternate Mobile' || field === 'Email ID') {
-      checkDuplicate(
-        field === 'Mobile Number' ? sanitizedValue : formData['Mobile Number'] || '',
-        field === 'Alternate Mobile' ? sanitizedValue : formData['Alternate Mobile'] || '',
-        field === 'Email ID' ? sanitizedValue : formData['Email ID'] || ''
-      );
-    }
   };
 
   const handleSubmitExistingLineUp = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!lineUpOpening) return;
+    setSubmitError(null);
     if (!selectedExistingCandidate) {
-      alert('Please search and select a candidate to line up.');
+      setSubmitError('Please search and select a candidate to line up.');
       return;
     }
 
@@ -289,7 +250,7 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
     const clientId = lineUpOpening.clientId || matchedClient?.clientId || '';
     const designation = lineUpOpening['Position / Role'];
 
-    const chosenHR = lineUpAssignedHR || selectedExistingCandidate['Assigned HR'] || (isRecruiterRole ? currentUser.name : '');
+    const chosenHR = lineUpAssignedHR || selectedExistingCandidate.assignedHR || (isRecruiterRole ? currentUser.name : '');
     const resolvedHR = resolveRecruiterByNameOrEmail(chosenHR, hrs, users);
 
     const ivCheck = validateInterviewSchedulingFields({
@@ -300,43 +261,38 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
       requireDate: true
     });
     if (!ivCheck.valid) {
-      alert(ivCheck.error);
+      setSubmitError(ivCheck.error || 'Please complete all required interview scheduling fields.');
       return;
     }
 
     try {
       setSubmitting(true);
       const hrName = resolvedHR?.hrName || chosenHR;
-      const hrEmail = resolvedHR?.hrEmail || selectedExistingCandidate['HR Email'] || currentUser.email;
+      const hrEmail = resolvedHR?.hrEmail || selectedExistingCandidate.hrEmail || currentUser.email;
 
       const patch: Partial<Candidate> = {
-        'Opening ID': lineUpOpening['Opening ID'],
         openingId: lineUpOpening['Opening ID'],
-        'Client Name': clientName,
+        clientName,
         ...(clientId ? { clientId } : {}),
-        'Designation Applied': designation,
-        'Assigned HR': hrName,
-        'HR Email': hrEmail,
+        designation,
+        assignedHR: hrName,
+        hrEmail,
         ...(resolvedHR?.uid ? { hrUid: resolvedHR.uid } : {}),
-        'Connect Status': 'Connect',
-        'Calling Disposition': 'Interested',
-        'Sub-Disposition': 'Interview Schedule',
-        'Call Status': 'Lineup',
-        'Pipeline Stage': 'Interview Scheduled',
-        'Interview Date': lineUpInterviewDate,
-        'Interview Status': 'Pending',
-        ...(lineUpNote.trim() ? { Remarks: lineUpNote.trim() } : {})
+        callingDisposition: 'Interested',
+        subDisposition: 'Interview Schedule',
+        callStatus: 'Lineup',
+        connectStatus: 'Connect',
+        pipelineStage: 'Interview Scheduled',
+        interviewDate: lineUpInterviewDate,
+        interviewStatus: 'Pending',
+        ...(lineUpNote.trim() ? { remarks: lineUpNote.trim() } : {})
       };
 
-      await api.updateCandidate(
-        selectedExistingCandidate['Candidate ID'],
-        patch,
-        selectedExistingCandidate['Record Version']
-      );
+      await api.updateCandidate(selectedExistingCandidate.candidateId, patch);
 
-      await api.scheduleInterview(selectedExistingCandidate['Candidate ID'], {
-        candidateName: selectedExistingCandidate['Candidate Name'],
-        mobile: selectedExistingCandidate['Mobile Number'],
+      await api.scheduleInterview(selectedExistingCandidate.candidateId, {
+        candidateName: selectedExistingCandidate.candidateName,
+        mobile: selectedExistingCandidate.mobile,
         designation,
         clientName,
         ...(clientId ? { clientId } : {}),
@@ -348,13 +304,10 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
         ...(lineUpNote.trim() ? { remarks: lineUpNote.trim() } : {})
       });
 
-      alert(
-        `${selectedExistingCandidate['Candidate Name']} (${selectedExistingCandidate['Candidate ID']}) lined up for ${designation} on ${formatDateDDMMYYYY(lineUpInterviewDate) || lineUpInterviewDate}.`
-      );
       onCandidateAdded();
       onClose();
     } catch (err: any) {
-      alert('Error lining up candidate: ' + (err?.message || 'Unknown error'));
+      setSubmitError('Error lining up candidate: ' + (err?.message || 'Unknown error'));
     } finally {
       setSubmitting(false);
     }
@@ -362,140 +315,127 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanedName = normalizePersonName(formData['Candidate Name']);
-    if (!cleanedName || !formData['Mobile Number']) {
-      alert('Candidate Name and Mobile Number are required.');
+    setSubmitError(null);
+    const cleanedName = normalizePersonName(formData.candidateName);
+    if (!cleanedName || !formData.mobile) {
+      setSubmitError('Candidate Name and Mobile Number are required.');
       return;
     }
 
-    const phoneDigits = normalizePhoneNumber(formData['Mobile Number']);
+    const phoneDigits = normalizePhoneNumber(formData.mobile);
     if (!isValidIndianMobile(phoneDigits)) {
-      alert('Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+      setSubmitError('Please enter a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
       return;
     }
 
-    const altPhoneRaw = String(formData['Alternate Mobile'] || '').trim();
+    const altPhoneRaw = String(formData.alternateMobile || '').trim();
     const altPhoneDigits = altPhoneRaw ? normalizePhoneNumber(altPhoneRaw) : '';
     if (altPhoneRaw && !isValidIndianMobile(altPhoneDigits)) {
-      alert('Alternate Mobile must be a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
+      setSubmitError('Alternate Mobile must be a valid 10-digit Indian mobile number starting with 6, 7, 8, or 9.');
       return;
     }
 
-    if (formData['Pipeline Stage'] === 'Interview Scheduled') {
+    // Strict hard block on duplicates (no override, no DUPLICATE_HOLD lead routing)
+    const liveDup = findCandidateDuplicateMatch({
+      mobile: phoneDigits,
+      altMobile: altPhoneDigits,
+      email: String(formData.email || ''),
+      existingCandidates: candidates
+    });
+    if (liveDup) {
+      await api.logDuplicateAttempt({
+        incomingName: cleanedName,
+        matchedCandidateId: liveDup.matchedCandidateId,
+        matchedCandidateName: liveDup.matchedCandidateName,
+        matchedOwnerHr: liveDup.matchedOwnerHr,
+        matchType: liveDup.matchField,
+        matchedValue: liveDup.matchedValue,
+        actionSource: 'ADD_CANDIDATE',
+        notes: liveDup.errorMessage
+      });
+      setSubmitError(liveDup.errorMessage);
+      return;
+    }
+
+    if (formData.pipelineStage === 'Interview Scheduled') {
       const ivCheck = validateInterviewSchedulingFields({
-        clientName: formData['Client Name'],
-        assignedHR: formData['Assigned HR'],
-        designation: formData['Designation Applied'],
-        interviewDate: formData['Interview Date'],
+        clientName: formData.clientName,
+        assignedHR: formData.assignedHR,
+        designation: formData.designation,
+        interviewDate: formData.interviewDate,
         requireDate: true
       });
       if (!ivCheck.valid) {
-        alert(ivCheck.error);
+        setSubmitError(ivCheck.error || 'Please complete all required interview scheduling fields.');
         return;
       }
     }
 
-    const autoStage = resolveAutoPipelineStage({
-      assignedHR: formData['Assigned HR'],
-      currentStage: formData['Pipeline Stage']
-    });
-    const nextStage = autoStage || formData['Pipeline Stage'];
+    const nextStage =
+      formData.assignedHR && (!formData.pipelineStage || formData.pipelineStage === 'Unassigned')
+        ? 'Assigned – Not Called'
+        : formData.pipelineStage || 'Unassigned';
+
     const payload: Partial<Candidate> = {
       ...formData,
-      'Candidate Name': cleanedName,
-      'Mobile Number': phoneDigits,
-      'Alternate Mobile': altPhoneDigits,
-      'Pipeline Stage': nextStage,
+      candidateName: cleanedName,
+      mobile: phoneDigits,
+      alternateMobile: altPhoneDigits,
+      pipelineStage: nextStage,
+      callingDisposition: formData.callingDisposition || 'Not Called',
       ...(nextStage === 'Interview Scheduled'
         ? {
-            'Sub-Disposition': 'Interview Schedule',
-            'Call Status': 'Lineup',
-            'Interview Status': formData['Interview Status'] || 'Pending'
+            callingDisposition: 'Interested',
+            subDisposition: 'Interview Schedule',
+            callStatus: 'Lineup',
+            connectStatus: 'Connect',
+            interviewStatus: formData.interviewStatus || 'Pending'
           }
-        : {}),
-      ...(shouldAutoConnectCandidate({ ...formData, 'Pipeline Stage': nextStage }) ? { 'Connect Status': 'Connect' } : {})
+        : {})
     };
-
-    const isSuperAdmin = currentUser.role === 'SUPER_ADMIN';
-    if (duplicateMatch && (!isSuperAdmin || !allowOverride)) {
-      try {
-        setSubmitting(true);
-        const leadRes = await api.submitLead({
-          'Request Type': 'DUPLICATE_HOLD',
-          'Candidate Name': cleanedName,
-          'Mobile Number': phoneDigits,
-          'Alternate Mobile': altPhoneDigits,
-          'Email ID': payload['Email ID'] || '',
-          Designation: payload['Designation Applied'] || '',
-          Location: payload['Current Location'] || '',
-          Experience: payload['Experience'] || '',
-          'Current Salary': payload['Current Salary'] || '',
-          'Expected Salary': payload['Expected Salary'] || '',
-          'Notice Period': payload['Notice Period'] || '',
-          Source: payload['Source'] || '',
-          'Client Name': payload['Client Name'] || '',
-          Remarks: payload['Remarks'] || '',
-          'Duplicate Of': duplicateMatch['Candidate ID'],
-          'Duplicate With HR': duplicateMatch['Assigned HR'] || '',
-          Industry: payload['Industry'] || ''
-        });
-        alert(
-          `Duplicate detected (${duplicateMatch['Candidate ID']}). Routed to Lead Approvals / Duplicate Hold queue (${leadRes.leadId}).`
-        );
-        onCandidateAdded();
-        onClose();
-      } catch (err: any) {
-        alert('Error submitting duplicate hold lead: ' + (err?.message || 'Unknown error'));
-      } finally {
-        setSubmitting(false);
-      }
-      return;
-    }
 
     try {
       setSubmitting(true);
       if (isRecruiterRole) {
-        const leadRes = await api.submitLead({
-          'Request Type': 'NEW_CANDIDATE',
-          'Candidate Name': cleanedName,
-          'Mobile Number': phoneDigits,
-          'Alternate Mobile': altPhoneDigits,
-          'Email ID': payload['Email ID'] || '',
-          Designation: payload['Designation Applied'] || '',
-          Location: payload['Current Location'] || '',
-          Experience: payload['Experience'] || '',
-          'Current Salary': payload['Current Salary'] || '',
-          'Expected Salary': payload['Expected Salary'] || '',
-          'Notice Period': payload['Notice Period'] || '',
-          Source: payload['Source'] || '',
-          'Client Name': payload['Client Name'] || '',
-          Remarks: payload['Remarks'] || '',
-          Industry: payload['Industry'] || ''
+        await api.submitLead({
+          requestType: 'NEW_CANDIDATE',
+          candidateName: cleanedName,
+          mobile: phoneDigits,
+          alternateMobile: altPhoneDigits,
+          email: payload.email || '',
+          designation: payload.designation || '',
+          location: payload.currentLocation || '',
+          experience: payload.experience || '',
+          currentSalary: payload.currentSalary || '',
+          expectedSalary: payload.expectedSalary || '',
+          noticePeriod: payload.noticePeriod || '',
+          source: payload.source || '',
+          clientName: payload.clientName || '',
+          remarks: payload.remarks || '',
+          industry: payload.industry || ''
         });
-        alert(`Lead ${leadRes.leadId} submitted for management approval!`);
       } else {
-        const res = await api.createCandidate(payload, allowOverride);
-        if (nextStage === 'Interview Scheduled' && payload['Interview Date']) {
+        const res = await api.createCandidate(payload);
+        if (nextStage === 'Interview Scheduled' && payload.interviewDate) {
           await api.scheduleInterview(res.candidateId, {
             candidateName: cleanedName,
             mobile: phoneDigits,
-            designation: payload['Designation Applied'] || '',
-            clientName: payload['Client Name'] || '',
+            designation: payload.designation || '',
+            clientName: payload.clientName || '',
             ...(payload.clientId ? { clientId: payload.clientId } : {}),
-            assignedHR: payload['Assigned HR'] || currentUser.name,
-            hrEmail: payload['HR Email'] || currentUser.email,
-            interviewDate: payload['Interview Date'],
+            assignedHR: payload.assignedHR || currentUser.name,
+            hrEmail: payload.hrEmail || currentUser.email,
+            interviewDate: payload.interviewDate,
             interviewStatus: 'Pending',
             rescheduleCount: 0
           });
         }
-        alert(`Candidate added successfully with ID ${res.candidateId}`);
       }
 
       onCandidateAdded();
       onClose();
     } catch (err: any) {
-      alert('Error adding candidate: ' + err.message);
+      setSubmitError(err?.message || 'Error adding candidate');
     } finally {
       setSubmitting(false);
     }
@@ -595,28 +535,28 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                 </div>
               ) : (
                 activeCandidatePool.map((c) => {
-                  const isPicked = selectedExistingId === c['Candidate ID'];
+                  const isPicked = selectedExistingId === c.candidateId;
                   return (
                     <button
-                      key={c['Candidate ID']}
+                      key={c.candidateId}
                       type="button"
-                      onClick={() => setSelectedExistingId(c['Candidate ID'])}
+                      onClick={() => setSelectedExistingId(c.candidateId)}
                       className={`w-full text-left px-3.5 py-2.5 flex items-center justify-between gap-2 transition-colors ${
                         isPicked ? 'bg-primary/10 border-l-4 border-l-primary' : 'hover:bg-muted/50'
                       }`}
                     >
                       <div className="min-w-0">
                         <div className="font-semibold text-foreground flex items-center gap-2">
-                          <span>{c['Candidate Name']}</span>
-                          <span className="text-[10px] font-mono text-muted-foreground">{c['Candidate ID']}</span>
+                          <span>{c.candidateName}</span>
+                          <span className="text-[10px] font-mono text-muted-foreground">{c.candidateId}</span>
                         </div>
                         <div className="text-[11px] text-muted-foreground truncate">
-                          {c['Mobile Number'] || 'No mobile'} · HR: {c['Assigned HR'] || 'Unassigned'}
-                          {c['Client Name'] ? ` · Client: ${c['Client Name']}` : ''}
+                          {c.mobile || 'No mobile'} · HR: {c.assignedHR || 'Unassigned'}
+                          {c.clientName ? ` · Client: ${c.clientName}` : ''}
                         </div>
                       </div>
                       <span className="text-[10px] font-semibold px-2 py-0.5 rounded-full bg-muted text-foreground shrink-0">
-                        {c['Pipeline Stage'] || 'Unassigned'}
+                        {c.pipelineStage || 'Unassigned'}
                       </span>
                     </button>
                   );
@@ -705,44 +645,51 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
               </div>
             )}
 
-            {duplicateMatch && (
-              <div className="px-6 py-3 bg-amber-50 dark:bg-amber-950/60 border-b border-amber-200 dark:border-amber-900 text-amber-900 dark:text-amber-200 text-xs flex items-start gap-3">
-                <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0 mt-0.5" />
-                <div className="flex-1">
-                  <div className="font-bold">Duplicate Candidate Match Detected ({matchField})!</div>
-                  <div className="mt-1 space-y-0.5 text-[11px]">
-                    <div>
-                      Existing Candidate:{' '}
-                      <strong>
-                        {duplicateMatch['Candidate Name']} ({duplicateMatch['Candidate ID']})
-                      </strong>
-                    </div>
-                    <div>
-                      Owner HR: <strong>{duplicateMatch['Assigned HR']}</strong> ({duplicateMatch['HR Email']})
-                    </div>
-                    <div>
-                      Client: <strong>{duplicateMatch['Client Name'] || 'None'}</strong> • Stage:{' '}
-                      <strong>{duplicateMatch['Pipeline Stage']}</strong>
-                    </div>
-                  </div>
+            {submitError && (
+              <div
+                role="alert"
+                className="px-6 py-3 bg-rose-50 dark:bg-rose-950/60 border-b border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-200 text-xs flex items-center justify-between gap-3"
+              >
+                <span className="font-semibold">{submitError}</span>
+                <button
+                  type="button"
+                  onClick={() => setSubmitError(null)}
+                  className="p-0.5 rounded hover:bg-rose-200/50 dark:hover:bg-rose-900/50"
+                  aria-label="Dismiss error"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
 
-                  {can(currentUser, 'duplicates.override') ? (
-                    <div className="mt-2 flex items-center gap-2">
-                      <input
-                        type="checkbox"
-                        id="override"
-                        checked={allowOverride}
-                        onChange={(e) => setAllowOverride(e.target.checked)}
-                        className="rounded border-amber-400 text-primary"
-                      />
-                      <label htmlFor="override" className="font-semibold cursor-pointer">
-                        Super Admin Override (Force-create duplicate and link to existing record)
-                      </label>
-                    </div>
-                  ) : (
-                    <div className="mt-1 font-semibold text-red-600 dark:text-red-400">
-                      Duplicate candidate detected. Only Super Admin has authority to override duplicate restrictions.
-                    </div>
+            {duplicateInfo && (
+              <div
+                role="alert"
+                className="px-6 py-3 bg-rose-50 dark:bg-rose-950/60 border-b border-rose-300 dark:border-rose-900 text-rose-900 dark:text-rose-200 text-xs flex items-start gap-3"
+              >
+                <AlertTriangle className="h-5 w-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                <div className="flex-1 space-y-1">
+                  <div className="font-bold text-rose-800 dark:text-rose-200">
+                    {duplicateInfo.errorMessage}
+                  </div>
+                  <div className="text-[11px] text-rose-700 dark:text-rose-300">
+                    Matched on <strong>{duplicateInfo.matchField}</strong> ({duplicateInfo.matchedValue}) · Client:{' '}
+                    <strong>{duplicateInfo.matchedCandidate.clientName || duplicateInfo.matchedCandidate['Client Name'] || 'None'}</strong> · Stage:{' '}
+                    <strong>{duplicateInfo.matchedCandidate.pipelineStage || 'Unassigned'}</strong>
+                  </div>
+                  {onViewExistingCandidate && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const targetId = duplicateInfo.matchedCandidateId;
+                        onClose();
+                        onViewExistingCandidate(targetId);
+                      }}
+                      className="mt-1 inline-flex items-center gap-1 font-semibold text-primary hover:underline"
+                    >
+                      <ExternalLink className="h-3 w-3" />
+                      View existing candidate ({duplicateInfo.matchedCandidateId})
+                    </button>
                   )}
                 </div>
               </div>
@@ -760,8 +707,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                     spellCheck={true}
                     required
                     placeholder="Full Name"
-                    value={formData['Candidate Name']}
-                    onChange={(e) => handleChange('Candidate Name', e.target.value)}
+                    value={formData.candidateName}
+                    onChange={(e) => handleChange('candidateName', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                   />
                 </div>
@@ -778,8 +725,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                     pattern="[6-9][0-9]{9}"
                     required
                     placeholder="10-digit mobile (starts with 6-9)"
-                    value={formData['Mobile Number']}
-                    onChange={(e) => handleChange('Mobile Number', e.target.value)}
+                    value={formData.mobile}
+                    onChange={(e) => handleChange('mobile', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground font-mono outline-none focus:ring-2 focus:ring-primary/20"
                   />
                 </div>
@@ -795,8 +742,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                     maxLength={10}
                     pattern="[6-9][0-9]{9}"
                     placeholder="Optional 10-digit mobile"
-                    value={formData['Alternate Mobile']}
-                    onChange={(e) => handleChange('Alternate Mobile', e.target.value)}
+                    value={formData.alternateMobile}
+                    onChange={(e) => handleChange('alternateMobile', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground font-mono outline-none focus:ring-2 focus:ring-primary/20"
                   />
                 </div>
@@ -806,8 +753,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                   <input
                     type="email"
                     placeholder="candidate@email.com"
-                    value={formData['Email ID']}
-                    onChange={(e) => handleChange('Email ID', e.target.value)}
+                    value={formData.email}
+                    onChange={(e) => handleChange('email', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                   />
                 </div>
@@ -822,9 +769,9 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                         value={
                           customDesignation
                             ? '__CUSTOM__'
-                            : openings.some((o) => o['Position / Role'] === formData['Designation Applied'])
-                            ? formData['Designation Applied']
-                            : formData['Designation Applied']
+                            : openings.some((o) => o['Position / Role'] === formData.designation)
+                            ? formData.designation
+                            : formData.designation
                             ? '__CUSTOM__'
                             : ''
                         }
@@ -832,18 +779,18 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                           const val = e.target.value;
                           if (val === '__CUSTOM__') {
                             setCustomDesignation(true);
-                            setFormData((prev) => ({ ...prev, 'Designation Applied': '' }));
+                            setFormData((prev) => ({ ...prev, designation: '' }));
                           } else {
                             setCustomDesignation(false);
                             const matchedOp = openings.find((o) => o['Position / Role'] === val);
                             setFormData((prev) => {
                               const next = {
                                 ...prev,
-                                'Designation Applied': val,
-                                'Opening ID': matchedOp ? matchedOp['Opening ID'] : prev['Opening ID']
+                                designation: val,
+                                openingId: matchedOp ? matchedOp['Opening ID'] : prev.openingId
                               };
-                              if (matchedOp && matchedOp['Client Name'] && !prev['Client Name']) {
-                                next['Client Name'] = matchedOp['Client Name'];
+                              if (matchedOp && matchedOp['Client Name'] && !prev.clientName) {
+                                next.clientName = matchedOp['Client Name'];
                                 const matchedClient = clients.find((c) => c.clientName === matchedOp['Client Name']);
                                 if (matchedClient) next.clientId = matchedClient.clientId;
                               }
@@ -866,8 +813,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                           type="text"
                           spellCheck={true}
                           placeholder="Type custom designation"
-                          value={formData['Designation Applied'] || ''}
-                          onChange={(e) => handleChange('Designation Applied', e.target.value)}
+                          value={formData.designation || ''}
+                          onChange={(e) => handleChange('designation', e.target.value)}
                           className="w-full px-3 py-2 rounded-lg border border-border bg-background text-xs text-foreground outline-none focus:ring-2 focus:ring-primary/20 animate-in fade-in"
                         />
                       )}
@@ -877,8 +824,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                       type="text"
                       spellCheck={true}
                       placeholder="e.g. MIS Executive"
-                      value={formData['Designation Applied'] || ''}
-                      onChange={(e) => handleChange('Designation Applied', e.target.value)}
+                      value={formData.designation || ''}
+                      onChange={(e) => handleChange('designation', e.target.value)}
                       className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                     />
                   )}
@@ -888,13 +835,13 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                   <label className="block text-xs font-semibold text-foreground mb-1">Client Name</label>
                   {clients && clients.length > 0 ? (
                     <select
-                      value={formData['Client Name'] || ''}
+                      value={formData.clientName || ''}
                       onChange={(e) => {
                         const selClient = e.target.value;
                         const matched = clients.find((c) => c.clientName === selClient);
                         setFormData((prev) => ({
                           ...prev,
-                          'Client Name': selClient,
+                          clientName: selClient,
                           clientId: matched?.clientId || ''
                         }));
                       }}
@@ -912,8 +859,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                       type="text"
                       spellCheck={true}
                       placeholder="e.g. Basecop Luxury"
-                      value={formData['Client Name'] || ''}
-                      onChange={(e) => handleChange('Client Name', e.target.value)}
+                      value={formData.clientName || ''}
+                      onChange={(e) => handleChange('clientName', e.target.value)}
                       className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                     />
                   )}
@@ -923,8 +870,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                   <div>
                     <label className="block text-xs font-semibold text-foreground mb-1">Assigned HR</label>
                     <select
-                      value={formData['Assigned HR'] || ''}
-                      onChange={(e) => handleChange('Assigned HR', e.target.value)}
+                      value={formData.assignedHR || ''}
+                      onChange={(e) => handleChange('assignedHR', e.target.value)}
                       className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                     >
                       <option value="">Unassigned</option>
@@ -940,8 +887,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                 <div>
                   <label className="block text-xs font-semibold text-foreground mb-1">Pipeline Stage</label>
                   <select
-                    value={formData['Pipeline Stage'] || 'Unassigned'}
-                    onChange={(e) => handleChange('Pipeline Stage', e.target.value)}
+                    value={formData.pipelineStage || 'Unassigned'}
+                    onChange={(e) => handleChange('pipelineStage', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                   >
                     {PIPELINE_STAGES.map((st) => (
@@ -952,13 +899,13 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                   </select>
                 </div>
 
-                {formData['Pipeline Stage'] === 'Interview Scheduled' && (
+                {formData.pipelineStage === 'Interview Scheduled' && (
                   <div>
                     <label className="block text-xs font-semibold text-foreground mb-1">Interview Date * (dd/mm/yyyy)</label>
                     <DateInputIN
                       required
-                      value={formData['Interview Date'] || ''}
-                      onChange={(iso) => handleChange('Interview Date', iso)}
+                      value={formData.interviewDate || ''}
+                      onChange={(iso) => handleChange('interviewDate', iso)}
                       className="px-3 py-2 rounded-lg border border-primary bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                     />
                   </div>
@@ -972,8 +919,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                     type="text"
                     spellCheck={true}
                     placeholder="City / Area"
-                    value={formData['Current Location']}
-                    onChange={(e) => handleChange('Current Location', e.target.value)}
+                    value={formData.currentLocation}
+                    onChange={(e) => handleChange('currentLocation', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                   />
                 </div>
@@ -984,8 +931,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                     type="text"
                     spellCheck={true}
                     placeholder="e.g. 2 Years"
-                    value={formData['Experience']}
-                    onChange={(e) => handleChange('Experience', e.target.value)}
+                    value={formData.experience}
+                    onChange={(e) => handleChange('experience', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                   />
                 </div>
@@ -999,8 +946,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                     type="number"
                     min={0}
                     placeholder="e.g. 20000"
-                    value={formData['Current Salary']}
-                    onChange={(e) => handleChange('Current Salary', e.target.value)}
+                    value={formData.currentSalary}
+                    onChange={(e) => handleChange('currentSalary', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                   />
                 </div>
@@ -1014,8 +961,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                     type="number"
                     min={0}
                     placeholder="e.g. 25000"
-                    value={formData['Expected Salary']}
-                    onChange={(e) => handleChange('Expected Salary', e.target.value)}
+                    value={formData.expectedSalary}
+                    onChange={(e) => handleChange('expectedSalary', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                   />
                 </div>
@@ -1026,8 +973,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                     type="text"
                     spellCheck={true}
                     placeholder="e.g. Immediate / 15 Days"
-                    value={formData['Notice Period']}
-                    onChange={(e) => handleChange('Notice Period', e.target.value)}
+                    value={formData.noticePeriod}
+                    onChange={(e) => handleChange('noticePeriod', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                   />
                 </div>
@@ -1035,8 +982,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                 <div>
                   <label className="block text-xs font-semibold text-foreground mb-1">Source</label>
                   <select
-                    value={formData['Source']}
-                    onChange={(e) => handleChange('Source', e.target.value)}
+                    value={formData.source}
+                    onChange={(e) => handleChange('source', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                   >
                     {sources.map((s) => (
@@ -1050,8 +997,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                 <div className="sm:col-span-2">
                   <label className="block text-xs font-semibold text-foreground mb-1">Industry</label>
                   <select
-                    value={formData['Industry']}
-                    onChange={(e) => handleChange('Industry', e.target.value)}
+                    value={formData.industry}
+                    onChange={(e) => handleChange('industry', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none focus:ring-2 focus:ring-primary/20"
                   >
                     <option value="">Select Industry</option>
@@ -1069,8 +1016,8 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                     rows={2}
                     spellCheck={true}
                     placeholder="Any special remarks or background information..."
-                    value={formData['Remarks']}
-                    onChange={(e) => handleChange('Remarks', e.target.value)}
+                    value={formData.remarks}
+                    onChange={(e) => handleChange('remarks', e.target.value)}
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none resize-none focus:ring-2 focus:ring-primary/20"
                   />
                 </div>
@@ -1086,15 +1033,10 @@ export const AddCandidateModal: React.FC<AddCandidateModalProps> = ({
                 </button>
                 <button
                   type="submit"
-                  disabled={submitting}
-                  className="flex items-center gap-1.5 px-5 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 shadow-md shadow-primary/20"
+                  disabled={submitting || Boolean(duplicateInfo)}
+                  className="flex items-center gap-1.5 px-5 py-2 rounded-lg bg-primary text-primary-foreground text-xs font-semibold hover:bg-primary/90 disabled:opacity-50 disabled:cursor-not-allowed shadow-md shadow-primary/20"
                 >
-                  {duplicateMatch && (currentUser.role !== 'SUPER_ADMIN' || !allowOverride) ? (
-                    <>
-                      <Send className="h-3.5 w-3.5" />
-                      {submitting ? 'Submitting...' : 'Submit to Duplicate Hold'}
-                    </>
-                  ) : isRecruiterRole ? (
+                  {isRecruiterRole ? (
                     <>
                       <Send className="h-3.5 w-3.5" />
                       {submitting ? 'Submitting...' : 'Submit Lead for Approval'}

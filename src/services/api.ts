@@ -19,7 +19,8 @@ import { doc, getDoc, setDoc, updateDoc, collection, query, where, getDocs } fro
 import { auth, db, isFirebaseConfigured } from './firebase';
 import * as firestoreService from './firestoreService';
 import { ROLE_PERMISSIONS, can } from './permissions';
-import { formatDateTimeIST } from '../utils/formatters';
+import type { CandidateKeyField } from '../utils/candidateKeys';
+import type { DispositionRule } from '../utils/dispositionRules';
 import type {
   Candidate,
   Client,
@@ -59,7 +60,10 @@ class ApiClient {
     onAuthStateChanged(auth, async (fbUser: FirebaseUser | null) => {
       if (fbUser && fbUser.email) {
         try {
-          const profile = await this.fetchUserProfile(fbUser.uid, fbUser.email);
+          const [profile, token] = await Promise.all([
+            this.fetchUserProfile(fbUser.uid, fbUser.email),
+            fbUser.getIdToken()
+          ]);
           if (profile && profile.status === 'Inactive') {
             await signOut(auth);
             this.currentUser = {
@@ -84,7 +88,7 @@ class ApiClient {
               email: fbUser.email,
               name: profile?.name || fbUser.displayName || 'NovaPulse User',
               role: resolvedRole,
-              token: await fbUser.getIdToken(),
+              token,
               permissions: ROLE_PERMISSIONS[resolvedRole] || [],
               teamRecruiterEmails: teamEmails,
               must_change_password: Boolean(profile?.must_change_password)
@@ -99,7 +103,7 @@ class ApiClient {
               email: fbUser.email,
               name: 'Super Administrator',
               role: 'SUPER_ADMIN',
-              token: await fbUser.getIdToken(),
+              token: await fbUser.getIdToken().catch(() => ''),
               permissions: ROLE_PERMISSIONS['SUPER_ADMIN'],
               must_change_password: false
             };
@@ -235,18 +239,17 @@ class ApiClient {
           ? await this.fetchManagerTeam(emailToUse, (profile as any)?.teamRecruiterEmails)
           : (profile as any)?.teamRecruiterEmails;
 
-      // Audit Log
+      // Audit Log (only recorded on explicit login)
       await firestoreService.logAuditEntry({
-        Timestamp: formatDateTimeIST(new Date()),
-        'Candidate ID': 'AUTH',
-        'Candidate Name': emailToUse,
-        'Previous Value': 'Unauthenticated',
-        'New Value': `Login Success (${role})`,
-        Action: 'LOGIN_SUCCESS',
-        'Updated By': emailToUse,
-        'HR Name': profile?.name || 'User',
-        'Source Spreadsheet': 'USERS',
-        'Action Type': 'SECURITY'
+        candidateId: 'AUTH',
+        candidateName: emailToUse,
+        previousValue: 'Unauthenticated',
+        newValue: `Login Success (${role})`,
+        action: 'LOGIN_SUCCESS',
+        updatedBy: emailToUse,
+        hrName: profile?.name || 'User',
+        entity: 'users',
+        actionType: 'SECURITY'
       });
 
       this.currentUser = {
@@ -567,15 +570,12 @@ class ApiClient {
     return firestoreService.getHealthConfigFromFirestore();
   }
 
-  async updateHealthLastKnownCounts(
-    counts: { candidates: number; interviews: number; joinings: number; hrs: number },
-    forceReset = false
-  ) {
-    return firestoreService.updateHealthLastKnownCounts(counts, this.currentUser.email, forceReset);
+  async getDispositionRules() {
+    return firestoreService.getDispositionRulesFromFirestore();
   }
 
-  async relinkOrphanRecord(type: 'interview' | 'joining', recordId: string, newCandidateId: string) {
-    return firestoreService.relinkOrphanRecordInFirestore(type, recordId, newCandidateId, this.currentUser);
+  async saveDispositionRules(rules: DispositionRule[]) {
+    return firestoreService.saveDispositionRulesInFirestore(rules, this.currentUser);
   }
 
   async exportFullBackup() {
@@ -594,13 +594,30 @@ class ApiClient {
     return firestoreService.getCandidateByIdFromFirestore(candidateId, this.currentUser);
   }
 
-  async createCandidate(candidateData: Partial<Candidate>, allowDuplicateOverride: boolean = false) {
+  async createCandidate(candidateData: Partial<Candidate>) {
     const newCandidate = await firestoreService.addCandidateToFirestore(candidateData, this.currentUser);
     return {
       success: true,
-      candidateId: newCandidate['Candidate ID'],
+      candidateId: newCandidate.candidateId,
       candidate: newCandidate
     };
+  }
+
+  async logDuplicateAttempt(entry: {
+    incomingCandidateId?: string;
+    incomingName?: string;
+    matchedCandidateId: string;
+    matchedCandidateName?: string;
+    matchedOwnerHr?: string;
+    matchType: CandidateKeyField;
+    matchedValue: string;
+    actionSource: 'ADD_CANDIDATE' | 'EDIT_CANDIDATE' | 'CSV_IMPORT' | 'ATOMIC_TX';
+    notes?: string;
+  }) {
+    return firestoreService.logDuplicateAttemptToFirestore({
+      ...entry,
+      detectedBy: this.currentUser.email
+    });
   }
 
   async reserveCandidateIds(count: number = 1): Promise<string[]> {
@@ -617,7 +634,7 @@ class ApiClient {
 
   async bulkImportCandidates(
     toCreate: Candidate[],
-    toUpdate: { candidateId: string; patch: Partial<Candidate> }[],
+    toUpdate: { candidateId: string; patch: Partial<Candidate>; rowNumber?: number; raw?: Record<string, any> }[],
     onProgress?: (progress: { current: number; total: number; percent: number }) => void,
     options?: { duplicateLogs?: Partial<DuplicateLogEntry>[] }
   ) {
@@ -630,7 +647,7 @@ class ApiClient {
     );
   }
 
-  async updateCandidate(candidateId: string, patch: Partial<Candidate>, recordVersion: string | number) {
+  async updateCandidate(candidateId: string, patch: Partial<Candidate>, _recordVersion?: string | number) {
     const updated = await firestoreService.updateCandidateInFirestore(candidateId, patch, this.currentUser);
     return {
       success: true,
@@ -662,8 +679,8 @@ class ApiClient {
       }
 
       const hrPatch: Partial<Candidate> = {
-        'Assigned HR': resolvedHrName,
-        'HR Email': resolvedHrEmail,
+        assignedHR: resolvedHrName,
+        hrEmail: resolvedHrEmail,
         ...(payload.hrUid ? { hrUid: payload.hrUid } : {})
       };
 
@@ -679,14 +696,14 @@ class ApiClient {
         throw new Error('Cannot change client: target Client Name is required.');
       }
       for (const id of candidateIds) {
-        await firestoreService.updateCandidateInFirestore(id, { 'Client Name': clientName }, this.currentUser);
+        await firestoreService.updateCandidateInFirestore(id, { clientName }, this.currentUser);
       }
       return { success: true, count: candidateIds.length };
     }
 
     if (actionType === 'ARCHIVE') {
       for (const id of candidateIds) {
-        await firestoreService.updateCandidateInFirestore(id, { 'Record Status': 'Archived' }, this.currentUser);
+        await firestoreService.updateCandidateInFirestore(id, { recordStatus: 'Archived' }, this.currentUser);
       }
       return { success: true, count: candidateIds.length };
     }
@@ -763,19 +780,19 @@ class ApiClient {
 
   async getLeads(status?: string) {
     const leads = await firestoreService.getLeadsFromFirestore();
-    return { leads: status ? leads.filter((l) => l.Status === status) : leads };
+    return { leads: status ? leads.filter((l) => l.status === status) : leads };
   }
 
   async submitLead(leadData: Partial<LeadItem>) {
     const created = await firestoreService.submitLeadToFirestore(leadData, this.currentUser);
     return {
       success: true,
-      leadId: created['Lead ID'],
+      leadId: created.leadId,
       lead: created
     };
   }
 
-  async approveLead(leadId: string, assignToHR?: { name: string; email: string }, adminNote?: string) {
+  async approveLead(leadId: string, _assignToHR?: { name: string; email: string }, _adminNote?: string) {
     await firestoreService.approveLeadInFirestore(leadId, this.currentUser);
     return { success: true };
   }
@@ -785,12 +802,12 @@ class ApiClient {
     return { success: true };
   }
 
-  async mergeLead(leadId: string, targetCandidateId: string, adminNote?: string) {
+  async mergeLead(leadId: string, _targetCandidateId: string, _adminNote?: string) {
     await firestoreService.approveLeadInFirestore(leadId, this.currentUser);
     return { success: true };
   }
 
-  async getDashboard(month?: string): Promise<DashboardMetrics> {
+  async getDashboard(_month?: string): Promise<DashboardMetrics> {
     return firestoreService.computeDashboardFromFirestore(this.currentUser);
   }
 
@@ -802,9 +819,9 @@ class ApiClient {
   async addHR(hrData: { hrName: string; hrEmail: string }) {
     const created = await firestoreService.addHRToFirestore(
       {
-        'HR Name': hrData.hrName,
-        'HR Email': hrData.hrEmail,
-        'Active Status': 'Active'
+        hrName: hrData.hrName,
+        hrEmail: hrData.hrEmail,
+        activeStatus: 'Active'
       },
       this.currentUser
     );
@@ -921,12 +938,6 @@ class ApiClient {
       { merge: true }
     );
     return { success: true };
-  }
-
-  // ==================== ONE-TIME LOCAL DATA MIGRATION ====================
-
-  async importLocalDataToFirestore() {
-    return firestoreService.importLocalDataToFirestore(this.currentUser);
   }
 }
 

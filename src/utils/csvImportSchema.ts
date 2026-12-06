@@ -1,5 +1,5 @@
 /**
- * NovaPulse CRM - CSV Import Standard Schema & Column Mapping Definitions
+ * NovaPulse CRM - CSV Import Standard Schema & Column Mapping Definitions (camelCase keys)
  */
 
 export interface StandardFieldDef {
@@ -11,109 +11,119 @@ export interface StandardFieldDef {
 
 export const STANDARD_FIELDS: StandardFieldDef[] = [
   {
-    key: 'Candidate ID',
+    key: 'candidateId',
     label: 'Candidate ID (Preserve / Upsert)',
     aliases: ['candidateid', 'cand_id', 'npid', 'recordid', 'id']
   },
   {
-    key: 'Candidate Name',
+    key: 'candidateName',
     label: 'Candidate Name',
     required: true,
     aliases: ['candidatename', 'name', 'fullname', 'candidate']
   },
   {
-    key: 'Mobile Number',
+    key: 'mobile',
     label: 'Mobile Number',
     required: true,
     aliases: ['mobilenumber', 'mobile', 'phone', 'phonenumber', 'contact', 'contactnumber', 'primarymobile']
   },
   {
-    key: 'Alternate Mobile',
+    key: 'alternateMobile',
     label: 'Alternate Mobile',
     aliases: ['alternatemobile', 'alternatephone', 'altmobile', 'altphone', 'secondarymobile', 'secondaryphone', 'otherphone']
   },
   {
-    key: 'Email ID',
+    key: 'email',
     label: 'Email ID',
     aliases: ['emailid', 'email', 'mail', 'emailaddress', 'e-mail']
   },
   {
-    key: 'Designation Applied',
+    key: 'designation',
     label: 'Designation Applied',
     aliases: ['designationapplied', 'designation', 'role', 'position', 'jobrole', 'jobtitle', 'appliedfor', 'department', 'profile']
   },
   {
-    key: 'Current Location',
+    key: 'currentLocation',
     label: 'Current Location',
     aliases: ['currentlocation', 'location', 'city', 'currentcity', 'residence']
   },
   {
-    key: 'Experience',
+    key: 'experience',
     label: 'Experience',
     aliases: ['experience', 'exp', 'totalexp', 'totalexperience', 'workexp', 'workexperience', 'yrsofexp']
   },
   {
-    key: 'Current Salary',
+    key: 'currentSalary',
     label: 'Current Salary',
     aliases: ['currentsalary', 'currentctc', 'ctc', 'presentsalary', 'salary']
   },
   {
-    key: 'Expected Salary',
+    key: 'expectedSalary',
     label: 'Expected Salary',
     aliases: ['expectedsalary', 'expectedctc', 'ectc', 'expctc']
   },
   {
-    key: 'Notice Period',
+    key: 'noticePeriod',
     label: 'Notice Period',
     aliases: ['noticeperiod', 'notice', 'np', 'noticeperioddays']
   },
   {
-    key: 'Source',
+    key: 'source',
     label: 'Source',
     aliases: ['source', 'candidatesource', 'portal', 'leadsource', 'channel']
   },
   {
-    key: 'Client Name',
+    key: 'clientName',
     label: 'Client Name',
     aliases: ['clientname', 'client', 'company', 'companyname', 'organization', 'account', 'process', 'employer']
   },
   {
-    key: 'Assigned HR',
+    key: 'assignedHR',
     label: 'Assigned HR',
     aliases: ['assignedhr', 'hr', 'recruiter', 'assignedrecruiter', 'hrname', 'recruitername', 'owner', 'assignedto']
   },
   {
-    key: 'HR Email',
+    key: 'hrEmail',
     label: 'HR Email',
     aliases: ['hremail', 'recruiteremail', 'emailhr', 'owneremail']
   },
   {
-    key: 'Pipeline Stage',
+    key: 'callingDisposition',
+    label: 'Calling Disposition',
+    aliases: ['callingdisposition', 'disposition']
+  },
+  {
+    key: 'subDisposition',
+    label: 'Sub-Disposition',
+    aliases: ['subdisposition']
+  },
+  {
+    key: 'pipelineStage',
     label: 'Pipeline Stage',
     aliases: ['pipelinestage', 'stage', 'status', 'candidatestatus', 'pipelinestatus']
   },
   {
-    key: 'Connect Status',
+    key: 'connectStatus',
     label: 'Connect Status',
     aliases: ['connectstatus', 'connect']
   },
   {
-    key: 'Interview Date',
+    key: 'interviewDate',
     label: 'Interview Date',
     aliases: ['interviewdate', 'lineupdate']
   },
   {
-    key: 'Joining Date',
+    key: 'joiningDate',
     label: 'Joining Date',
     aliases: ['joiningdate', 'doj']
   },
   {
-    key: 'Remarks',
+    key: 'remarks',
     label: 'Remarks',
     aliases: ['remarks', 'notes', 'comments', 'feedback', 'remark']
   },
   {
-    key: 'Industry',
+    key: 'industry',
     label: 'Industry',
     aliases: ['industry', 'industrysector', 'domain', 'sector', 'vertical', 'category']
   }

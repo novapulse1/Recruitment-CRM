@@ -6,13 +6,12 @@ import { validateAndNormalizeCsvRows, buildCsvImportPlan, chunkArray } from '../
 describe('CSV Import Engine (ID preservation, Upsert, Validation & Normalization)', () => {
   const existingCandidates: Candidate[] = [
     {
-      'Candidate ID': 'NP-CAN-000043',
-      'Candidate Name': 'Deepak Kumar',
-      'Mobile Number': '9876543210',
-      'Alternate Mobile': '',
-      'Email ID': 'deepak@example.com',
-      'Pipeline Stage': 'Interested',
-      'Record Version': 2
+      candidateId: 'NP-CAN-000043',
+      candidateName: 'Deepak Kumar',
+      mobile: '9876543210',
+      alternateMobile: '',
+      email: 'deepak@example.com',
+      pipelineStage: 'Interested'
     } as Candidate
   ];
 
@@ -21,13 +20,13 @@ describe('CSV Import Engine (ID preservation, Upsert, Validation & Normalization
   ];
 
   const mapping: Record<string, string> = {
-    'Candidate ID': 'Candidate ID',
-    'Candidate Name': 'Candidate Name',
-    'Mobile Number': 'Mobile Number',
-    'Email ID': 'Email ID',
-    'Role': 'Designation Applied',
-    'Client Name': 'Client Name',
-    'Connect Status': 'Connect Status'
+    'Candidate ID': 'candidateId',
+    'Candidate Name': 'candidateName',
+    'Mobile Number': 'mobile',
+    'Email ID': 'email',
+    'Role': 'designation',
+    'Client Name': 'clientName',
+    'Connect Status': 'connectStatus'
   };
 
   it('preserves valid non-existent Candidate IDs and only marks rows without IDs as needing ID reservation', () => {
@@ -59,20 +58,19 @@ describe('CSV Import Engine (ID preservation, Upsert, Validation & Normalization
       allowedRoles: ['Telecalling / Inside Sales', 'Business Development Associate']
     });
 
-    assert.strictEqual(validated[0].extracted['Candidate Name'], 'Manpreet Kour');
-    assert.strictEqual(validated[0].extracted['Designation Applied'], 'Telecalling / Inside Sales');
-    assert.strictEqual(validated[0].extracted['Connect Status'], 'Not Connect');
-    assert.strictEqual(validated[1].extracted['Designation Applied'], 'Business Development Associate');
+    assert.strictEqual(validated[0].extracted.candidateName, 'Manpreet Kour');
+    assert.strictEqual(validated[0].extracted.designation, 'Telecalling / Inside Sales');
+    assert.strictEqual(validated[0].extracted.connectStatus, 'Not Connect');
+    assert.strictEqual(validated[1].extracted.designation, 'Business Development Associate');
 
     const plan = buildCsvImportPlan({
       validatedRows: validated,
-      duplicateStrategy: 'skip',
       clients,
       detectedByEmail: 'admin@novapulse.co.in'
     });
 
     assert.strictEqual(plan.toCreateWithPreservedId.length, 1);
-    assert.strictEqual(plan.toCreateWithPreservedId[0]['Candidate ID'], 'NP-CAN-000012');
+    assert.strictEqual(plan.toCreateWithPreservedId[0].candidateId, 'NP-CAN-000012');
     assert.strictEqual(plan.toCreateNeedingNewId.length, 1);
     assert.strictEqual(plan.highestImportedIdNum, 12);
   });
@@ -111,7 +109,6 @@ describe('CSV Import Engine (ID preservation, Upsert, Validation & Normalization
 
     const plan = buildCsvImportPlan({
       validatedRows: validated,
-      duplicateStrategy: 'skip',
       clients,
       detectedByEmail: 'admin@novapulse.co.in'
     });
@@ -120,48 +117,78 @@ describe('CSV Import Engine (ID preservation, Upsert, Validation & Normalization
     assert.strictEqual(plan.toUpdate[0].candidateId, 'NP-CAN-000043');
     assert.strictEqual(plan.updatedByIdCount, 1);
     assert.strictEqual(plan.toCreateWithPreservedId.length, 1);
-    assert.strictEqual(plan.toCreateWithPreservedId[0]['Candidate ID'], 'NP-CAN-000250');
+    assert.strictEqual(plan.toCreateWithPreservedId[0].candidateId, 'NP-CAN-000250');
     assert.strictEqual(plan.highestImportedIdNum, 250);
   });
 
-  it('detects invalid mobile, email, Candidate ID format and logs phone/email duplicates', () => {
+  it('detects invalid mobile, email, Candidate ID format, cross-field Alternate Mobile duplicates, in-file duplicates, and builds rejectedRows + duplicateLogs', () => {
     const rawRows = [
       {
         'Candidate ID': 'BAD-ID',
         'Candidate Name': 'Invalid Row',
         'Mobile Number': '12345',
+        'Alternate Mobile': '',
         'Email ID': 'not-an-email'
       },
       {
         'Candidate ID': '',
         'Candidate Name': 'Deepak Clone',
-        'Mobile Number': '9876543210',
+        'Mobile Number': '+91 9876543210',
+        'Alternate Mobile': '',
         'Email ID': 'clone@example.com'
+      },
+      {
+        'Candidate ID': '',
+        'Candidate Name': 'Alt Phone Match',
+        'Mobile Number': '9811111111',
+        'Alternate Mobile': '09876543210',
+        'Email ID': 'altmatch@example.com'
+      },
+      {
+        'Candidate ID': '',
+        'Candidate Name': 'First In File',
+        'Mobile Number': '9855566677',
+        'Alternate Mobile': '',
+        'Email ID': 'first@example.com'
+      },
+      {
+        'Candidate ID': '',
+        'Candidate Name': 'Second In File',
+        'Mobile Number': '919855566677',
+        'Alternate Mobile': '',
+        'Email ID': 'second@example.com'
       }
     ];
 
+    const extendedMapping = { ...mapping, 'Alternate Mobile': 'alternateMobile' };
     const validated = validateAndNormalizeCsvRows({
       rawRows,
-      columnMapping: mapping,
+      columnMapping: extendedMapping,
       existingCandidates
     });
 
     assert.strictEqual(validated[0].status, 'Error');
     assert.ok(validated[0].errorMessages.length >= 3);
     assert.strictEqual(validated[1].status, 'Duplicate');
+    assert.strictEqual(validated[2].status, 'Duplicate');
+    assert.strictEqual(validated[2].duplicateMatchType, 'Alternate Mobile');
+    assert.strictEqual(validated[3].status, 'Ready');
+    assert.strictEqual(validated[4].status, 'Duplicate');
 
     const plan = buildCsvImportPlan({
       validatedRows: validated,
-      duplicateStrategy: 'skip',
       clients,
       detectedByEmail: 'admin@novapulse.co.in'
     });
 
     assert.strictEqual(plan.invalidCount, 1);
-    assert.strictEqual(plan.duplicateByPhoneOrEmailCount, 1);
-    assert.strictEqual(plan.duplicateLogs.length, 1);
-    assert.strictEqual(plan.duplicateLogs[0]['Matched Candidate ID'], 'NP-CAN-000043');
-    assert.strictEqual(plan.duplicateLogs[0]['Match Type'], 'Mobile Number');
+    assert.strictEqual(plan.duplicateByPhoneOrEmailCount, 3);
+    assert.strictEqual(plan.rejectedRows.length, 4);
+    assert.strictEqual(plan.duplicateLogs.length, 3);
+    assert.strictEqual(plan.duplicateLogs[0].matchedCandidateId, 'NP-CAN-000043');
+    assert.strictEqual(plan.duplicateLogs[0].decision, 'REJECTED');
+    assert.strictEqual(plan.toCreate.length, 1);
+    assert.strictEqual(plan.toCreate[0].candidateName, 'First In File');
   });
 
   it('chunks arrays into batches of 30 and 450 cleanly', () => {
@@ -200,8 +227,8 @@ describe('CSV Import Engine (ID preservation, Upsert, Validation & Normalization
 
     const extendedMapping = {
       ...mapping,
-      'Assigned HR': 'Assigned HR',
-      'Calling Disposition': 'Calling Disposition'
+      'Assigned HR': 'assignedHR',
+      'Calling Disposition': 'callingDisposition'
     };
 
     const validated = validateAndNormalizeCsvRows({
@@ -210,20 +237,19 @@ describe('CSV Import Engine (ID preservation, Upsert, Validation & Normalization
       existingCandidates,
       availableClientNames: ['HDFC Bank'],
       uniqueHRs: ['Ayushi Thapa'],
-      hrs: [{ 'HR ID': 'HR-1', 'HR Name': 'Ayushi Thapa', 'HR Email': 'ayushithapa58@gmail.com', 'Active Status': 'Active' } as HRRecord],
+      hrs: [{ hrId: 'HR-1', hrName: 'Ayushi Thapa', hrEmail: 'ayushithapa58@gmail.com', activeStatus: 'Active' } as HRRecord],
       allowedRoles: ['Telecaller']
     });
 
-    assert.strictEqual(validated[0].extracted['Candidate Name'], 'Ritu Sharma');
-    assert.strictEqual(validated[0].extracted['HR Email'], 'ayushithapa58@gmail.com');
-    assert.strictEqual(validated[0].extracted['Pipeline Stage'], 'Assigned – Not Called');
-    assert.strictEqual(validated[0].extracted['Connect Status'], 'Connect');
+    assert.strictEqual(validated[0].extracted.candidateName, 'Ritu Sharma');
+    assert.strictEqual(validated[0].extracted.hrEmail, 'ayushithapa58@gmail.com');
+    assert.strictEqual(validated[0].extracted.pipelineStage, 'Interested');
+    assert.strictEqual(validated[0].extracted.connectStatus, 'Connect');
 
-    assert.strictEqual(validated[1].extracted['Pipeline Stage'], 'Unassigned');
+    assert.strictEqual(validated[1].extracted.pipelineStage, 'Unassigned');
 
     const plan = buildCsvImportPlan({
       validatedRows: validated,
-      duplicateStrategy: 'skip',
       clients,
       detectedByEmail: 'admin@novapulse.co.in'
     });

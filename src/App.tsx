@@ -1,19 +1,9 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { Suspense, lazy, useState, useEffect, useMemo, useRef, useCallback } from 'react';
 import { AlertCircle, RefreshCw, X } from 'lucide-react';
 import { Sidebar } from './components/Sidebar';
 import { Header } from './components/Header';
-import { DashboardView } from './components/DashboardView';
-import { CandidatesView } from './components/CandidatesView';
 import { CandidateDrawer } from './components/CandidateDrawer';
 import { AddCandidateModal } from './components/AddCandidateModal';
-import { OpeningsView } from './components/OpeningsView';
-import { ClientsView } from './components/ClientsView';
-import { InterviewsView } from './components/InterviewsView';
-import { ReportsView } from './components/ReportsView';
-import { LeadApprovalsView } from './components/LeadApprovalsView';
-import { JoiningsBillingView } from './components/JoiningsBillingView';
-import { AdminSettingsView } from './components/AdminSettingsView';
-import { RBACManagementView } from './components/RBACManagementView';
 import { AccessDenied } from './components/AccessDenied';
 import { GlobalSearchModal } from './components/GlobalSearchModal';
 import { LoginPage } from './components/LoginPage';
@@ -22,6 +12,17 @@ import { InactivityWarningModal } from './components/InactivityWarningModal';
 import { ChangePasswordModal } from './components/ChangePasswordModal';
 import { FirebaseConfigMissing } from './components/FirebaseConfigMissing';
 import { ErrorBoundary } from './components/ErrorBoundary';
+
+const DashboardView = lazy(() => import('./components/DashboardView').then((m) => ({ default: m.DashboardView })));
+const CandidatesView = lazy(() => import('./components/CandidatesView').then((m) => ({ default: m.CandidatesView })));
+const OpeningsView = lazy(() => import('./components/OpeningsView').then((m) => ({ default: m.OpeningsView })));
+const ClientsView = lazy(() => import('./components/ClientsView').then((m) => ({ default: m.ClientsView })));
+const InterviewsView = lazy(() => import('./components/InterviewsView').then((m) => ({ default: m.InterviewsView })));
+const ReportsView = lazy(() => import('./components/ReportsView').then((m) => ({ default: m.ReportsView })));
+const LeadApprovalsView = lazy(() => import('./components/LeadApprovalsView').then((m) => ({ default: m.LeadApprovalsView })));
+const JoiningsBillingView = lazy(() => import('./components/JoiningsBillingView').then((m) => ({ default: m.JoiningsBillingView })));
+const AdminSettingsView = lazy(() => import('./components/AdminSettingsView').then((m) => ({ default: m.AdminSettingsView })));
+const RBACManagementView = lazy(() => import('./components/RBACManagementView').then((m) => ({ default: m.RBACManagementView })));
 import { isFirebaseConfigured } from './services/firebase';
 import { api } from './services/api';
 import { can, canAccessModule } from './services/permissions';
@@ -118,9 +119,6 @@ export const App: React.FC = () => {
   const [loading, setLoading] = useState(false);
   const [loadErrors, setLoadErrors] = useState<string[]>([]);
   const [integrityReport, setIntegrityReport] = useState<DataIntegrityReport | null>(null);
-  const [isOrphanRepairOpen, setIsOrphanRepairOpen] = useState(false);
-  const [relinkTargets, setRelinkTargets] = useState<Record<string, string>>({});
-  const [relinkingId, setRelinkingId] = useState<string | null>(null);
   const [livePendingLeadsCount, setLivePendingLeadsCount] = useState<number | null>(null);
   const inFlightLoadRef = useRef(false);
   const loadedUserKeyRef = useRef<string>('');
@@ -339,18 +337,6 @@ export const App: React.FC = () => {
           errors.push(
             `Data Integrity Warning: Candidate count dropped by ${integrity.candidateDropAlert.dropPercent}% (${integrity.candidateDropAlert.currentCount} vs ${integrity.candidateDropAlert.previousCount} baseline). Verify Firestore or restore from backup before modifying baselines.`
           );
-        } else if (
-          isGlobalScopeAdmin &&
-          results[1].status === 'fulfilled' &&
-          activeCount > 0
-        ) {
-          // Safe baseline update (blocked automatically inside firestoreService if count dropped >20%)
-          api.updateHealthLastKnownCounts({
-            candidates: activeCount,
-            interviews: loadedInterviews.length,
-            joinings: loadedJoinings.length,
-            hrs: loadedHrs.length
-          });
         }
 
         if (
@@ -480,20 +466,19 @@ export const App: React.FC = () => {
     );
     setLineUpOpening(op);
     setLineUpInitialData({
-      'Opening ID': op['Opening ID'],
       openingId: op['Opening ID'],
-      'Client Name': matchedClient?.clientName || op['Client Name'],
+      clientName: matchedClient?.clientName || op['Client Name'],
       clientId: op.clientId || matchedClient?.clientId || '',
-      'Designation Applied': op['Position / Role'],
-      'Current Location': '',
-      'Pipeline Stage': 'Interview Scheduled'
+      designation: op['Position / Role'],
+      currentLocation: '',
+      pipelineStage: 'Interview Scheduled'
     });
     setIsAddModalOpen(true);
   };
 
   const handleCandidateUpdated = (updated: Candidate) => {
     setCandidates((prev) =>
-      prev.map((c) => (c['Candidate ID'] === updated['Candidate ID'] ? updated : c))
+      prev.map((c) => (c.candidateId === updated.candidateId ? updated : c))
     );
   };
 
@@ -501,6 +486,11 @@ export const App: React.FC = () => {
     setCurrentUser(user);
     setAuthLoading(false);
     const validTabs = ['dashboard', 'candidates', 'openings', 'clients', 'interviews', 'reports', 'leads', 'joinings', 'admin', 'rbac'];
+    const currentPathTab = (window.location.pathname || '/').replace(/^\/+/, '').split('/')[0];
+    if (currentPathTab && validTabs.includes(currentPathTab) && canAccessModule(user, currentPathTab)) {
+      setActiveTab(currentPathTab);
+      return;
+    }
     const sp = new URLSearchParams(window.location.search);
     const nextParam = sp.get('next');
     if (nextParam && nextParam.startsWith('/')) {
@@ -582,7 +572,7 @@ export const App: React.FC = () => {
           clients: clients.length,
           pendingLeads:
             livePendingLeadsCount ??
-            leads.filter((l) => (l.Status || 'Pending') === 'Pending').length,
+            leads.filter((l) => (l.status || 'Pending') === 'Pending').length,
           interviewsToday: normalizedInterviewsForBadge.filter((i) => i.timeBucket === 'Today' || i.isOverdue).length
         }}
         mobileOpen={mobileOpen}
@@ -608,34 +598,6 @@ export const App: React.FC = () => {
         {/* View Content Body */}
         <main className="flex-1 overflow-y-auto p-4 sm:p-6 lg:p-8 scrollbar-thin">
           <div className="max-w-7xl mx-auto w-full space-y-4">
-            {integrityReport && integrityReport.totalOrphans > 0 && (
-              <div
-                role="status"
-                className="p-3.5 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3 shadow-sm"
-              >
-                <div className="flex items-start gap-2.5">
-                  <AlertCircle className="h-4 w-4 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
-                  <div>
-                    <div className="font-bold">
-                      Orphan Records Detected ({integrityReport.totalOrphans})
-                    </div>
-                    <p className="mt-0.5 text-[11px]">
-                      {integrityReport.orphanInterviews.length} interview(s) and {integrityReport.orphanJoinings.length} joining(s) reference a missing Candidate ID.
-                    </p>
-                  </div>
-                </div>
-                {(currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN') && (
-                  <button
-                    type="button"
-                    onClick={() => setIsOrphanRepairOpen(true)}
-                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs"
-                  >
-                    Repair Orphans
-                  </button>
-                )}
-              </div>
-            )}
-
             {loadErrors.length > 0 && (
               <div
                 role="alert"
@@ -688,6 +650,14 @@ export const App: React.FC = () => {
                 pageName={activeTab.toUpperCase()}
                 fallbackTitle={`Error Loading ${activeTab.toUpperCase()}`}
               >
+                <Suspense
+                  fallback={
+                    <div className="p-10 text-center text-sm text-muted-foreground flex items-center justify-center gap-2">
+                      <RefreshCw className="h-4 w-4 animate-spin text-primary" />
+                      Loading {activeTab} view…
+                    </div>
+                  }
+                >
                 {activeTab === 'dashboard' && (
                   <DashboardView
                     metrics={dashboardMetrics}
@@ -813,6 +783,7 @@ export const App: React.FC = () => {
                     currentUser={currentUser}
                   />
                 )}
+                </Suspense>
               </ErrorBoundary>
             )}
           </div>
@@ -825,11 +796,13 @@ export const App: React.FC = () => {
         onClose={() => setSelectedCandidateId(null)}
         currentUser={currentUser}
         dropdowns={dropdowns}
+        candidates={candidates}
         clients={clients}
         openings={openings}
         hrs={hrs}
         users={rbacUsers}
         onCandidateUpdated={handleCandidateUpdated}
+        onSelectCandidate={(id) => setSelectedCandidateId(id)}
       />
 
       {/* Add Candidate / Line Up Modal */}
@@ -849,6 +822,7 @@ export const App: React.FC = () => {
         lineUpOpening={lineUpOpening}
         initialData={lineUpInitialData}
         onCandidateAdded={() => loadAllData(true)}
+        onViewExistingCandidate={(id) => setSelectedCandidateId(id)}
       />
 
       {/* Global Search Modal */}
@@ -868,89 +842,6 @@ export const App: React.FC = () => {
         onClose={() => setIsChangePasswordOpen(false)}
         onSuccess={() => setCurrentUser(api.getCurrentUser())}
       />
-
-      {/* Orphan Record Repair Modal */}
-      {isOrphanRepairOpen && integrityReport && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-background/80 backdrop-blur-sm">
-          <div className="w-full max-w-2xl rounded-2xl border border-border bg-card shadow-2xl overflow-hidden flex flex-col max-h-[85vh]">
-            <div className="flex items-center justify-between px-5 py-4 border-b border-border bg-muted/40">
-              <div>
-                <h3 className="text-sm font-bold text-foreground">Repair Orphan Interviews &amp; Joinings</h3>
-                <p className="text-[11px] text-muted-foreground">
-                  Re-link orphaned records to an existing Candidate ID (<span className="font-mono">NP-CAN-000123</span>).
-                </p>
-              </div>
-              <button
-                onClick={() => setIsOrphanRepairOpen(false)}
-                className="p-1.5 rounded-lg hover:bg-muted text-muted-foreground"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-            <div className="flex-1 overflow-y-auto p-5 space-y-3 text-xs">
-              {[
-                ...integrityReport.orphanInterviews.map((o, idx) => ({
-                  key: `interview:${o.interviewId || o.candidateId || idx}`,
-                  type: 'interview' as const,
-                  recordId: o.interviewId || o.candidateId,
-                  label: o.candidateName || o.candidateId,
-                  missingId: o.candidateId
-                })),
-                ...integrityReport.orphanJoinings.map((o, idx) => ({
-                  key: `joining:${o.candidateId || idx}`,
-                  type: 'joining' as const,
-                  recordId: o.candidateId,
-                  label: o.candidateName || o.candidateId,
-                  missingId: o.candidateId
-                }))
-              ].map((item) => (
-                <div
-                  key={item.key}
-                  className="p-3 rounded-xl border border-border bg-muted/20 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
-                >
-                  <div>
-                    <div className="font-semibold text-foreground">
-                      [{item.type.toUpperCase()}] {item.recordId} — {item.label}
-                    </div>
-                    <div className="text-[11px] text-amber-700 dark:text-amber-300 font-mono">
-                      Missing candidateId: {item.missingId}
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="text"
-                      placeholder="NP-CAN-000123"
-                      value={relinkTargets[item.key] || ''}
-                      onChange={(e) =>
-                        setRelinkTargets((prev) => ({ ...prev, [item.key]: e.target.value.toUpperCase() }))
-                      }
-                      className="w-36 px-2.5 py-1.5 rounded-lg border border-border bg-background font-mono text-xs"
-                    />
-                    <button
-                      type="button"
-                      disabled={!relinkTargets[item.key]?.trim() || relinkingId === item.key}
-                      onClick={async () => {
-                        try {
-                          setRelinkingId(item.key);
-                          await api.relinkOrphanRecord(item.type, item.recordId, relinkTargets[item.key].trim());
-                          await loadAllData(true);
-                        } catch (err: any) {
-                          alert(err?.message || 'Failed to relink orphan record');
-                        } finally {
-                          setRelinkingId(null);
-                        }
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-primary text-primary-foreground font-semibold disabled:opacity-50"
-                    >
-                      {relinkingId === item.key ? 'Saving...' : 'Relink'}
-                    </button>
-                  </div>
-                </div>
-              ))}
-            </div>
-          </div>
-        </div>
-      )}
     </div>
   );
 };

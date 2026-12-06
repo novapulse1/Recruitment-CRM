@@ -248,7 +248,12 @@ export function matchesMonthFilter(record: Record<string, any> | null | undefine
   if (!targetMonth || targetMonth === 'All') return true;
   if (!record) return false;
 
-  const targetLower = targetMonth.trim().toLowerCase();
+  const targetTrimmed = targetMonth.trim();
+  const ymMatch = targetTrimmed.match(/^(\d{4})-(\d{2})$/);
+  const normalizedTarget = ymMatch
+    ? `${MONTH_NAMES[Math.max(0, Math.min(11, Number(ymMatch[2]) - 1))]}-${ymMatch[1]}`
+    : targetTrimmed;
+  const targetLower = normalizedTarget.toLowerCase();
   const candidatesFields = [
     record.updatedAt,
     record.entryDate,
@@ -268,7 +273,7 @@ export function matchesMonthFilter(record: Record<string, any> | null | undefine
   }
 
   const targetNorm = targetLower.replace('-', '');
-  const fallbackStr = `${record['Last Updated'] || ''} ${record['Interview Date'] || ''} ${record['Joining Date'] || ''} ${record['Entry Date'] || ''}`
+  const fallbackStr = `${record.updatedAt || ''} ${record.interviewDate || ''} ${record.joiningDate || ''} ${record.entryDate || ''} ${record['Last Updated'] || ''} ${record['Interview Date'] || ''} ${record['Joining Date'] || ''} ${record['Entry Date'] || ''}`
     .toLowerCase()
     .replace(/-/g, '');
   return fallbackStr.includes(targetNorm);
@@ -365,59 +370,6 @@ export function formatRoleDisplay(role: string | null | undefined): string {
     return DEFAULT_ROLE_FALLBACK;
   }
   return s;
-}
-
-const AUTO_CONNECT_DISPOSITIONS = new Set(['interested', 'call back', 'callback', 'not interested']);
-
-/**
- * Returns true when a candidate's disposition or pipeline stage proves call connectivity occurred.
- */
-export function shouldAutoConnectCandidate(record: Record<string, any> | null | undefined): boolean {
-  if (!record) return false;
-  const disp = String(record['Calling Disposition'] || '').trim().toLowerCase();
-  const subDisp = String(record['Sub-Disposition'] || '').trim().toLowerCase();
-  const stage = String(record['Pipeline Stage'] || '').trim().toLowerCase();
-  const intStatus = String(record['Interview Status'] || '').trim().toLowerCase();
-  const selStatus = String(record['Selection Status'] || '').trim().toLowerCase();
-  const joinStatus = String(record['Joining Status'] || '').trim().toLowerCase();
-
-  if (AUTO_CONNECT_DISPOSITIONS.has(disp)) return true;
-  if (subDisp === 'interview schedule' || subDisp === 'interested' || subDisp === 'call back') return true;
-  if (
-    stage === 'interested' ||
-    stage.includes('interview') ||
-    stage.includes('selected') ||
-    stage.includes('selection') ||
-    stage.includes('joining') ||
-    stage === 'joined'
-  ) {
-    return true;
-  }
-  if (intStatus === 'attended' || selStatus === 'selected' || joinStatus === 'joined') return true;
-  return false;
-}
-
-/**
- * Computes automatic Pipeline Stage when Assigned HR is added or removed.
- */
-export function resolveAutoPipelineStage(params: {
-  assignedHR?: string | null;
-  currentStage?: string | null;
-  previousHR?: string | null;
-}): string | undefined {
-  const hr = String(params.assignedHR || '').trim();
-  const prevHr = String(params.previousHR || '').trim();
-  const stage = String(params.currentStage || '').trim();
-  const hasHR = Boolean(hr && hr !== '-' && hr.toLowerCase() !== 'unassigned');
-  const hadHR = Boolean(prevHr && prevHr !== '-' && prevHr.toLowerCase() !== 'unassigned');
-
-  if (hasHR && (!stage || stage.toLowerCase() === 'unassigned')) {
-    return 'Assigned – Not Called';
-  }
-  if (!hasHR && hadHR && (!stage || stage === 'Assigned – Not Called')) {
-    return 'Unassigned';
-  }
-  return undefined;
 }
 
 /**
@@ -543,13 +495,14 @@ export function getReplacementMetrics(
 export function normalizePhoneNumber(phone: string | null | undefined): string {
   if (!phone) return '';
   let cleaned = String(phone).replace(/\D/g, '');
-  if (cleaned.length === 12 && cleaned.startsWith('91')) {
+  if (cleaned.length === 13 && cleaned.startsWith('910')) {
+    cleaned = cleaned.slice(3);
+  } else if (cleaned.length === 12 && cleaned.startsWith('91')) {
     cleaned = cleaned.slice(2);
-  }
-  if (cleaned.length === 11 && cleaned.startsWith('0')) {
+  } else if (cleaned.length === 11 && cleaned.startsWith('0')) {
     cleaned = cleaned.slice(1);
   }
-  return cleaned.slice(-10);
+  return cleaned;
 }
 
 /**

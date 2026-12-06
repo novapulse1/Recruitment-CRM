@@ -230,7 +230,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
   const stageDistribution = useMemo(() => {
     const map: Record<string, number> = {};
     filteredCandidates.forEach((c) => {
-      const stage = c['Pipeline Stage'] || 'Sourced';
+      const stage = c.pipelineStage || 'Unassigned';
       map[stage] = (map[stage] || 0) + 1;
     });
     return Object.keys(map).map((stage) => ({ name: stage, value: map[stage] }));
@@ -280,10 +280,10 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
     const map: Record<string, number> = {};
     filteredCandidates.forEach((c) => {
       if (!c) return;
-      const stage = c['Pipeline Stage'] || '';
-      const disp = c['Calling Disposition'] || '';
-      const status = c['Interview Status'] || '';
-      const subDisp = (c['Sub-Disposition'] || '').trim();
+      const stage = c.pipelineStage || '';
+      const disp = c.callingDisposition || '';
+      const status = c.interviewStatus || '';
+      const subDisp = (c.subDisposition || '').trim();
 
       const isDrop =
         stage === 'Rejected' ||
@@ -293,7 +293,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         disp === 'Not Interested' ||
         disp === 'Not Reachable' ||
         status === 'Drop After Lineup' ||
-        c['Selection Status'] === 'Rejected';
+        c.selectionStatus === 'Rejected';
 
       if (isDrop) {
         let reason = 'Other';
@@ -303,7 +303,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           reason = 'Interview No Show';
         } else if (status === 'Drop After Lineup') {
           reason = 'Drop After Lineup';
-        } else if (c['Selection Status'] === 'Rejected') {
+        } else if (c.selectionStatus === 'Rejected') {
           reason = 'Rejected by Client';
         } else if (disp === 'Not Reachable') {
           reason = 'Not Reachable';

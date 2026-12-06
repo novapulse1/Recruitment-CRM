@@ -1331,7 +1331,7 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
     const list = pipelineByOpening[selectedOpening['Opening ID']]?.candidates || [];
     const map = new Map<string, Candidate[]>();
     list.forEach((c) => {
-      const st = String(c['Pipeline Stage'] || 'Other').trim();
+      const st = String(c.pipelineStage || 'Other').trim();
       const arr = map.get(st) || [];
       arr.push(c);
       map.set(st, arr);
@@ -2301,15 +2301,15 @@ export const OpeningsView: React.FC<OpeningsViewProps> = ({
                         <div className="space-y-1">
                           {list.map((c) => (
                             <button
-                              key={c['Candidate ID']}
+                              key={c.candidateId}
                               type="button"
-                              onClick={() => onSelectCandidate?.(c['Candidate ID'])}
+                              onClick={() => onSelectCandidate?.(c.candidateId)}
                               className="w-full text-left px-3 py-2 rounded-lg border border-border bg-muted/20 hover:bg-muted/50 flex items-center justify-between gap-2 transition-colors"
                             >
                               <div className="min-w-0">
-                                <div className="font-semibold text-foreground truncate">{c['Candidate Name']}</div>
+                                <div className="font-semibold text-foreground truncate">{c.candidateName}</div>
                                 <div className="text-[10px] text-muted-foreground font-mono truncate">
-                                  {c['Candidate ID']} · {c['Assigned HR'] || 'Unassigned'}
+                                  {c.candidateId} · {c.assignedHR || 'Unassigned'}
                                 </div>
                               </div>
                               <span className="text-[10px] text-primary font-medium shrink-0">View →</span>

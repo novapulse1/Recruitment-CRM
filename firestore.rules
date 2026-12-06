@@ -1,44 +1,54 @@
 rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    
+
     // =========================================================================
     // HELPER FUNCTIONS FOR ROLE-BASED ACCESS CONTROL (RBAC)
     // =========================================================================
-    
+
     function isSignedIn() {
       return request.auth != null;
     }
-    
-    function getUserRecord() {
-      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+
+    function userDocByUidExists() {
+      return isSignedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
     }
-    
+
+    function userDocByEmailExists() {
+      return isSignedIn()
+        && request.auth.token.email != null
+        && exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower()));
+    }
+
     function getUserRole() {
-      return getUserRecord().role;
+      return userDocByUidExists()
+        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role
+        : (userDocByEmailExists()
+            ? get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.role
+            : '');
     }
-    
+
     function isSuperAdmin() {
       return isSignedIn() && (
-        request.auth.token.email.lower() == 'novapulse739@gmail.com' ||
+        (request.auth.token.email != null && request.auth.token.email.lower() == 'novapulse739@gmail.com') ||
         getUserRole() == 'SUPER_ADMIN'
       );
     }
-    
+
     function isAdmin() {
       return isSignedIn() && (
         isSuperAdmin() ||
         getUserRole() == 'ADMIN'
       );
     }
-    
+
     function isManager() {
       return isSignedIn() && (
         isAdmin() ||
         getUserRole() == 'RECRUITMENT_MANAGER'
       );
     }
-    
+
     function isRecruiter() {
       return isSignedIn() && (
         isManager() ||
@@ -46,11 +56,67 @@ service cloud.firestore {
         getUserRole() == 'HR'
       );
     }
-    
+
     function isFinance() {
       return isSignedIn() && (
         isAdmin() ||
         getUserRole() == 'FINANCE'
+      );
+    }
+
+    // Dual-schema candidate helpers (supports both sheet-column & camelCase keys)
+    function candHrEmail(d) {
+      return ('hrEmail' in d && d.hrEmail is string)
+        ? d.hrEmail
+        : (('HR Email' in d && d['HR Email'] is string) ? d['HR Email'] : '');
+    }
+
+    function candMobile(d) {
+      return ('mobile' in d && d.mobile is string && d.mobile.size() > 0)
+        ? d.mobile
+        : (('Mobile Number' in d && d['Mobile Number'] is string) ? d['Mobile Number'] : '');
+    }
+
+    function candAltMobile(d) {
+      return ('alternateMobile' in d && d.alternateMobile is string && d.alternateMobile.size() > 0)
+        ? d.alternateMobile
+        : (('Alternate Mobile' in d && d['Alternate Mobile'] is string) ? d['Alternate Mobile'] : '');
+    }
+
+    function candEmail(d) {
+      return ('email' in d && d.email is string && d.email.size() > 0)
+        ? d.email
+        : (('Email ID' in d && d['Email ID'] is string) ? d['Email ID'] : '');
+    }
+
+    function candIsDeleted(d) {
+      return ('Record Status' in d && d['Record Status'] is string && d['Record Status'].lower() == 'deleted') ||
+             ('recordStatus' in d && d.recordStatus is string && d.recordStatus.lower() == 'deleted');
+    }
+
+    function keyDocOwnedBy(keyId, candidateId) {
+      return existsAfter(/databases/$(database)/documents/candidateKeys/$(keyId))
+        && getAfter(/databases/$(database)/documents/candidateKeys/$(keyId)).data.candidateId == candidateId;
+    }
+
+    function candidateKeysValidOnCreate(candidateId, d) {
+      let m = candMobile(d);
+      let alt = candAltMobile(d);
+      let em = candEmail(d);
+      return m.matches('^[6-9][0-9]{9}$')
+        && keyDocOwnedBy('phone_' + m, candidateId)
+        && (!(alt.matches('^[6-9][0-9]{9}$')) || keyDocOwnedBy('phone_' + alt, candidateId))
+        && (!(em.size() > 3 && em.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$')) || keyDocOwnedBy('email_' + em.lower(), candidateId));
+    }
+
+    function candidateKeysValidOnUpdate(candidateId, d) {
+      let m = candMobile(d);
+      let alt = candAltMobile(d);
+      let em = candEmail(d);
+      return candIsDeleted(d) || (
+        (!(m.matches('^[6-9][0-9]{9}$')) || keyDocOwnedBy('phone_' + m, candidateId))
+        && (!(alt.matches('^[6-9][0-9]{9}$')) || keyDocOwnedBy('phone_' + alt, candidateId))
+        && (!(em.size() > 3 && em.matches('^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$')) || keyDocOwnedBy('email_' + em.lower(), candidateId))
       );
     }
 
@@ -61,40 +127,69 @@ service cloud.firestore {
     // 1. Users Collection (User Profiles and RBAC Roles)
     match /users/{userId} {
       allow read: if isSignedIn();
-      // Allow users to update their own last login or password change status
-      allow update: if isSignedIn() && (request.auth.uid == userId || isAdmin());
-      // Only Super Admin and Admin can create or delete user profiles
-      allow create, delete: if isAdmin();
+      allow create: if isAdmin()
+        && (isSuperAdmin() || request.resource.data.role != 'SUPER_ADMIN');
+      allow update: if isSignedIn() && (
+        isSuperAdmin() ||
+        (
+          isAdmin()
+          && userId != 'novapulse739@gmail.com'
+          && (!('role' in resource.data) || resource.data.role != 'SUPER_ADMIN')
+          && request.resource.data.role != 'SUPER_ADMIN'
+        ) ||
+        (
+          request.auth.uid == userId
+          && request.resource.data.role == resource.data.role
+        )
+      );
+      allow delete: if isSuperAdmin();
     }
 
-    // 2. Candidates Collection
+    // 2. Candidates Collection (FINANCE strictly blocked from reading candidate PII)
     match /candidates/{candidateId} {
-      // Super Admin, Admin, Finance, and Managers have broad read access.
-      // Recruiters can only read candidates assigned to their email.
-      allow read: if isAdmin() || isFinance() || isManager() || (
+      allow read: if isAdmin() || isManager() || (
         isRecruiter() && (
           resource == null ||
-          resource.data['HR Email'].lower() == request.auth.token.email.lower()
+          candHrEmail(resource.data).lower() == request.auth.token.email.lower()
         )
       );
 
-      // Admins/Managers can create any candidate; Recruiters can only create candidates assigned to their own email.
-      allow create: if isAdmin() || isManager() || (
-        isRecruiter() &&
-        request.resource.data['HR Email'] is string &&
-        request.resource.data['HR Email'].lower() == request.auth.token.email.lower()
-      );
+      allow create: if (
+        isAdmin() || isManager() || (
+          isRecruiter() &&
+          candHrEmail(request.resource.data).lower() == request.auth.token.email.lower()
+        )
+      ) && candidateKeysValidOnCreate(candidateId, request.resource.data);
 
-      // Admins and Managers can update any candidate (including soft-delete Record Status = 'Deleted').
-      // Recruiters can only update candidates assigned to their email and cannot hard/soft-delete.
-      allow update: if isAdmin() || isManager() || (
-        isRecruiter() &&
-        resource.data['HR Email'].lower() == request.auth.token.email.lower() &&
-        request.resource.data['Record Status'] != 'Deleted'
-      );
+      allow update: if (
+        isAdmin() || isManager() || (
+          isRecruiter() &&
+          candHrEmail(resource.data).lower() == request.auth.token.email.lower() &&
+          !candIsDeleted(request.resource.data)
+        )
+      ) && candidateKeysValidOnUpdate(candidateId, request.resource.data);
 
-      // Physical deletion blocked for all client roles — use soft delete (Record Status = 'Deleted')
       allow delete: if false;
+    }
+
+    // 2b. Atomic Candidate Uniqueness Keys Collection (`phone_<10digits>`, `email_<lowercase>`)
+    match /candidateKeys/{keyId} {
+      allow read: if isAdmin() || isManager() || isRecruiter();
+
+      allow create: if (isAdmin() || isManager() || isRecruiter())
+        && request.resource.data.candidateId is string
+        && existsAfter(/databases/$(database)/documents/candidates/$(request.resource.data.candidateId));
+
+      allow update: if (isAdmin() || isManager() || isRecruiter())
+        && request.resource.data.candidateId is string
+        && existsAfter(/databases/$(database)/documents/candidates/$(request.resource.data.candidateId))
+        && (
+          resource.data.candidateId == request.resource.data.candidateId ||
+          !exists(/databases/$(database)/documents/candidates/$(resource.data.candidateId)) ||
+          candIsDeleted(get(/databases/$(database)/documents/candidates/$(resource.data.candidateId)).data)
+        );
+
+      allow delete: if isAdmin() || isManager() || isRecruiter();
     }
 
     // 3. Openings Collection
@@ -111,7 +206,7 @@ service cloud.firestore {
 
     // 5. Interviews Collection
     match /interviews/{interviewId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || isManager() || isRecruiter();
       allow create, update: if isRecruiter();
       allow delete: if false;
     }
@@ -125,7 +220,7 @@ service cloud.firestore {
 
     // 7. Lead Approvals Collection
     match /leads/{leadId} {
-      allow read: if isSignedIn();
+      allow read: if isAdmin() || isManager() || isRecruiter();
       allow create: if isRecruiter();
       allow update, delete: if isAdmin();
     }
@@ -139,9 +234,11 @@ service cloud.firestore {
     // 9. Audits Collection (Immutable Append-Only Audit Trail)
     match /audits/{auditId} {
       allow read: if isAdmin() || isManager();
-      allow create: if isSignedIn()
-        && request.resource.data.keys().hasAll(['Action', 'Candidate ID', 'Updated By']);
-      allow update, delete: if false; // Security logs cannot be altered or deleted
+      allow create: if isSignedIn() && (
+        request.resource.data.keys().hasAll(['action', 'candidateId', 'updatedBy']) ||
+        request.resource.data.keys().hasAll(['Action', 'Candidate ID', 'Updated By'])
+      );
+      allow update, delete: if false;
     }
 
     // 10. Duplicates Collection

@@ -1,214 +1,193 @@
 /**
- * NovaPulse CRM - Data Migration: Disposition & Interview Status Restructuring
- * 
- * Rules:
- *   1. Every candidate with Calling Disposition = "Interview Schedule" becomes:
- *        Calling Disposition = "Interested"
- *        Sub-Disposition = "Interview Schedule"
- *      (Preserves Pipeline Stage, Interview Date, and history).
- *   2. Every candidate with Interview Status = "Not Responding" becomes:
- *        Interview Status = "Other"
- * 
- * Safety:
- *   - Creates a timestamped full JSON backup before making any changes.
- *   - Runs in DRY-RUN mode by default (shows exact counts and sample changes).
- *   - Pass --apply to persist updates.
- * 
+ * NovaPulse CRM - Part 3 One-Time Explicit Dispositions, Connect Status & Stages Migration
+ *
+ * Evaluates existing candidates explicitly and records clear audit entries (`RULE_MIGRATION`):
+ *   1. Empty Calling Disposition -> 'Not Called'
+ *   2. 'Lined up' Pipeline Stage -> 'Interview Scheduled'
+ *   3. 'Not Responding' Interview Status -> 'Pending'
+ *   4. Connect Status === 'Pending' when Calling Disposition in {Interested, Call Back, Not Interested, Not Prospect}
+ *      OR Pipeline Stage in {Interested, Callback, Interview Scheduled, Interview Attended, Selected – Joining Pending, Joined, Not Interested / Closed}
+ *      -> Connect Status = 'Connect'
+ *   5. Assigned HR non-empty AND Pipeline Stage === 'Unassigned' (e.g. NP-CAN-001162 Deepak) -> 'Assigned – Not Called'
+ *   6. Records carrying Pipeline Stage === 'DUPLICATE HOLD' are reported (and moved to 'Unassigned' / 'Assigned – Not Called' if unique, with audit).
+ *
  * Usage:
- *   node scripts/migrate-dispositions-statuses.cjs          # Dry-run inspection & backup
- *   node scripts/migrate-dispositions-statuses.cjs --apply  # Execute migration
+ *   node scripts/migrate-dispositions-statuses.cjs --emulator           # Dry-run on emulator
+ *   node scripts/migrate-dispositions-statuses.cjs --emulator --apply   # Apply + write backup & audit log
  */
 
 const fs = require('fs');
 const path = require('path');
 
-const DATA_FILE = path.resolve(__dirname, '..', 'data', 'masterMigrationData.json');
-const BACKUP_DIR = path.resolve(__dirname, '..', 'data', 'backups');
+const CONNECT_DISPOSITIONS = new Set(['interested', 'call back', 'callback', 'not interested', 'not prospect']);
+const CONNECT_STAGES = new Set([
+  'interested',
+  'callback',
+  'call back',
+  'interview scheduled',
+  'interview attended',
+  'selected – joining pending',
+  'selected - joining pending',
+  'joined',
+  'not interested / closed',
+  'lined up',
+  'lineup'
+]);
 
-async function main() {
-  const isApply = process.argv.includes('--apply');
+function computeCandidateMigrationPatch(docId, raw) {
+  const cId = String(raw.candidateId || raw['Candidate ID'] || docId).trim();
+  const cName = String(raw.candidateName || raw['Candidate Name'] || '').trim();
+  const recordStatus = String(raw.recordStatus || raw['Record Status'] || 'Active').trim();
+  if (recordStatus.toLowerCase() === 'deleted') return null;
 
-  console.log('================================================================');
-  console.log(' NovaPulse CRM - Migration: Calling Disposition & Interview Status');
-  console.log(` Mode: ${isApply ? 'APPLY (Writing changes)' : 'DRY-RUN (Safe Read-Only Preview)'}`);
-  console.log('================================================================\n');
+  const disp = String(raw.callingDisposition ?? raw['Calling Disposition'] ?? '').trim();
+  const subDisp = String(raw.subDisposition ?? raw['Sub-Disposition'] ?? '').trim();
+  const stage = String(raw.pipelineStage ?? raw['Pipeline Stage'] ?? 'Unassigned').trim() || 'Unassigned';
+  const connect = String(raw.connectStatus ?? raw['Connect Status'] ?? 'Pending').trim() || 'Pending';
+  const intStatus = String(raw.interviewStatus ?? raw['Interview Status'] ?? '').trim();
+  const assignedHR = String(raw.assignedHR ?? raw['Assigned HR'] ?? '').trim();
 
-  if (!fs.existsSync(DATA_FILE)) {
-    console.error(`[Error] Master data file not found at: ${DATA_FILE}`);
+  const patch = {};
+  const reasons = [];
+
+  if (!disp) {
+    patch.callingDisposition = 'Not Called';
+    reasons.push('callingDisposition: "" -> "Not Called"');
+  }
+
+  const stageLower = stage.toLowerCase();
+  let effectiveStage = stage;
+  if (stageLower === 'lined up' || stageLower === 'lineup') {
+    patch.pipelineStage = 'Interview Scheduled';
+    effectiveStage = 'Interview Scheduled';
+    reasons.push(`pipelineStage: "${stage}" -> "Interview Scheduled"`);
+  } else if (stage.toUpperCase() === 'DUPLICATE HOLD') {
+    const fallbackStage = assignedHR ? 'Assigned – Not Called' : 'Unassigned';
+    patch.pipelineStage = fallbackStage;
+    effectiveStage = fallbackStage;
+    reasons.push(`pipelineStage: "DUPLICATE HOLD" -> "${fallbackStage}"`);
+  }
+
+  if (assignedHR && effectiveStage.toLowerCase() === 'unassigned') {
+    patch.pipelineStage = 'Assigned – Not Called';
+    effectiveStage = 'Assigned – Not Called';
+    reasons.push(`pipelineStage: "Unassigned" -> "Assigned – Not Called" (owner: ${assignedHR})`);
+  }
+
+  if (intStatus.toLowerCase() === 'not responding') {
+    patch.interviewStatus = 'Pending';
+    reasons.push('interviewStatus: "Not Responding" -> "Pending"');
+  }
+
+  const dispLower = (patch.callingDisposition || disp).toLowerCase();
+  const subLower = subDisp.toLowerCase();
+  if (
+    connect !== 'Connect' &&
+    (CONNECT_DISPOSITIONS.has(dispLower) || subLower === 'interview schedule' || CONNECT_STAGES.has(effectiveStage.toLowerCase()))
+  ) {
+    patch.connectStatus = 'Connect';
+    reasons.push(`connectStatus: "${connect}" -> "Connect"`);
+  }
+
+  if (reasons.length === 0) return null;
+  return { candidateId: cId, candidateName: cName, patch, reasons };
+}
+
+async function run() {
+  const apply = process.argv.includes('--apply');
+  const useEmulator = process.argv.includes('--emulator') || Boolean(process.env.FIRESTORE_EMULATOR_HOST);
+  const useLive = process.argv.includes('--live');
+
+  if (!useEmulator && !useLive) {
+    console.error('Pass --emulator or --live.');
     process.exit(1);
   }
 
-  const masterData = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
-  const candidates = masterData.candidates || [];
+  const helper = require('./firebase-admin-helper.cjs');
+  const { Timestamp, connectFirestoreEmulator } = require(path.resolve(__dirname, '..', 'frontend', 'node_modules', 'firebase', 'firestore'));
+  const { connectAuthEmulator } = require(path.resolve(__dirname, '..', 'frontend', 'node_modules', 'firebase', 'auth'));
 
-  console.log(`[Step 1] Loaded ${candidates.length} total candidate records.`);
-
-  // Create Backup First
-  if (!fs.existsSync(BACKUP_DIR)) {
-    fs.mkdirSync(BACKUP_DIR, { recursive: true });
+  if (useEmulator) {
+    const [host, portStr] = (process.env.FIRESTORE_EMULATOR_HOST || '127.0.0.1:8080').split(':');
+    connectFirestoreEmulator(helper.db, host, Number(portStr) || 8080);
+    connectAuthEmulator(helper.auth, `http://${process.env.FIREBASE_AUTH_EMULATOR_HOST || '127.0.0.1:9099'}`, { disableWarnings: true });
   }
 
-  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-  const backupFile = path.join(BACKUP_DIR, `candidates_backup_pre_disposition_migration_${timestamp}.json`);
-  fs.writeFileSync(backupFile, JSON.stringify(candidates, null, 2), 'utf8');
-  console.log(`[Step 2] Created safe backup at:\n         ${backupFile}\n`);
+  const email = process.env.FIREBASE_ADMIN_EMAIL || 'novapulse739@gmail.com';
+  const password = process.env.FIREBASE_ADMIN_PASSWORD || 'TestPass@123';
+  if (useEmulator || (process.env.FIREBASE_ADMIN_EMAIL && process.env.FIREBASE_ADMIN_PASSWORD)) {
+    await helper.signInWithEmailAndPassword(helper.auth, email, password);
+  }
 
-  // Analyze records to be migrated
-  const dispositionChanges = [];
-  const statusChanges = [];
+  const snap = await helper.getDocs(helper.collection(helper.db, 'candidates'));
+  const changes = [];
+  const rawDocs = [];
 
-  candidates.forEach((cand, index) => {
-    const disp = cand['Calling Disposition'];
-    const interviewStatus = cand['Interview Status'];
+  snap.forEach((d) => {
+    const data = d.data();
+    rawDocs.push({ _docId: d.id, ...data });
+    const res = computeCandidateMigrationPatch(d.id, data);
+    if (res) changes.push({ docId: d.id, ...res });
+  });
 
-    // Rule 1: Disposition = "Interview Schedule" -> "Interested" + Sub = "Interview Schedule"
-    if (disp === 'Interview Schedule') {
-      dispositionChanges.push({
-        index,
-        id: cand['Candidate ID'],
-        name: cand['Candidate Name'],
-        currentDisp: disp,
-        currentSubDisp: cand['Sub-Disposition'] || '(empty)',
-        targetDisp: 'Interested',
-        targetSubDisp: 'Interview Schedule',
-        stage: cand['Pipeline Stage'],
-        interviewDate: cand['Interview Date'] || '-'
+  console.log('===============================================================');
+  console.log(' NovaPulse CRM — Part 3 Dispositions / Stages / Connect Migration');
+  console.log(` Target: ${useEmulator ? 'Firestore Emulator (127.0.0.1:8080)' : 'LIVE FIRESTORE'}`);
+  console.log(` Mode:   ${apply ? 'APPLY' : 'DRY-RUN (no writes)'}`);
+  console.log(` Scanned: ${snap.size} candidates | Updates needed: ${changes.length}`);
+  console.log('===============================================================');
+
+  changes.slice(0, 25).forEach((ch) => {
+    console.log(` - ${ch.candidateId} (${ch.candidateName || 'Unnamed'}): ${ch.reasons.join(' | ')}`);
+  });
+  if (changes.length > 25) {
+    console.log(` ... and ${changes.length - 25} more.`);
+  }
+
+  if (!apply) {
+    console.log('\nDry-run complete. Re-run with --apply to commit patches + audit logs.');
+    process.exit(0);
+  }
+
+  const backupDir = path.resolve(__dirname, '..', 'backups');
+  fs.mkdirSync(backupDir, { recursive: true });
+  const backupFile = path.join(backupDir, `pre-disposition-migration-${Date.now()}.json`);
+  fs.writeFileSync(backupFile, JSON.stringify(rawDocs, null, 2));
+  console.log(`\nBackup saved: ${backupFile}`);
+
+  for (let i = 0; i < changes.length; i += 200) {
+    const chunk = changes.slice(i, i + 200);
+    const batch = helper.writeBatch(helper.db);
+    const nowTs = Timestamp.now();
+    chunk.forEach((ch) => {
+      batch.update(helper.doc(helper.db, 'candidates', ch.docId), {
+        ...ch.patch,
+        updatedAt: nowTs,
+        updatedBy: email
       });
-    }
-
-    // Rule 2: Interview Status = "Not Responding" -> "Other"
-    if (interviewStatus === 'Not Responding') {
-      statusChanges.push({
-        index,
-        id: cand['Candidate ID'],
-        name: cand['Candidate Name'],
-        currentStatus: interviewStatus,
-        targetStatus: 'Other'
+      const audRef = helper.doc(helper.collection(helper.db, 'audits'));
+      batch.set(audRef, {
+        timestamp: nowTs,
+        createdAt: nowTs,
+        candidateId: ch.candidateId,
+        candidateName: ch.candidateName,
+        previousValue: 'Legacy pre-migration state',
+        newValue: ch.reasons.join(' | '),
+        action: 'RULE_MIGRATION',
+        updatedBy: email,
+        hrName: 'System Migration',
+        entity: 'candidates',
+        actionType: 'RULE'
       });
-    }
-  });
-
-  console.log('================================================================');
-  console.log(' MIGRATION IMPACT REPORT');
-  console.log('================================================================');
-  console.log(`Total Candidates in Database:                                ${candidates.length}`);
-  console.log(`Calling Disposition = 'Interview Schedule' to update:        ${dispositionChanges.length}`);
-  console.log(`Interview Status = 'Not Responding' to update:               ${statusChanges.length}`);
-  console.log(`Total Records to be updated:                                 ${dispositionChanges.length + statusChanges.length}\n`);
-
-  if (dispositionChanges.length > 0) {
-    console.log('--- Sample Calling Disposition Migrations (First 10) ---');
-    console.table(
-      dispositionChanges.slice(0, 10).map((c) => ({
-        'Candidate ID': c.id,
-        'Name': c.name,
-        'Old Disposition': c.currentDisp,
-        'New Disposition': c.targetDisp,
-        'New Sub-Disposition': c.targetSubDisp,
-        'Stage Preserved': c.stage,
-        'Date Preserved': c.interviewDate
-      }))
-    );
+    });
+    await batch.commit();
   }
 
-  if (statusChanges.length > 0) {
-    console.log('\n--- Interview Status Migrations ---');
-    console.table(
-      statusChanges.map((s) => ({
-        'Candidate ID': s.id,
-        'Name': s.name,
-        'Old Status': s.currentStatus,
-        'New Status': s.targetStatus
-      }))
-    );
-  } else {
-    console.log('\n[Note] 0 candidates currently have Interview Status = "Not Responding".');
-  }
-
-  if (!isApply) {
-    console.log('\n================================================================');
-    console.log(' [DRY-RUN COMPLETE] No database records were modified.');
-    console.log(' Backup is safely stored.');
-    console.log(' To apply these updates to local master data and Firestore, run:');
-    console.log('   node scripts/migrate-dispositions-statuses.cjs --apply');
-    console.log('================================================================\n');
-    return;
-  }
-
-  // Apply Changes to masterMigrationData.json
-  console.log('\n[Step 3] Applying updates to masterMigrationData.json...');
-  dispositionChanges.forEach((c) => {
-    const cand = candidates[c.index];
-    cand['Calling Disposition'] = c.targetDisp;
-    cand['Sub-Disposition'] = c.targetSubDisp;
-    cand['Last Updated'] = new Date().toLocaleString('en-GB');
-    cand['Last Updated By'] = 'migration_disposition_restructure';
-  });
-
-  statusChanges.forEach((s) => {
-    const cand = candidates[s.index];
-    cand['Interview Status'] = s.targetStatus;
-    cand['Last Updated'] = new Date().toLocaleString('en-GB');
-    cand['Last Updated By'] = 'migration_disposition_restructure';
-  });
-
-  masterData.candidates = candidates;
-  fs.writeFileSync(DATA_FILE, JSON.stringify(masterData, null, 2), 'utf8');
-  console.log(`[Success] Updated ${dispositionChanges.length + statusChanges.length} candidate records in masterMigrationData.json.`);
-
-  // Attempt to apply changes to Firestore if credentials/helper available
-  try {
-    const { db, doc, writeBatch } = require('./firebase-admin-helper.cjs');
-    console.log('\n[Step 4] Syncing updates to Cloud Firestore...');
-
-    const CHUNK_SIZE = 400;
-    const allUpdates = [
-      ...dispositionChanges.map((c) => ({
-        id: c.id,
-        patch: {
-          'Calling Disposition': c.targetDisp,
-          'Sub-Disposition': c.targetSubDisp,
-          'Last Updated': new Date().toLocaleString('en-GB'),
-          'Last Updated By': 'migration_disposition_restructure'
-        }
-      })),
-      ...statusChanges.map((s) => ({
-        id: s.id,
-        patch: {
-          'Interview Status': s.targetStatus,
-          'Last Updated': new Date().toLocaleString('en-GB'),
-          'Last Updated By': 'migration_disposition_restructure'
-        }
-      }))
-    ];
-
-    let committedCount = 0;
-    for (let i = 0; i < allUpdates.length; i += CHUNK_SIZE) {
-      const chunk = allUpdates.slice(i, i + CHUNK_SIZE);
-      const batch = writeBatch(db);
-
-      for (const item of chunk) {
-        const ref = doc(db, 'candidates', item.id);
-        batch.set(ref, item.patch, { merge: true });
-      }
-
-      await batch.commit();
-      committedCount += chunk.length;
-      console.log(`  Committed batch to Firestore: ${committedCount} / ${allUpdates.length}`);
-    }
-
-    console.log(`[Success] All ${committedCount} records committed to Firestore.`);
-  } catch (firestoreErr) {
-    console.warn(`[Firestore Note] Client-side / Admin sync skipped (${firestoreErr.message}). Local master data updated.`);
-  }
-
-  console.log('\n================================================================');
-  console.log(' MIGRATION COMPLETED SUCCESSFULLY');
-  console.log('================================================================\n');
+  console.log(`Applied ${changes.length} candidate updates + RULE_MIGRATION audit entries.`);
+  process.exit(0);
 }
 
-if (require.main === module) {
-  main().catch(console.error);
-}
-
-module.exports = { main };
+run().catch((err) => {
+  console.error('[migrate-dispositions-statuses] Fatal error:', err);
+  process.exit(1);
+});

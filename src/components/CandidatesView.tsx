@@ -41,38 +41,39 @@ import {
   formatRoleDisplay,
   getAvailableMonthOptions,
   matchesMonthFilter,
-  normalizeConnectStatus
+  normalizeConnectStatus,
+  normalizePhoneNumber
 } from '../utils/formatters';
 import { getActiveRecruiterNames, getAssignableRecruiters, isActiveCandidate, resolveRecruiterByNameOrEmail } from '../utils/crmMetrics';
 import { CsvImportModal } from './CsvImportModal';
 
 const CANDIDATE_CSV_COLUMNS: CSVColumn<Candidate>[] = [
-  { key: 'Candidate ID', label: 'Candidate ID', format: 'text' },
-  { key: 'Candidate Name', label: 'Candidate Name' },
-  { key: 'Mobile Number', label: 'Mobile Number', format: 'text' },
-  { key: 'Alternate Mobile', label: 'Alternate Mobile', format: 'text' },
-  { key: 'Email ID', label: 'Email ID' },
-  { key: 'Designation Applied', label: 'Designation Applied' },
-  { key: 'Client Name', label: 'Client Name' },
-  { key: 'Assigned HR', label: 'Assigned HR' },
-  { key: 'HR Email', label: 'HR Email' },
-  { key: 'Calling Disposition', label: 'Calling Disposition' },
-  { key: 'Sub-Disposition', label: 'Sub-Disposition' },
-  { key: 'Pipeline Stage', label: 'Pipeline Stage' },
-  { key: 'Interview Date', label: 'Interview Date' },
-  { key: 'Selection Status', label: 'Selection Status' },
-  { key: 'Joining Status', label: 'Joining Status' },
-  { key: 'Joining Date', label: 'Joining Date' },
-  { key: 'Current Location', label: 'Current Location' },
-  { key: 'Experience', label: 'Experience' },
-  { key: 'Current Salary', label: 'Current Salary', format: 'number' },
-  { key: 'Expected Salary', label: 'Expected Salary', format: 'number' },
-  { key: 'Notice Period', label: 'Notice Period' },
-  { key: 'Source', label: 'Source' },
-  { key: 'Industry', label: 'Industry' },
-  { key: 'Remarks', label: 'Remarks' },
-  { key: 'Last Updated', label: 'Last Updated' },
-  { key: 'Created By', label: 'Created By' }
+  { key: 'candidateId', label: 'Candidate ID', format: 'text' },
+  { key: 'candidateName', label: 'Candidate Name' },
+  { key: 'mobile', label: 'Mobile Number', format: 'text' },
+  { key: 'alternateMobile', label: 'Alternate Mobile', format: 'text' },
+  { key: 'email', label: 'Email ID' },
+  { key: 'designation', label: 'Designation Applied' },
+  { key: 'clientName', label: 'Client Name' },
+  { key: 'assignedHR', label: 'Assigned HR' },
+  { key: 'hrEmail', label: 'HR Email' },
+  { key: 'callingDisposition', label: 'Calling Disposition' },
+  { key: 'subDisposition', label: 'Sub-Disposition' },
+  { key: 'pipelineStage', label: 'Pipeline Stage' },
+  { key: 'interviewDate', label: 'Interview Date' },
+  { key: 'selectionStatus', label: 'Selection Status' },
+  { key: 'joiningStatus', label: 'Joining Status' },
+  { key: 'joiningDate', label: 'Joining Date' },
+  { key: 'currentLocation', label: 'Current Location' },
+  { key: 'experience', label: 'Experience' },
+  { key: 'currentSalary', label: 'Current Salary', format: 'number' },
+  { key: 'expectedSalary', label: 'Expected Salary', format: 'number' },
+  { key: 'noticePeriod', label: 'Notice Period' },
+  { key: 'source', label: 'Source' },
+  { key: 'industry', label: 'Industry' },
+  { key: 'remarks', label: 'Remarks' },
+  { key: 'updatedAt', label: 'Last Updated' },
+  { key: 'createdBy', label: 'Created By' }
 ];
 
 interface CandidatesViewProps {
@@ -195,12 +196,12 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
         return false;
       }
       if (currentUser?.role === 'HR_RECRUITER' || currentUser?.role === 'HR') {
-        if (String(c['HR Email'] || '').toLowerCase() !== (currentUser?.email || '').toLowerCase()) {
+        if (String(c.hrEmail || '').toLowerCase() !== (currentUser?.email || '').toLowerCase()) {
           return false;
         }
       } else if (currentUser?.role === 'RECRUITMENT_MANAGER') {
         const team = (currentUser?.teamRecruiterEmails || []).map((e) => e.trim().toLowerCase());
-        const candHREmail = String(c['HR Email'] || '').trim().toLowerCase();
+        const candHREmail = String(c.hrEmail || '').trim().toLowerCase();
         if (!team.includes(candHREmail) && candHREmail !== (currentUser?.email || '').toLowerCase()) {
           return false;
         }
@@ -210,26 +211,26 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         const matches =
-          c['Candidate ID']?.toLowerCase().includes(q) ||
-          c['Candidate Name']?.toLowerCase().includes(q) ||
-          c['Mobile Number']?.includes(q) ||
-          c['Email ID']?.toLowerCase().includes(q) ||
-          c['Client Name']?.toLowerCase().includes(q) ||
-          c['Designation Applied']?.toLowerCase().includes(q);
+          c.candidateId?.toLowerCase().includes(q) ||
+          c.candidateName?.toLowerCase().includes(q) ||
+          c.mobile?.includes(q) ||
+          c.email?.toLowerCase().includes(q) ||
+          c.clientName?.toLowerCase().includes(q) ||
+          c.designation?.toLowerCase().includes(q);
         if (!matches) return false;
       }
 
       // Filters
-      if (filterClient && c['Client Name'] !== filterClient) return false;
-      if (filterHR && c['Assigned HR'] !== filterHR) return false;
-      if (filterDisposition && c['Calling Disposition'] !== filterDisposition) return false;
-      if (filterSubDisposition && c['Sub-Disposition'] !== filterSubDisposition) return false;
-      if (filterStage && c['Pipeline Stage'] !== filterStage) return false;
-      if (filterConnectStatus && normalizeConnectStatus(c['Connect Status']) !== filterConnectStatus) return false;
-      if (filterInterviewStatus && c['Interview Status'] !== filterInterviewStatus) return false;
-      if (filterSelectionStatus && c['Selection Status'] !== filterSelectionStatus) return false;
-      if (filterJoiningStatus && c['Joining Status'] !== filterJoiningStatus) return false;
-      if (filterIndustry && (c['Industry'] || 'Other') !== filterIndustry) return false;
+      if (filterClient && c.clientName !== filterClient) return false;
+      if (filterHR && c.assignedHR !== filterHR) return false;
+      if (filterDisposition && (c.callingDisposition || 'Not Called') !== filterDisposition) return false;
+      if (filterSubDisposition && c.subDisposition !== filterSubDisposition) return false;
+      if (filterStage && c.pipelineStage !== filterStage) return false;
+      if (filterConnectStatus && normalizeConnectStatus(c.connectStatus) !== filterConnectStatus) return false;
+      if (filterInterviewStatus && c.interviewStatus !== filterInterviewStatus) return false;
+      if (filterSelectionStatus && c.selectionStatus !== filterSelectionStatus) return false;
+      if (filterJoiningStatus && c.joiningStatus !== filterJoiningStatus) return false;
+      if (filterIndustry && (c.industry || 'Other') !== filterIndustry) return false;
 
       // Month filter: Timestamp-aware (updatedAt, entryDate, interviewDate, joiningDate, createdAt + string fallbacks)
       if (filterMonth && filterMonth !== 'All') {
@@ -240,26 +241,26 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
 
       // Interview Scheduled filter (from Dashboard Scheduled Lineups card or Funnel)
       if (filterInterviewScheduled) {
-        const isScheduled = Boolean(c['Interview Date'] && c['Interview Date'] !== '-') ||
-          c['Pipeline Stage'] === 'Interview Scheduled' ||
-          c['Sub-Disposition'] === 'Interview Schedule';
+        const isScheduled = Boolean(c.interviewDate && c.interviewDate !== '-') ||
+          c.pipelineStage === 'Interview Scheduled' ||
+          c.subDisposition === 'Interview Schedule';
         if (!isScheduled) return false;
       }
 
       // Interview Dropped filter (from Interview Attendance Dropped card)
       if (filterInterviewDropped) {
-        const isDropped = c['Pipeline Stage'] === 'Interview No Show' ||
-          c['Pipeline Stage'] === 'Dropped / Not Joined' ||
-          c['Interview Status'] === 'Drop After Lineup';
+        const isDropped = c.pipelineStage === 'Interview No Show' ||
+          c.pipelineStage === 'Dropped / Not Joined' ||
+          c.interviewStatus === 'Drop After Lineup';
         if (!isDropped) return false;
       }
 
       // Drop Reason filter (from Drop Reasons Breakdown)
       if (filterDropReason) {
-        const stage = c['Pipeline Stage'] || '';
-        const disp = c['Calling Disposition'] || '';
-        const status = c['Interview Status'] || '';
-        const subDisp = (c['Sub-Disposition'] || '').trim();
+        const stage = c.pipelineStage || '';
+        const disp = c.callingDisposition || '';
+        const status = c.interviewStatus || '';
+        const subDisp = (c.subDisposition || '').trim();
 
         const POSITIVE_STATUSES = new Set([
           'interview schedule',
@@ -283,7 +284,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
           reason = 'Interview No Show';
         } else if (status === 'Drop After Lineup') {
           reason = 'Drop After Lineup';
-        } else if (c['Selection Status'] === 'Rejected') {
+        } else if (c.selectionStatus === 'Rejected') {
           reason = 'Rejected by Client';
         } else if (disp === 'Not Reachable') {
           reason = 'Not Reachable';
@@ -360,16 +361,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
     e.stopPropagation();
     e.preventDefault();
     try {
-      const rawNumber = candidate['Mobile Number'] || '';
-      // Clean to 10-digit number: strip spaces, dashes, leading 0, duplicate 91/+91
-      let digits = String(rawNumber).replace(/\D/g, '');
-      if (digits.length === 12 && digits.startsWith('91')) {
-        digits = digits.slice(2);
-      } else if (digits.length === 11 && digits.startsWith('0')) {
-        digits = digits.slice(1);
-      } else if (digits.length > 10) {
-        digits = digits.slice(-10);
-      }
+      const digits = normalizePhoneNumber(candidate.mobile || '');
 
       if (!digits || digits.length !== 10) {
         alert('Invalid or missing phone number: Phone must contain a valid 10-digit Indian mobile number.');
@@ -378,34 +370,32 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
 
       const formattedTel = `tel:+91${digits}`;
 
-      // Open candidate drawer (opens in Calling & Status tab)
       try {
-        onSelectCandidate(candidate['Candidate ID']);
+        onSelectCandidate(candidate.candidateId);
       } catch (selErr) {
         console.warn('Could not select candidate after call:', selErr);
       }
 
-      // Automatically log call attempt in Audit Timeline (non-blocking & 2.5s debounced per candidate)
       const nowMs = Date.now();
       const shouldLogAudit =
         !lastCallAttemptRef.current ||
-        lastCallAttemptRef.current.id !== candidate['Candidate ID'] ||
+        lastCallAttemptRef.current.id !== candidate.candidateId ||
         nowMs - lastCallAttemptRef.current.at > 2500;
 
       if (shouldLogAudit) {
-        lastCallAttemptRef.current = { id: candidate['Candidate ID'], at: nowMs };
+        lastCallAttemptRef.current = { id: candidate.candidateId, at: nowMs };
         try {
           api.logAuditEntry({
-            Timestamp: formatDateTimeIST(new Date()),
-            'Candidate ID': candidate['Candidate ID'],
-            'Candidate Name': candidate['Candidate Name'],
-            Action: 'CALL_ATTEMPT',
-            'Action Type': 'CALL',
-            'Previous Value': candidate['Calling Disposition'] || 'Not Called',
-            'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
-            'Updated By': currentUser.email,
-            'HR Name': currentUser.name,
-            'Source Spreadsheet': 'CANDIDATES'
+            timestamp: formatDateTimeIST(new Date()),
+            candidateId: candidate.candidateId,
+            candidateName: candidate.candidateName,
+            action: 'CALL_ATTEMPT',
+            actionType: 'CALL',
+            previousValue: candidate.callingDisposition || 'Not Called',
+            newValue: `Call dialed to +91${digits} via Microsoft Phone Link`,
+            updatedBy: currentUser.email,
+            hrName: currentUser.name,
+            entity: 'candidates'
           }).catch((err) => console.warn('Failed to log call audit:', err));
         } catch (logErr) {
           console.warn('Failed to dispatch call audit:', logErr);
@@ -431,7 +421,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
     }
     const set = new Set<string>();
     (candidates || []).forEach((c) => {
-      if (c['Client Name']) set.add(c['Client Name']);
+      if (c.clientName) set.add(c.clientName);
     });
     return Array.from(set).sort();
   }, [clients, candidates]);
@@ -464,8 +454,8 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
       });
     }
     nonTestCandidates.forEach((c) => {
-      if (filterDisposition && c['Calling Disposition'] !== filterDisposition) return;
-      if (c['Sub-Disposition']) set.add(c['Sub-Disposition']);
+      if (filterDisposition && c.callingDisposition !== filterDisposition) return;
+      if (c.subDisposition) set.add(c.subDisposition);
     });
     return Array.from(set).sort();
   }, [dropdowns, filterDisposition, nonTestCandidates]);
@@ -478,7 +468,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
   const uniqueIndustries = useMemo(() => {
     const set = new Set<string>();
     (candidates || []).forEach((c) => {
-      if (c['Industry']) set.add(c['Industry']);
+      if (c.industry) set.add(c.industry);
     });
     return Array.from(set).sort();
   }, [candidates]);
@@ -653,7 +643,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
     if (selectedIds.length === filteredCandidates.length) {
       setSelectedIds([]);
     } else {
-      setSelectedIds(filteredCandidates.map((c) => c['Candidate ID']));
+      setSelectedIds(filteredCandidates.map((c) => c.candidateId));
     }
   };
 
@@ -736,9 +726,8 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
   const handleStageMove = async (candidate: Candidate, newStage: PipelineStage) => {
     try {
       const res = await api.updateCandidate(
-        candidate['Candidate ID'],
-        { 'Pipeline Stage': newStage },
-        candidate['Record Version']
+        candidate.candidateId,
+        { pipelineStage: newStage }
       );
       onCandidateUpdated(res.updatedCandidate);
     } catch (e: any) {
@@ -1298,17 +1287,17 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                   </tr>
                 ) : (
                   paginatedCandidates.map((c) => {
-                    const isSelected = selectedIds.includes(c['Candidate ID']);
+                    const isSelected = selectedIds.includes(c.candidateId);
                     return (
                       <tr
-                        key={c['Candidate ID']}
-                        onClick={() => onSelectCandidate(c['Candidate ID'])}
+                        key={c.candidateId}
+                        onClick={() => onSelectCandidate(c.candidateId)}
                         className={`hover:bg-muted/50 cursor-pointer transition-colors ${
                           isSelected ? 'bg-primary/5' : ''
                         }`}
                       >
                         {isAdmin && (
-                          <td className="p-3 text-center" onClick={(e) => handleToggleSelect(c['Candidate ID'], e)}>
+                          <td className="p-3 text-center" onClick={(e) => handleToggleSelect(c.candidateId, e)}>
                             {isSelected ? (
                               <CheckSquare className="h-4 w-4 text-primary" />
                             ) : (
@@ -1318,24 +1307,24 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                         )}
                         {visibleColumns['Candidate ID'] && (
                           <td className="p-3 font-mono font-medium text-foreground whitespace-nowrap sticky left-0 bg-card z-10">
-                            {c['Candidate ID']}
+                            {c.candidateId}
                           </td>
                         )}
                         {visibleColumns['Candidate Name'] && (
                           <td className="p-3 font-semibold text-foreground whitespace-nowrap">
-                            {c['Candidate Name']}
+                            {c.candidateName}
                           </td>
                         )}
                         {visibleColumns['Mobile Number'] && (
                           <td className="p-3 font-mono text-muted-foreground whitespace-nowrap">
                             <div className="flex items-center gap-1.5">
-                              <span>{c['Mobile Number'] || '-'}</span>
-                              {c['Mobile Number'] && (
+                              <span>{c.mobile || '-'}</span>
+                              {c.mobile && (
                                 <button
                                   type="button"
                                   onClick={(e) => handleInitiateCall(c, e)}
                                   title="Calls via Phone Link – set Phone Link as default app for TEL in Windows Settings"
-                                  aria-label={`Call ${c['Candidate Name']}`}
+                                  aria-label={`Call ${c.candidateName}`}
                                   className="p-1 rounded-md bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:bg-emerald-950/60 dark:text-emerald-300 dark:hover:bg-emerald-900 border border-emerald-200 dark:border-emerald-800 transition-colors shadow-sm"
                                 >
                                   <Phone className="h-3 w-3" />
@@ -1346,30 +1335,30 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                         )}
                         {visibleColumns['Designation Applied'] && (
                           <td className="p-3 text-foreground whitespace-nowrap">
-                            {c['Designation Applied'] || '-'}
+                            {c.designation || '-'}
                           </td>
                         )}
                         {visibleColumns['Client Name'] && (
                           <td className="p-3 text-foreground whitespace-nowrap">
-                            {c['Client Name'] || '-'}
+                            {c.clientName || '-'}
                           </td>
                         )}
                         {visibleColumns['Assigned HR'] && (
                           <td className="p-3 text-muted-foreground whitespace-nowrap">
-                            {c['Assigned HR'] || '-'}
+                            {c.assignedHR || '-'}
                           </td>
                         )}
                         {visibleColumns['Calling Disposition'] && (
                           <td className="p-3 whitespace-nowrap">
                             <span className="px-2 py-0.5 rounded-full text-[10px] font-medium bg-muted text-foreground">
-                              {c['Calling Disposition'] || 'Not Called'}
+                              {c.callingDisposition || 'Not Called'}
                             </span>
                           </td>
                         )}
                         {visibleColumns['Pipeline Stage'] && (
                           <td className="p-3 whitespace-nowrap">
                             {(() => {
-                              const stage = (c['Pipeline Stage'] || 'Unassigned') as PipelineStage;
+                              const stage = (c.pipelineStage || 'Unassigned') as PipelineStage;
                               const stageDef = STAGE_DEFINITIONS[stage] || STAGE_DEFINITIONS['Unassigned'];
                               return (
                                 <span
@@ -1385,17 +1374,17 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                         )}
                         {visibleColumns['Interview Date'] && (
                           <td className="p-3 font-mono text-muted-foreground whitespace-nowrap">
-                            {c['Interview Date'] || '-'}
+                            {c.interviewDate || '-'}
                           </td>
                         )}
                         {visibleColumns['Joining Status'] && (
                           <td className="p-3 whitespace-nowrap">
-                            {c['Joining Status'] || '-'}
+                            {c.joiningStatus || '-'}
                           </td>
                         )}
                         {visibleColumns['Last Updated'] && (
                           <td className="p-3 text-muted-foreground text-[11px] whitespace-nowrap font-mono">
-                            {formatDateTimeIST(c['Last Updated'] || c.updatedAt) || '-'}
+                            {formatDateTimeIST(c.updatedAt) || '-'}
                           </td>
                         )}
                         <td className="p-3 text-right">
@@ -1468,7 +1457,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
       {viewMode === 'kanban' && (
         <div className="flex gap-4 overflow-x-auto pb-6 scrollbar-thin">
           {PIPELINE_STAGES.map((stage) => {
-            const stageCandidates = filteredCandidates.filter((c) => (c['Pipeline Stage'] || 'Unassigned') === stage);
+            const stageCandidates = filteredCandidates.filter((c) => (c.pipelineStage || 'Unassigned') === stage);
             return (
               <div
                 key={stage}
@@ -1489,29 +1478,29 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                   ) : (
                     stageCandidates.map((c) => (
                       <div
-                        key={c['Candidate ID']}
-                        onClick={() => onSelectCandidate(c['Candidate ID'])}
+                        key={c.candidateId}
+                        onClick={() => onSelectCandidate(c.candidateId)}
                         className="p-3 rounded-xl bg-card border border-border shadow-sm hover:border-primary/50 transition-all cursor-pointer space-y-2 group"
                       >
                         <div className="flex items-center justify-between">
                           <span className="font-semibold text-xs text-foreground group-hover:text-primary transition-colors">
-                            {c['Candidate Name']}
+                            {c.candidateName}
                           </span>
                           <span className="text-[10px] font-mono text-muted-foreground">
-                            {c['Candidate ID']}
+                            {c.candidateId}
                           </span>
                         </div>
 
                         <div className="text-[11px] text-muted-foreground space-y-0.5">
-                          <div className="truncate">{formatRoleDisplay(c['Designation Applied'])}</div>
-                          {c['Client Name'] && (
-                            <div className="font-medium text-foreground truncate">{c['Client Name']}</div>
+                          <div className="truncate">{formatRoleDisplay(c.designation)}</div>
+                          {c.clientName && (
+                            <div className="font-medium text-foreground truncate">{c.clientName}</div>
                           )}
                         </div>
 
                         <div className="flex items-center justify-between text-[11px] text-muted-foreground pt-1">
-                          <span className="font-mono text-[10px]">{c['Mobile Number'] || '-'}</span>
-                          {c['Mobile Number'] && (
+                          <span className="font-mono text-[10px]">{c.mobile || '-'}</span>
+                          {c.mobile && (
                             <button
                               type="button"
                               onClick={(e) => handleInitiateCall(c, e)}
@@ -1524,10 +1513,10 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
                         </div>
 
                         <div className="pt-2 border-t border-border flex items-center justify-between text-[10px] text-muted-foreground">
-                          <span>HR: {c['Assigned HR']}</span>
-                          {c['Interview Date'] && (
+                          <span>HR: {c.assignedHR}</span>
+                          {c.interviewDate && (
                             <span className="font-mono text-blue-600 dark:text-blue-400 font-medium">
-                              📅 {c['Interview Date']}
+                              📅 {c.interviewDate}
                             </span>
                           )}
                         </div>
@@ -1554,6 +1543,7 @@ export const CandidatesView: React.FC<CandidatesViewProps> = ({
           hrs={hrs}
           users={users}
           onSuccess={onRefresh}
+          onViewCandidate={(id) => onSelectCandidate(id)}
         />
       )}
     </div>

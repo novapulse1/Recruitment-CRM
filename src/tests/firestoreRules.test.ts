@@ -30,15 +30,28 @@ describe('Firestore Security Rules Policy Clauses', () => {
 
   it('scopes recruiter candidate reads, creates, and updates by HR Email and blocks recruiter soft-delete', () => {
     const candBlock = extractBlock('match /candidates/{candidateId}');
-    assert.match(candBlock, /allow read:[\s\S]*resource\.data\['HR Email'\]\.lower\(\) == request\.auth\.token\.email\.lower\(\)/);
-    assert.match(candBlock, /allow create:[\s\S]*request\.resource\.data\['HR Email'\]\.lower\(\) == request\.auth\.token\.email\.lower\(\)/);
-    assert.match(candBlock, /allow update:[\s\S]*request\.resource\.data\['Record Status'\] != 'Deleted'/);
+    assert.match(candBlock, /allow read:[\s\S]*candHrEmail\(resource\.data\)\.lower\(\) == request\.auth\.token\.email\.lower\(\)/);
+    assert.match(candBlock, /allow create:[\s\S]*candHrEmail\(request\.resource\.data\)\.lower\(\) == request\.auth\.token\.email\.lower\(\)/);
+    assert.match(candBlock, /allow create:[\s\S]*candidateKeysValidOnCreate\(candidateId,\s*request\.resource\.data\)/);
+    assert.match(candBlock, /allow update:[\s\S]*!candIsDeleted\(request\.resource\.data\)/);
   });
 
-  it('enforces append-only audits requiring Action, Candidate ID, and Updated By', () => {
+  it('enforces append-only audits requiring Action/action, Candidate ID/candidateId, and Updated By/updatedBy', () => {
     const auditsBlock = extractBlock('match /audits/{auditId}');
     assert.match(auditsBlock, /hasAll\(\['Action', 'Candidate ID', 'Updated By'\]\)/);
+    assert.match(auditsBlock, /hasAll\(\['action', 'candidateId', 'updatedBy'\]\)/);
     assert.match(auditsBlock, /allow update, delete:\s*if\s*false;/);
+  });
+
+  it('blocks FINANCE role from direct reads on candidate PII collections', () => {
+    for (const blockName of [
+      'match /candidates/{candidateId}',
+      'match /interviews/{interviewId}',
+      'match /leads/{leadId}'
+    ]) {
+      const block = extractBlock(blockName);
+      assert.doesNotMatch(block, /isFinance\(\)/, `${blockName} must not allow FINANCE PII reads`);
+    }
   });
 
   it('allows recruiter counter allocation on counters/* and config/counters, and admin updates on config/health', () => {

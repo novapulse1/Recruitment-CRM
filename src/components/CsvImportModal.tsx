@@ -12,7 +12,8 @@ import {
   ArrowLeft,
   ChevronRight,
   RefreshCw,
-  AlertCircle
+  AlertCircle,
+  ExternalLink
 } from 'lucide-react';
 import type { Candidate, Client, DropdownOption, HRRecord, RBACUser, User } from '../types';
 import { api } from '../services/api';
@@ -21,8 +22,8 @@ import { STANDARD_FIELDS, type StandardFieldDef } from '../utils/csvImportSchema
 import {
   validateAndNormalizeCsvRows,
   buildCsvImportPlan,
-  type CsvValidationRow,
-  type DuplicateStrategy
+  type CsvRejectedRow,
+  type CsvValidationRow
 } from '../utils/csvImportEngine';
 
 export interface CsvImportModalProps {
@@ -36,6 +37,7 @@ export interface CsvImportModalProps {
   hrs?: HRRecord[];
   users?: (User | RBACUser)[];
   onSuccess: () => void;
+  onViewCandidate?: (candidateId: string) => void;
 }
 
 type ImportStep = 'upload' | 'mapping' | 'preview' | 'importing' | 'complete';
@@ -50,15 +52,17 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   uniqueHRs = [],
   hrs = [],
   users = [],
-  onSuccess
+  onSuccess,
+  onViewCandidate
 }) => {
+  const isSuperAdmin = currentUser.role === 'SUPER_ADMIN';
   const [step, setStep] = useState<ImportStep>('upload');
   const [file, setFile] = useState<File | null>(null);
   const [csvHeaders, setCsvHeaders] = useState<string[]>([]);
   const [csvRawData, setCsvRawData] = useState<Record<string, any>[]>([]);
   const [columnMapping, setColumnMapping] = useState<Record<string, string>>({}); // CSV Header -> Standard Field Key
-  const [duplicateStrategy, setDuplicateStrategy] = useState<DuplicateStrategy>('skip');
   const [upsertById, setUpsertById] = useState<boolean>(false);
+  const [modalError, setModalError] = useState<string | null>(null);
   const [remoteExistingIds, setRemoteExistingIds] = useState<Set<string>>(new Set());
   const [checkingRemoteIds, setCheckingRemoteIds] = useState<boolean>(false);
   const [clientRemaps, setClientRemaps] = useState<Record<string, string>>({}); // Unknown Client Name -> Master Client Name / ''
@@ -76,7 +80,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   const [importResult, setImportResult] = useState<{
     createdCount: number;
     updatedCount: number;
-    skippedCount: number;
+    rejectedRows: CsvRejectedRow[];
     failedCount: number;
     errors: { id?: string; error: string }[];
     failedCreate?: Candidate[];
@@ -93,8 +97,8 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
       setCsvHeaders([]);
       setCsvRawData([]);
       setColumnMapping({});
-      setDuplicateStrategy('skip');
       setUpsertById(false);
+      setModalError(null);
       setRemoteExistingIds(new Set());
       setCheckingRemoteIds(false);
       setClientRemaps({});
@@ -150,7 +154,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   // Batch-check any Candidate IDs present in the CSV against Firestore (30 IDs per `in` query)
   useEffect(() => {
     if (step !== 'preview') return;
-    const idCol = Object.entries(columnMapping).find(([, std]) => std === 'Candidate ID')?.[0];
+    const idCol = Object.entries(columnMapping).find(([, std]) => std === 'candidateId')?.[0];
     if (!idCol) {
       setRemoteExistingIds(new Set());
       return;
@@ -277,8 +281,9 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
 
   // File Upload & Parse
   const handleFileUpload = (selectedFile: File) => {
+    setModalError(null);
     if (!selectedFile.name.toLowerCase().endsWith('.csv')) {
-      alert('Please upload a valid .csv file.');
+      setModalError('Please upload a valid .csv file.');
       return;
     }
 
@@ -293,12 +298,12 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
         });
 
         if (rows.length === 0) {
-          alert('The uploaded CSV file is empty.');
+          setModalError('The uploaded CSV file is empty.');
           return;
         }
 
         if (rows.length > 5000) {
-          alert(`File has ${rows.length} rows. Maximum 5,000 rows supported at once. Please split your file.`);
+          setModalError(`File has ${rows.length} rows. Maximum 5,000 rows supported at once. Please split your file.`);
           return;
         }
 
@@ -312,7 +317,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
         setStep('mapping');
       },
       error: (err) => {
-        alert('Failed to parse CSV: ' + err.message);
+        setModalError('Failed to parse CSV: ' + err.message);
       }
     });
   };
@@ -320,8 +325,8 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   // Validation: Check if Candidate Name and Mobile Number are mapped
   const mappingIsValid = useMemo(() => {
     const mappedValues = Object.values(columnMapping);
-    const hasName = mappedValues.includes('Candidate Name');
-    const hasMobile = mappedValues.includes('Mobile Number');
+    const hasName = mappedValues.includes('candidateName');
+    const hasMobile = mappedValues.includes('mobile');
     return hasName && hasMobile;
   }, [columnMapping]);
 
@@ -342,7 +347,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
       hrs,
       users,
       allowedRoles,
-      upsertById
+      upsertById: isSuperAdmin && upsertById
     });
   }, [
     step,
@@ -355,6 +360,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
     hrs,
     users,
     allowedRoles,
+    isSuperAdmin,
     upsertById,
     clientRemaps
   ]);
@@ -399,11 +405,11 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
 
       if (previewSearch.trim()) {
         const q = previewSearch.toLowerCase();
-        const cid = (r.extracted['Candidate ID'] || '').toLowerCase();
-        const name = (r.extracted['Candidate Name'] || '').toLowerCase();
-        const phone = (r.extracted['Mobile Number'] || '').toLowerCase();
-        const email = (r.extracted['Email ID'] || '').toLowerCase();
-        const client = (r.extracted['Client Name'] || '').toLowerCase();
+        const cid = (r.extracted.candidateId || '').toLowerCase();
+        const name = (r.extracted.candidateName || '').toLowerCase();
+        const phone = (r.extracted.mobile || '').toLowerCase();
+        const email = (r.extracted.email || '').toLowerCase();
+        const client = (r.extracted.clientName || '').toLowerCase();
         if (!cid.includes(q) && !name.includes(q) && !phone.includes(q) && !email.includes(q) && !client.includes(q)) {
           return false;
         }
@@ -417,16 +423,64 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   const importPlan = useMemo(() => {
     return buildCsvImportPlan({
       validatedRows,
-      duplicateStrategy,
       clients,
       detectedByEmail: currentUser.email
     });
-  }, [validatedRows, duplicateStrategy, clients, currentUser.email]);
+  }, [validatedRows, clients, currentUser.email]);
+
+  // Download rejected rows CSV (with original columns + Matched Field + Matched Candidate ID + Error Reason)
+  const handleDownloadRejectedCsv = () => {
+    const rows = importResult?.rejectedRows || importPlan.rejectedRows || [];
+    if (rows.length === 0) return;
+
+    const baseHeaders = csvHeaders.length > 0 ? csvHeaders : Object.keys(rows[0].raw || {});
+    const exportHeaders = [...baseHeaders, 'CSV Row #', 'Matched Field', 'Matched Candidate ID', 'Error Reason'];
+    const escapeCell = (v: any) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+
+    const lines = [
+      exportHeaders.map(escapeCell).join(','),
+      ...rows.map((r) =>
+        [
+          ...baseHeaders.map((h) => escapeCell(r.raw?.[h] ?? '')),
+          escapeCell(r.rowNumber),
+          escapeCell(r.matchedField),
+          escapeCell(r.existingCandidateId || ''),
+          escapeCell(r.reason)
+        ].join(',')
+      )
+    ];
+
+    const blob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `NovaPulse_Rejected_Import_Rows_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
 
   // Execute Import
   const handleExecuteImport = async () => {
+    setModalError(null);
     if (importPlan.totalToProcess === 0) {
-      alert('No valid candidates to import.');
+      // Still log detected duplicate rows even if all rows were rejected
+      if (importPlan.duplicateLogs.length > 0) {
+        try {
+          await api.bulkImportCandidates([], [], undefined, { duplicateLogs: importPlan.duplicateLogs });
+        } catch {
+          // Non-fatal
+        }
+      }
+      setImportResult({
+        createdCount: 0,
+        updatedCount: 0,
+        rejectedRows: importPlan.rejectedRows,
+        failedCount: 0,
+        errors: []
+      });
+      setStep('complete');
       return;
     }
 
@@ -444,20 +498,20 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
         }
 
         importPlan.toCreateNeedingNewId.forEach((cand, idx) => {
-          cand['Candidate ID'] = allocatedIds[idx];
+          cand.candidateId = allocatedIds[idx];
         });
       }
 
       const allToCreate = [...importPlan.toCreateWithPreservedId, ...importPlan.toCreateNeedingNewId];
       let highestImportedNum = importPlan.highestImportedIdNum;
       allToCreate.forEach((c) => {
-        const parsed = parseCandidateIdNumber(c['Candidate ID']);
+        const parsed = parseCandidateIdNumber(c.candidateId);
         if (parsed !== null && parsed > highestImportedNum) {
           highestImportedNum = parsed;
         }
       });
 
-      // 2. Perform batched writes (<= 450 ops per chunk) with retries + per-candidate IMPORT audit + duplicate log
+      // 2. Perform per-row atomic transactions + IMPORT audit + duplicate log
       const result = await api.bulkImportCandidates(
         allToCreate,
         importPlan.toUpdate,
@@ -472,10 +526,14 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
         await api.syncCandidateCounterMax(highestImportedNum);
       }
 
+      const combinedRejected = [...importPlan.rejectedRows, ...(result.runtimeRejectedRows || [])].sort(
+        (a, b) => a.rowNumber - b.rowNumber
+      );
+
       setImportResult({
         createdCount: result.createdCount,
         updatedCount: result.updatedCount,
-        skippedCount: importPlan.skippedCount,
+        rejectedRows: combinedRejected,
         failedCount: result.failedCount,
         errors: result.failedErrors,
         failedCreate: result.failedCreate,
@@ -484,7 +542,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
 
       setStep('complete');
     } catch (err: any) {
-      alert('Import failed: ' + err.message);
+      setModalError('Import failed: ' + (err?.message || 'Unknown error'));
       setStep('preview');
     }
   };
@@ -492,6 +550,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
   // Resumable retry for only the failed batches
   const handleRetryFailedChunks = async () => {
     if (!importResult) return;
+    setModalError(null);
     const retryCreate = importResult.failedCreate || [];
     const retryUpdate = importResult.failedUpdate || [];
     const retryTotal = retryCreate.length + retryUpdate.length;
@@ -508,7 +567,9 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
       setImportResult((prev) => ({
         createdCount: (prev?.createdCount || 0) + retryRes.createdCount,
         updatedCount: (prev?.updatedCount || 0) + retryRes.updatedCount,
-        skippedCount: prev?.skippedCount || 0,
+        rejectedRows: [...(prev?.rejectedRows || []), ...(retryRes.runtimeRejectedRows || [])].sort(
+          (a, b) => a.rowNumber - b.rowNumber
+        ),
         failedCount: retryRes.failedCount,
         errors: retryRes.failedErrors,
         failedCreate: retryRes.failedCreate,
@@ -516,7 +577,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
       }));
       setStep('complete');
     } catch (err: any) {
-      alert('Retry failed: ' + err.message);
+      setModalError('Retry failed: ' + (err?.message || 'Unknown error'));
       setStep('complete');
     }
   };
@@ -588,6 +649,23 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
 
         {/* Modal Body */}
         <div className="flex-1 overflow-y-auto p-6 space-y-6">
+          {modalError && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-300 bg-rose-50 dark:bg-rose-950/40 px-4 py-3 text-xs text-rose-800 dark:text-rose-200 flex items-center justify-between gap-2"
+            >
+              <span className="font-semibold">{modalError}</span>
+              <button
+                type="button"
+                onClick={() => setModalError(null)}
+                className="p-0.5 rounded hover:bg-rose-200/50 dark:hover:bg-rose-900/50"
+                aria-label="Dismiss error"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          )}
+
           {/* STEP 1: UPLOAD */}
           {step === 'upload' && (
             <div className="space-y-6 py-4">
@@ -755,7 +833,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
           {step === 'preview' && (
             <div className="space-y-4">
               {/* Dry-run Breakdown Cards */}
-              <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              <div className={`grid grid-cols-2 ${isSuperAdmin ? 'sm:grid-cols-5' : 'sm:grid-cols-4'} gap-3`}>
                 <div className="p-3 rounded-xl border border-border bg-card shadow-sm">
                   <div className="text-[11px] text-muted-foreground">Total Rows</div>
                   <div className="text-xl font-bold text-foreground">{counts.total}</div>
@@ -764,7 +842,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                   )}
                 </div>
                 <div className="p-3 rounded-xl border border-emerald-300/40 bg-emerald-50/50 dark:bg-emerald-950/20 shadow-sm">
-                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">New Inserts</div>
+                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">Ready to Import</div>
                   <div className="text-xl font-bold text-emerald-800 dark:text-emerald-300">
                     {importPlan.toCreate.length}
                   </div>
@@ -772,28 +850,30 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                     {importPlan.newByPreservedIdCount} preserved ID · {importPlan.newGeneratedIdCount} auto-ID
                   </div>
                 </div>
-                <div className="p-3 rounded-xl border border-blue-300/40 bg-blue-50/50 dark:bg-blue-950/20 shadow-sm">
-                  <div className="text-[11px] text-blue-700 dark:text-blue-400 font-medium">Updated</div>
-                  <div className="text-xl font-bold text-blue-800 dark:text-blue-300">
-                    {importPlan.toUpdate.length}
+                {isSuperAdmin && (
+                  <div className="p-3 rounded-xl border border-blue-300/40 bg-blue-50/50 dark:bg-blue-950/20 shadow-sm">
+                    <div className="text-[11px] text-blue-700 dark:text-blue-400 font-medium">ID Upsert Updates</div>
+                    <div className="text-xl font-bold text-blue-800 dark:text-blue-300">
+                      {importPlan.toUpdate.length}
+                    </div>
+                    <div className="text-[10px] text-blue-700/80 dark:text-blue-300/80">
+                      Super Admin only
+                    </div>
                   </div>
-                  <div className="text-[10px] text-blue-700/80 dark:text-blue-300/80">
-                    {importPlan.updatedByIdCount} by ID · {importPlan.updatedByDupCount} by match
+                )}
+                <div className="p-3 rounded-xl border border-rose-300/50 bg-rose-50/60 dark:bg-rose-950/25 shadow-sm">
+                  <div className="text-[11px] text-rose-700 dark:text-rose-400 font-medium">
+                    Duplicates (Rejected)
                   </div>
-                </div>
-                <div className="p-3 rounded-xl border border-amber-300/40 bg-amber-50/50 dark:bg-amber-950/20 shadow-sm">
-                  <div className="text-[11px] text-amber-700 dark:text-amber-400 font-medium">
-                    Duplicate (Phone/Email)
-                  </div>
-                  <div className="text-xl font-bold text-amber-800 dark:text-amber-300">
+                  <div className="text-xl font-bold text-rose-800 dark:text-rose-300">
                     {importPlan.duplicateByPhoneOrEmailCount}
                   </div>
-                  <div className="text-[10px] text-amber-700/80 dark:text-amber-300/80">
-                    {importPlan.duplicateLogs.length} logged
+                  <div className="text-[10px] text-rose-700/80 dark:text-rose-300/80">
+                    Excluded · logged to Duplicate Log
                   </div>
                 </div>
                 <div className="p-3 rounded-xl border border-rose-300/40 bg-rose-50/50 dark:bg-rose-950/20 shadow-sm">
-                  <div className="text-[11px] text-rose-700 dark:text-rose-400 font-medium">Invalid Rows</div>
+                  <div className="text-[11px] text-rose-700 dark:text-rose-400 font-medium">Invalid Rows (Rejected)</div>
                   <div className="text-xl font-bold text-rose-800 dark:text-rose-300">{counts.error}</div>
                 </div>
               </div>
@@ -825,107 +905,55 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                 </div>
               )}
 
-              {/* Upsert by Candidate ID Mode Toggle */}
-              <div className="rounded-xl border border-border bg-muted/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
-                <label className="flex items-start sm:items-center gap-2.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={upsertById}
-                    onChange={(e) => setUpsertById(e.target.checked)}
-                    className="h-4 w-4 rounded border-border text-primary"
-                  />
-                  <span>
-                    <strong className="text-foreground">Upsert by Candidate ID:</strong>{' '}
-                    <span className="text-muted-foreground">
-                      Update existing records when CSV <code className="font-mono">Candidate ID</code> matches Firestore; create new records preserving unused IDs.
+              {/* Super-Admin-Only Update by Candidate ID Toggle (Off by default) */}
+              {isSuperAdmin && (
+                <div className="rounded-xl border border-border bg-muted/30 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <label className="flex items-start sm:items-center gap-2.5 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={upsertById}
+                      onChange={(e) => setUpsertById(e.target.checked)}
+                      className="h-4 w-4 rounded border-border text-primary"
+                    />
+                    <span>
+                      <strong className="text-foreground">Super Admin Only — Update Existing by Candidate ID:</strong>{' '}
+                      <span className="text-muted-foreground">
+                        Patch records matching CSV <code className="font-mono">Candidate ID</code> (phone/email duplicates are still strictly rejected).
+                      </span>
                     </span>
-                  </span>
-                </label>
-                {importPlan.highestImportedIdNum > 0 && (
-                  <span className="text-[11px] font-mono text-primary shrink-0">
-                    Max ID floor sync: {`NP-CAN-${String(importPlan.highestImportedIdNum).padStart(6, '0')}`}
-                  </span>
-                )}
-              </div>
+                  </label>
+                  {importPlan.highestImportedIdNum > 0 && (
+                    <span className="text-[11px] font-mono text-primary shrink-0">
+                      Max ID floor sync: {`NP-CAN-${String(importPlan.highestImportedIdNum).padStart(6, '0')}`}
+                    </span>
+                  )}
+                </div>
+              )}
 
-              {/* Duplicate Resolution Strategy Banner */}
+              {/* Strict Duplicate Rejection Notice */}
               {counts.duplicate > 0 && (
-                <div className="rounded-xl border border-amber-300/50 bg-amber-50/70 dark:bg-amber-950/30 p-4 space-y-3">
-                  <div className="flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
-                    <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />
-                    {counts.duplicate} duplicate candidate(s) detected. Choose how to handle duplicates:
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-300/60 bg-rose-50/70 dark:bg-rose-950/30 p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs text-rose-900 dark:text-rose-200"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertTriangle className="h-4 w-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" />
+                    <div>
+                      <div className="font-bold">
+                        {counts.duplicate} duplicate row(s) detected and excluded from import.
+                      </div>
+                      <div className="text-[11px] opacity-90 mt-0.5">
+                        Duplicate mobile, alternate mobile, or email rows are rejected cleanly (never created, updated, or put on hold) and recorded in Duplicate Detection Log.
+                      </div>
+                    </div>
                   </div>
-
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
-                    <label
-                      className={`flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors ${
-                        duplicateStrategy === 'skip'
-                          ? 'border-amber-500 bg-amber-100/60 dark:bg-amber-900/40 font-semibold text-amber-900 dark:text-amber-100'
-                          : 'border-border bg-card/60 hover:bg-card text-foreground'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="dupStrategy"
-                        value="skip"
-                        checked={duplicateStrategy === 'skip'}
-                        onChange={() => setDuplicateStrategy('skip')}
-                        className="mt-0.5 text-primary"
-                      />
-                      <div>
-                        <div>Skip Duplicates (Default)</div>
-                        <div className="text-[11px] text-muted-foreground font-normal">
-                          Leave existing records untouched.
-                        </div>
-                      </div>
-                    </label>
-
-                    <label
-                      className={`flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors ${
-                        duplicateStrategy === 'update'
-                          ? 'border-amber-500 bg-amber-100/60 dark:bg-amber-900/40 font-semibold text-amber-900 dark:text-amber-100'
-                          : 'border-border bg-card/60 hover:bg-card text-foreground'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="dupStrategy"
-                        value="update"
-                        checked={duplicateStrategy === 'update'}
-                        onChange={() => setDuplicateStrategy('update')}
-                        className="mt-0.5 text-primary"
-                      />
-                      <div>
-                        <div>Update Existing Records</div>
-                        <div className="text-[11px] text-muted-foreground font-normal">
-                          Merge CSV fields into existing candidate and bump version.
-                        </div>
-                      </div>
-                    </label>
-
-                    <label
-                      className={`flex items-start gap-2.5 p-3 rounded-lg border cursor-pointer transition-colors ${
-                        duplicateStrategy === 'hold'
-                          ? 'border-amber-500 bg-amber-100/60 dark:bg-amber-900/40 font-semibold text-amber-900 dark:text-amber-100'
-                          : 'border-border bg-card/60 hover:bg-card text-foreground'
-                      }`}
-                    >
-                      <input
-                        type="radio"
-                        name="dupStrategy"
-                        value="hold"
-                        checked={duplicateStrategy === 'hold'}
-                        onChange={() => setDuplicateStrategy('hold')}
-                        className="mt-0.5 text-primary"
-                      />
-                      <div>
-                        <div>Import as DUPLICATE HOLD</div>
-                        <div className="text-[11px] text-muted-foreground font-normal">
-                          Generate new ID, set stage to DUPLICATE HOLD.
-                        </div>
-                      </div>
-                    </label>
-                  </div>
+                  <button
+                    type="button"
+                    onClick={handleDownloadRejectedCsv}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-300 bg-white dark:bg-rose-950/60 text-rose-700 dark:text-rose-200 hover:bg-rose-100/70 font-semibold shrink-0"
+                  >
+                    <Download className="h-3.5 w-3.5" /> Download rejected rows (CSV)
+                  </button>
                 </div>
               )}
 
@@ -984,18 +1012,20 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                   >
                     New ({counts.ready})
                   </button>
-                  <button
-                    onClick={() => setPreviewFilter('upsert')}
-                    className={`px-3 py-1 rounded-lg font-medium transition-colors ${
-                      previewFilter === 'upsert' ? 'bg-card text-blue-600 shadow-sm' : 'text-muted-foreground hover:text-foreground'
-                    }`}
-                  >
-                    Updates ({counts.upsert})
-                  </button>
+                  {isSuperAdmin && (
+                    <button
+                      onClick={() => setPreviewFilter('upsert')}
+                      className={`px-3 py-1 rounded-lg font-medium transition-colors ${
+                        previewFilter === 'upsert' ? 'bg-card text-blue-600 shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                      }`}
+                    >
+                      Updates ({counts.upsert})
+                    </button>
+                  )}
                   <button
                     onClick={() => setPreviewFilter('duplicate')}
                     className={`px-3 py-1 rounded-lg font-medium transition-colors ${
-                      previewFilter === 'duplicate' ? 'bg-card text-amber-600 shadow-sm' : 'text-muted-foreground hover:text-foreground'
+                      previewFilter === 'duplicate' ? 'bg-card text-rose-600 shadow-sm' : 'text-muted-foreground hover:text-foreground'
                     }`}
                   >
                     Duplicates ({counts.duplicate})
@@ -1028,7 +1058,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                   <thead className="bg-muted text-muted-foreground border-b border-border sticky top-0 z-10">
                     <tr>
                       <th className="py-2 px-3 font-semibold w-12">#</th>
-                      <th className="py-2 px-3 font-semibold w-24">Status</th>
+                      <th className="py-2 px-3 font-semibold w-28">Status</th>
                       <th className="py-2 px-3 font-semibold">Candidate Name</th>
                       <th className="py-2 px-3 font-semibold">Mobile Number</th>
                       <th className="py-2 px-3 font-semibold">Client</th>
@@ -1049,10 +1079,8 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                         <tr
                           key={row.rowIndex}
                           className={`hover:bg-muted/20 ${
-                            row.status === 'Error'
-                              ? 'bg-rose-50/20 dark:bg-rose-950/10'
-                              : row.status === 'Duplicate'
-                              ? 'bg-amber-50/20 dark:bg-amber-950/10'
+                            row.status === 'Error' || row.status === 'Duplicate'
+                              ? 'bg-rose-50/40 dark:bg-rose-950/20'
                               : ''
                           }`}
                         >
@@ -1071,36 +1099,36 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                               </span>
                             )}
                             {row.status === 'Duplicate' && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
-                                <AlertTriangle className="h-3 w-3" />
-                                Duplicate
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300">
+                                <XCircle className="h-3 w-3" />
+                                Duplicate (Excluded)
                               </span>
                             )}
                             {row.status === 'Error' && (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold bg-rose-100 text-rose-800 dark:bg-rose-900/40 dark:text-rose-300">
                                 <XCircle className="h-3 w-3" />
-                                Error
+                                Invalid (Excluded)
                               </span>
                             )}
                           </td>
                           <td className="py-2 px-3 font-semibold text-foreground">
-                            {row.extracted['Candidate Name'] || <em className="text-rose-500">(missing)</em>}
+                            {row.extracted.candidateName || <em className="text-rose-500">(missing)</em>}
                           </td>
                           <td className="py-2 px-3 font-mono text-[11px]">
-                            {row.normalizedPhone || row.extracted['Mobile Number'] || (
+                            {row.normalizedPhone || row.extracted.mobile || (
                               <em className="text-rose-500">(missing)</em>
                             )}
                           </td>
                           <td className="py-2 px-3 text-muted-foreground">
-                            {row.extracted['Client Name'] || '-'}
+                            {row.extracted.clientName || '-'}
                             {row.unknownClient && (
                               <span className="ml-1 text-[10px] text-amber-600 dark:text-amber-400 font-semibold">
                                 (Unknown)
                               </span>
                             )}
                           </td>
-                          <td className="py-2 px-3 text-muted-foreground">{row.extracted['Assigned HR'] || '-'}</td>
-                          <td className="py-2 px-3 text-muted-foreground">{row.extracted['Pipeline Stage'] || '-'}</td>
+                          <td className="py-2 px-3 text-muted-foreground">{row.extracted.assignedHR || '-'}</td>
+                          <td className="py-2 px-3 text-muted-foreground">{row.extracted.pipelineStage || '-'}</td>
                           <td className="py-2 px-3 text-[11px]">
                             {row.errorMessages.length > 0 && (
                               <span className="text-rose-600 dark:text-rose-400 font-medium">
@@ -1108,9 +1136,21 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
                               </span>
                             )}
                             {row.duplicateReason && (
-                              <span className="text-amber-700 dark:text-amber-300">
-                                {row.duplicateReason}
-                              </span>
+                              <div className="flex flex-wrap items-center gap-2 text-rose-700 dark:text-rose-300 font-medium">
+                                <span>{row.duplicateReason}</span>
+                                {row.duplicateMatch?.candidateId && onViewCandidate && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onClose();
+                                      onViewCandidate(row.duplicateMatch!.candidateId);
+                                    }}
+                                    className="inline-flex items-center gap-0.5 text-primary hover:underline font-semibold"
+                                  >
+                                    <ExternalLink className="h-3 w-3" /> View
+                                  </button>
+                                )}
+                              </div>
                             )}
                             {row.status === 'Ready' && (
                               <span className="text-muted-foreground">
@@ -1142,7 +1182,7 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
               </div>
               <h3 className="text-base font-bold text-foreground">Importing Candidates to Firestore...</h3>
               <p className="text-xs text-muted-foreground">
-                Preserving valid CSV Candidate IDs, reserving missing IDs, and writing atomic batches (≤ 450 writes per batch) with
+                Preserving valid CSV Candidate IDs, reserving missing IDs, and committing atomic key transactions per row with
                 automatic retry handling.
               </p>
 
@@ -1165,50 +1205,120 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
 
           {/* STEP 5: IMPORT COMPLETE */}
           {step === 'complete' && importResult && (
-            <div className="py-8 max-w-lg mx-auto text-center space-y-6">
-              <div className="h-16 w-16 bg-emerald-100 dark:bg-emerald-950/60 rounded-full flex items-center justify-center mx-auto text-emerald-600 dark:text-emerald-400">
-                <CheckCircle2 className="h-10 w-10" />
-              </div>
-
-              <div className="space-y-1">
-                <h3 className="text-lg font-bold text-foreground">Import Complete!</h3>
+            <div className="py-4 max-w-4xl mx-auto space-y-5">
+              <div className="text-center space-y-2">
+                <div className="h-14 w-14 bg-emerald-100 dark:bg-emerald-950/60 rounded-full flex items-center justify-center mx-auto text-emerald-600 dark:text-emerald-400">
+                  <CheckCircle2 className="h-8 w-8" />
+                </div>
+                <h3 className="text-lg font-bold text-foreground">
+                  {importResult.createdCount + importResult.updatedCount} imported · {importResult.rejectedRows.length} rejected
+                  {importResult.rejectedRows.some((r) => r.matchedField !== 'Validation') ? ' (already exist)' : ''}
+                </h3>
                 <p className="text-xs text-muted-foreground">
-                  The candidates have been processed and synced directly with Cloud Firestore.
+                  Unique rows were synced atomically to Firestore. Duplicate and invalid rows were blocked and logged.
                 </p>
               </div>
 
               {/* Results Breakdown Grid */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-left">
+              <div className={`grid grid-cols-2 ${isSuperAdmin && importResult.updatedCount > 0 ? 'sm:grid-cols-4' : 'sm:grid-cols-3'} gap-3 text-left`}>
                 <div className="p-3 rounded-xl border border-emerald-300/40 bg-emerald-50/50 dark:bg-emerald-950/20">
-                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">Created</div>
+                  <div className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium">Imported (Created)</div>
                   <div className="text-xl font-bold text-emerald-800 dark:text-emerald-300">
                     {importResult.createdCount}
                   </div>
                 </div>
-                <div className="p-3 rounded-xl border border-blue-300/40 bg-blue-50/50 dark:bg-blue-950/20">
-                  <div className="text-[11px] text-blue-700 dark:text-blue-400 font-medium">Updated</div>
-                  <div className="text-xl font-bold text-blue-800 dark:text-blue-300">
-                    {importResult.updatedCount}
+                {isSuperAdmin && importResult.updatedCount > 0 && (
+                  <div className="p-3 rounded-xl border border-blue-300/40 bg-blue-50/50 dark:bg-blue-950/20">
+                    <div className="text-[11px] text-blue-700 dark:text-blue-400 font-medium">Updated (By ID)</div>
+                    <div className="text-xl font-bold text-blue-800 dark:text-blue-300">
+                      {importResult.updatedCount}
+                    </div>
                   </div>
-                </div>
-                <div className="p-3 rounded-xl border border-amber-300/40 bg-amber-50/50 dark:bg-amber-950/20">
-                  <div className="text-[11px] text-amber-700 dark:text-amber-400 font-medium">Skipped</div>
-                  <div className="text-xl font-bold text-amber-800 dark:text-amber-300">
-                    {importResult.skippedCount}
-                  </div>
-                </div>
+                )}
                 <div className="p-3 rounded-xl border border-rose-300/40 bg-rose-50/50 dark:bg-rose-950/20">
-                  <div className="text-[11px] text-rose-700 dark:text-rose-400 font-medium">Failed</div>
+                  <div className="text-[11px] text-rose-700 dark:text-rose-400 font-medium">Rejected (Duplicates / Invalid)</div>
                   <div className="text-xl font-bold text-rose-800 dark:text-rose-300">
+                    {importResult.rejectedRows.length}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl border border-border bg-muted/30">
+                  <div className="text-[11px] text-muted-foreground font-medium">System Errors</div>
+                  <div className="text-xl font-bold text-foreground">
                     {importResult.failedCount}
                   </div>
                 </div>
               </div>
 
-              {/* Error messages if any */}
+              {/* Rejected Rows Breakdown Table + Download CSV */}
+              {importResult.rejectedRows.length > 0 && (
+                <div className="space-y-2.5 text-left">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="text-xs font-bold text-foreground flex items-center gap-1.5">
+                      <AlertTriangle className="h-4 w-4 text-rose-600" />
+                      Rejected Rows ({importResult.rejectedRows.length})
+                    </h4>
+                    <button
+                      type="button"
+                      onClick={handleDownloadRejectedCsv}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-rose-300 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-200 hover:bg-rose-100/80 text-xs font-semibold"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download rejected rows (CSV)
+                    </button>
+                  </div>
+
+                  <div className="rounded-xl border border-border overflow-hidden max-h-64 overflow-y-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="bg-muted text-muted-foreground border-b border-border sticky top-0 z-10">
+                        <tr>
+                          <th className="py-2 px-3 font-semibold w-16">Row #</th>
+                          <th className="py-2 px-3 font-semibold">Candidate Name</th>
+                          <th className="py-2 px-3 font-semibold">Matched Phone / Email</th>
+                          <th className="py-2 px-3 font-semibold">Reason</th>
+                          <th className="py-2 px-3 font-semibold text-right">Existing Record</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-border">
+                        {importResult.rejectedRows.map((rej, idx) => (
+                          <tr key={`${rej.rowNumber}-${idx}`} className="bg-rose-50/30 dark:bg-rose-950/15">
+                            <td className="py-2 px-3 font-mono text-muted-foreground">{rej.rowNumber}</td>
+                            <td className="py-2 px-3 font-semibold text-foreground">{rej.candidateName}</td>
+                            <td className="py-2 px-3 font-mono text-[11px]">
+                              {rej.matchedValue ? `${rej.matchedField}: ${rej.matchedValue}` : rej.matchedField}
+                            </td>
+                            <td className="py-2 px-3 text-rose-700 dark:text-rose-300">{rej.reason}</td>
+                            <td className="py-2 px-3 text-right whitespace-nowrap">
+                              {rej.existingCandidateId && onViewCandidate ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSuccess();
+                                    onClose();
+                                    onViewCandidate(rej.existingCandidateId!);
+                                  }}
+                                  className="inline-flex items-center gap-1 text-primary hover:underline font-semibold"
+                                >
+                                  <ExternalLink className="h-3 w-3" />
+                                  {rej.existingCandidateId}
+                                </button>
+                              ) : rej.existingCandidateId ? (
+                                <span className="font-mono text-muted-foreground">{rej.existingCandidateId}</span>
+                              ) : (
+                                <span className="text-muted-foreground">-</span>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </div>
+              )}
+
+              {/* System Batch Errors if any */}
               {importResult.errors.length > 0 && (
                 <div className="p-3 rounded-xl border border-rose-300 bg-rose-50 dark:bg-rose-950/30 text-left text-xs text-rose-800 dark:text-rose-200">
-                  <div className="font-semibold mb-1">Batch Errors:</div>
+                  <div className="font-semibold mb-1">System Errors:</div>
                   <ul className="list-disc pl-4 space-y-1">
                     {importResult.errors.map((e, idx) => (
                       <li key={idx}>
@@ -1269,11 +1379,13 @@ export const CsvImportModal: React.FC<CsvImportModalProps> = ({
             {step === 'preview' && (
               <button
                 onClick={handleExecuteImport}
-                disabled={importPlan.totalToProcess === 0}
+                disabled={importPlan.totalToProcess === 0 && importPlan.rejectedRows.length === 0}
                 className="inline-flex items-center gap-1.5 px-5 py-2 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-sm transition-colors disabled:opacity-50"
               >
                 <UploadCloud className="h-4 w-4" />
-                Import {importPlan.totalToProcess} Candidate{importPlan.totalToProcess === 1 ? '' : 's'}
+                {importPlan.totalToProcess > 0
+                  ? `Import ${importPlan.totalToProcess} Candidate${importPlan.totalToProcess === 1 ? '' : 's'}${importPlan.rejectedRows.length > 0 ? ` (${importPlan.rejectedRows.length} rejected)` : ''}`
+                  : `Log & Review ${importPlan.rejectedRows.length} Rejected Row(s)`}
               </button>
             )}
 

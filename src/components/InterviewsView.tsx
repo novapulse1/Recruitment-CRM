@@ -301,16 +301,16 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
         lastCallLogRef.current.set(item.candidateId, now);
         api
           .logAuditEntry({
-            Timestamp: formatDateTimeIST(new Date()),
-            'Candidate ID': item.candidateId,
-            'Candidate Name': item.candidateName,
-            Action: 'CALL_ATTEMPT',
-            'Action Type': 'CALL',
-            'Previous Value': item.interviewStatus || 'Scheduled',
-            'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
-            'Updated By': currentUser.email,
-            'HR Name': currentUser.name,
-            'Source Spreadsheet': 'INTERVIEWS'
+            timestamp: formatDateTimeIST(new Date()),
+            candidateId: item.candidateId,
+            candidateName: item.candidateName,
+            action: 'CALL_ATTEMPT',
+            actionType: 'CALL',
+            previousValue: item.interviewStatus || 'Scheduled',
+            newValue: `Call dialed to +91${digits} via Microsoft Phone Link`,
+            updatedBy: currentUser.email,
+            hrName: currentUser.name,
+            entity: 'interviews'
           })
           .catch((err) => console.warn('Audit log failed non-critically:', err));
       }
@@ -355,18 +355,17 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
     try {
       setActionSaving(true);
       const patch: Partial<Candidate> = {
-        'Interview Date': rescheduleDate,
-        'Interview Status': 'Rescheduled',
-        'Pipeline Stage': 'Interview Scheduled'
+        interviewDate: rescheduleDate,
+        interviewStatus: 'Rescheduled',
+        pipelineStage: 'Interview Scheduled'
       };
       if (rescheduleNote.trim()) {
-        patch.Remarks = rescheduleNote.trim();
+        patch.remarks = rescheduleNote.trim();
       }
 
       await api.updateCandidate(
         rescheduleTarget.candidateId,
-        patch,
-        rescheduleTarget.recordVersion || 1
+        patch
       );
 
       await api.scheduleInterview(rescheduleTarget.candidateId, {
@@ -407,25 +406,24 @@ export const InterviewsView: React.FC<InterviewsViewProps> = ({
     try {
       setActionSaving(true);
       const patch: Partial<Candidate> = {
-        'Interview Status': newInterviewStatus
+        interviewStatus: newInterviewStatus
       };
       if (newInterviewStatus === 'Attended') {
-        patch['Pipeline Stage'] = 'Interview Attended';
+        patch.pipelineStage = 'Interview Attended';
       } else if (newInterviewStatus === 'No Show') {
-        patch['Pipeline Stage'] = 'Interview No Show';
+        patch.pipelineStage = 'Interview No Show';
       } else if (newInterviewStatus === 'Drop After Lineup') {
-        patch['Pipeline Stage'] = 'Dropped / Not Joined';
+        patch.pipelineStage = 'Dropped / Not Joined';
       } else if (newInterviewStatus === 'Scheduled' || newInterviewStatus === 'Rescheduled') {
-        patch['Pipeline Stage'] = 'Interview Scheduled';
+        patch.pipelineStage = 'Interview Scheduled';
       }
       if (statusNote.trim()) {
-        patch.Remarks = statusNote.trim();
+        patch.remarks = statusNote.trim();
       }
 
       await api.updateCandidate(
         statusTarget.candidateId,
-        patch,
-        statusTarget.recordVersion || 1
+        patch
       );
 
       if (statusTarget.interviewId) {

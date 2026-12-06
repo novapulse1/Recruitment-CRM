@@ -38,12 +38,12 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
     ? (candidates || []).filter((c) => {
         const q = query.toLowerCase();
         return (
-          c['Candidate ID']?.toLowerCase().includes(q) ||
-          c['Candidate Name']?.toLowerCase().includes(q) ||
-          c['Mobile Number']?.includes(q) ||
-          c['Email ID']?.toLowerCase().includes(q) ||
-          c['Client Name']?.toLowerCase().includes(q) ||
-          c['Designation Applied']?.toLowerCase().includes(q)
+          c.candidateId?.toLowerCase().includes(q) ||
+          c.candidateName?.toLowerCase().includes(q) ||
+          c.mobile?.includes(q) ||
+          c.email?.toLowerCase().includes(q) ||
+          c.clientName?.toLowerCase().includes(q) ||
+          c.designation?.toLowerCase().includes(q)
         );
       }).slice(0, 10)
     : (candidates || []).slice(0, 8);
@@ -96,34 +96,34 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
           ) : (
             filtered.map((c, i) => (
               <div
-                key={c['Candidate ID']}
-                onClick={() => handleSelect(c['Candidate ID'])}
+                key={c.candidateId}
+                onClick={() => handleSelect(c.candidateId)}
                 className={`p-3 rounded-xl cursor-pointer flex items-center justify-between transition-colors ${
                   i === selectedIndex ? 'bg-primary/10 text-foreground' : 'hover:bg-muted/70'
                 }`}
               >
                 <div className="flex items-center gap-3">
                   <div className="h-9 w-9 rounded-full bg-primary/20 text-primary flex items-center justify-center font-bold text-xs">
-                    {c['Candidate Name'] ? c['Candidate Name'].slice(0, 2).toUpperCase() : 'CAN'}
+                    {c.candidateName ? c.candidateName.slice(0, 2).toUpperCase() : 'CAN'}
                   </div>
                   <div>
                     <div className="flex items-center gap-2">
-                      <span className="font-semibold text-sm text-foreground">{c['Candidate Name']}</span>
+                      <span className="font-semibold text-sm text-foreground">{c.candidateName}</span>
                       <span className="text-xs px-2 py-0.5 rounded-md bg-muted text-muted-foreground font-mono font-medium">
-                        {c['Candidate ID']}
+                        {c.candidateId}
                       </span>
                     </div>
                     <div className="flex flex-wrap items-center gap-3 text-xs text-muted-foreground mt-0.5">
                       <span className="flex items-center gap-1">
-                        <Briefcase className="h-3 w-3" /> {c['Designation Applied'] || 'N/A'}
+                        <Briefcase className="h-3 w-3" /> {c.designation || 'N/A'}
                       </span>
-                      {c['Client Name'] && (
+                      {c.clientName && (
                         <span className="flex items-center gap-1">
-                          <Building className="h-3 w-3" /> {c['Client Name']}
+                          <Building className="h-3 w-3" /> {c.clientName}
                         </span>
                       )}
                       <span className="flex items-center gap-1">
-                        <Phone className="h-3 w-3" /> {c['Mobile Number']}
+                        <Phone className="h-3 w-3" /> {c.mobile}
                       </span>
                     </div>
                   </div>
@@ -131,9 +131,9 @@ export const GlobalSearchModal: React.FC<GlobalSearchModalProps> = ({
 
                 <div className="text-right hidden sm:block">
                   <span className="text-xs px-2.5 py-1 rounded-full bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 font-medium">
-                    {c['Pipeline Stage'] || 'Sourced'}
+                    {c.pipelineStage || 'Unassigned'}
                   </span>
-                  <div className="text-[11px] text-muted-foreground mt-1">HR: {c['Assigned HR'] || 'Unassigned'}</div>
+                  <div className="text-[11px] text-muted-foreground mt-1">HR: {c.assignedHR || 'Unassigned'}</div>
                 </div>
               </div>
             ))

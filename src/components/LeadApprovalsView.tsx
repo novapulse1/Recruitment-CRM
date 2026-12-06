@@ -57,13 +57,13 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
     return () => window.removeEventListener('keydown', handleEsc);
   }, [selectedLead, processing]);
 
-  const pendingLeads = (leads || []).filter((l) => (l.Status || 'Pending') === 'Pending');
+  const pendingLeads = (leads || []).filter((l) => (l.status || 'Pending') === 'Pending');
 
   const handleSelectAll = () => {
     if (selectedLeadIds.length === pendingLeads.length) {
       setSelectedLeadIds([]);
     } else {
-      setSelectedLeadIds(pendingLeads.map((l) => l['Lead ID']));
+      setSelectedLeadIds(pendingLeads.map((l) => l.leadId));
     }
   };
 
@@ -75,9 +75,9 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
     setSelectedLead(lead);
     setActionType(type);
     setAdminNote('');
-    setTargetCandidateId(lead['Duplicate Of'] || '');
-    const matchedHR = (hrs || []).find((h) => h['HR Name'] === lead['Submitted By HR']);
-    setTargetHR(matchedHR ? { name: matchedHR['HR Name'], email: matchedHR['HR Email'] } : null);
+    setTargetCandidateId(lead.candidateId || '');
+    const matchedHR = (hrs || []).find((h) => h.hrName === lead.submittedByHR);
+    setTargetHR(matchedHR ? { name: matchedHR.hrName, email: matchedHR.hrEmail } : null);
   };
 
   const executeAction = async () => {
@@ -85,15 +85,15 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
     try {
       setProcessing(true);
       if (actionType === 'APPROVE') {
-        await api.approveLead(selectedLead['Lead ID'], targetHR || undefined, adminNote);
-        alert(`Lead ${selectedLead['Lead ID']} approved!`);
+        await api.approveLead(selectedLead.leadId, targetHR || undefined, adminNote);
+        alert(`Lead ${selectedLead.leadId} approved!`);
       } else if (actionType === 'REJECT') {
-        await api.rejectLead(selectedLead['Lead ID'], adminNote);
-        alert(`Lead ${selectedLead['Lead ID']} rejected.`);
+        await api.rejectLead(selectedLead.leadId, adminNote);
+        alert(`Lead ${selectedLead.leadId} rejected.`);
       } else if (actionType === 'MERGE') {
         if (!targetCandidateId) return alert('Target candidate ID is required for merge.');
-        await api.mergeLead(selectedLead['Lead ID'], targetCandidateId, adminNote);
-        alert(`Lead ${selectedLead['Lead ID']} merged into ${targetCandidateId}.`);
+        await api.mergeLead(selectedLead.leadId, targetCandidateId, adminNote);
+        alert(`Lead ${selectedLead.leadId} merged into ${targetCandidateId}.`);
       }
 
       setSelectedLead(null);
@@ -198,18 +198,18 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
                 </tr>
               ) : (
                 pendingLeads.map((lead) => {
-                  const isSelected = selectedLeadIds.includes(lead['Lead ID']);
-                  const hasDuplicate = !!lead['Duplicate Of'];
+                  const isSelected = selectedLeadIds.includes(lead.leadId);
+                  const hasExistingMatch = Boolean(lead.candidateId);
                   return (
                     <tr
-                      key={lead['Lead ID']}
+                      key={lead.leadId}
                       className={`hover:bg-muted/50 transition-colors ${isSelected ? 'bg-primary/5' : ''}`}
                     >
                       <td className="p-3 text-center">
                         <button
                           type="button"
-                          aria-label={`Select lead ${lead['Lead ID']}`}
-                          onClick={() => handleToggleLead(lead['Lead ID'])}
+                          aria-label={`Select lead ${lead.leadId}`}
+                          onClick={() => handleToggleLead(lead.leadId)}
                         >
                           {isSelected ? (
                             <CheckSquare className="h-4 w-4 text-primary" />
@@ -219,27 +219,27 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
                         </button>
                       </td>
                       <td className="p-3 sticky left-0 z-10 bg-card font-mono font-bold text-foreground whitespace-nowrap">
-                        {lead['Lead ID']}
+                        {lead.leadId}
                       </td>
                       <td className="p-3 font-semibold text-foreground whitespace-nowrap">
-                        {lead['Candidate Name']}
+                        {lead.candidateName}
                       </td>
                       <td className="p-3 text-muted-foreground whitespace-nowrap">
-                        <div>{lead['Mobile Number']}</div>
-                        <div className="text-[11px]">{lead['Email ID'] || '-'}</div>
+                        <div>{lead.mobile}</div>
+                        <div className="text-[11px]">{lead.email || '-'}</div>
                       </td>
                       <td className="p-3 text-foreground whitespace-nowrap">
-                        <div className="font-medium">{formatRoleDisplay(lead['Designation'])}</div>
-                        <div className="text-[11px] text-muted-foreground">{lead['Client Name'] || '-'}</div>
+                        <div className="font-medium">{formatRoleDisplay(lead.designation)}</div>
+                        <div className="text-[11px] text-muted-foreground">{lead.clientName || '-'}</div>
                       </td>
                       <td className="p-3 text-muted-foreground whitespace-nowrap">
-                        <div className="font-semibold text-foreground">{lead['Submitted By HR']}</div>
+                        <div className="font-semibold text-foreground">{lead.submittedByHR}</div>
                         <div className="text-[10px]">HR Recruiter</div>
                       </td>
                       <td className="p-3 whitespace-nowrap">
-                        {hasDuplicate ? (
+                        {hasExistingMatch ? (
                           <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-200">
-                            <AlertTriangle className="h-3 w-3 text-amber-600" /> Matches {lead['Duplicate Of']}
+                            <AlertTriangle className="h-3 w-3 text-amber-600" /> Matches {lead.candidateId}
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-[10px] text-emerald-600 font-medium">
@@ -248,7 +248,7 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
                         )}
                       </td>
                       <td className="p-3 text-muted-foreground whitespace-nowrap text-[11px]">
-                        {formatDateTimeIST(lead['Received'])}
+                        {formatDateTimeIST(lead.received)}
                       </td>
                       <td className="p-3 text-right whitespace-nowrap">
                         {canApprove ? (
@@ -259,7 +259,7 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
                             >
                               <CheckCircle2 className="h-3 w-3" /> Approve
                             </button>
-                            {hasDuplicate && (
+                            {hasExistingMatch && (
                               <button
                                 onClick={() => handleOpenAction(lead, 'MERGE')}
                                 className="px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-medium text-[11px] flex items-center gap-1 shadow-sm"
@@ -309,17 +309,17 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
                 {actionType === 'APPROVE' && <CheckCircle2 className="h-5 w-5 text-emerald-600" />}
                 {actionType === 'REJECT' && <XCircle className="h-5 w-5 text-red-600" />}
                 {actionType === 'MERGE' && <Merge className="h-5 w-5 text-indigo-600" />}
-                {actionType} Candidate Lead ({selectedLead['Lead ID']})
+                {actionType} Candidate Lead ({selectedLead.leadId})
               </h2>
             </div>
 
             <div className="p-3 rounded-xl bg-muted/30 border border-border text-xs space-y-1">
-              <div>Candidate: <strong>{selectedLead['Candidate Name']}</strong></div>
-              <div>Phone: <strong>{selectedLead['Mobile Number']}</strong> • Role: <strong>{selectedLead['Designation']}</strong></div>
-              <div>Client: <strong>{selectedLead['Client Name']}</strong></div>
-              <div>Submitted by HR: <strong>{selectedLead['Submitted By HR']}</strong></div>
-              {selectedLead['Remarks'] && (
-                <div className="pt-1 text-muted-foreground">Remarks: {selectedLead['Remarks']}</div>
+              <div>Candidate: <strong>{selectedLead.candidateName}</strong></div>
+              <div>Phone: <strong>{selectedLead.mobile}</strong> • Role: <strong>{selectedLead.designation}</strong></div>
+              <div>Client: <strong>{selectedLead.clientName}</strong></div>
+              <div>Submitted by HR: <strong>{selectedLead.submittedByHR}</strong></div>
+              {selectedLead.remarks && (
+                <div className="pt-1 text-muted-foreground">Remarks: {selectedLead.remarks}</div>
               )}
             </div>
 
@@ -330,14 +330,14 @@ export const LeadApprovalsView: React.FC<LeadApprovalsViewProps> = ({
                 <select
                   value={targetHR ? targetHR.name : ''}
                   onChange={(e) => {
-                    const found = (hrs || []).find((h) => h['HR Name'] === e.target.value);
-                    setTargetHR(found ? { name: found['HR Name'], email: found['HR Email'] } : null);
+                    const found = (hrs || []).find((h) => h.hrName === e.target.value);
+                    setTargetHR(found ? { name: found.hrName, email: found.hrEmail } : null);
                   }}
                   className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm outline-none"
                 >
                   {(hrs || []).map((h) => (
-                    <option key={h['HR ID']} value={h['HR Name']}>
-                      {h['HR Name']} ({h['HR Email']})
+                    <option key={h.hrId} value={h.hrName}>
+                      {h.hrName} ({h.hrEmail})
                     </option>
                   ))}
                 </select>

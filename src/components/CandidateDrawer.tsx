@@ -23,7 +23,6 @@ import {
 import type { Candidate, Client, DropdownOption, HRRecord, Opening, RBACUser, User as AuthUser, AuditLogEntry } from '../types';
 import {
   PIPELINE_STAGES,
-  type PipelineStage,
   DEFAULT_CALLING_DISPOSITIONS,
   DEFAULT_SUB_DISPOSITIONS,
   DEFAULT_INTERVIEW_STATUSES,
@@ -32,12 +31,14 @@ import {
 import { api } from '../services/api';
 import {
   formatDateTimeIST,
-  formatPhoneLinkTel,
+  isValidEmail,
+  isValidIndianMobile,
   normalizeConnectStatus,
-  resolveAutoPipelineStage,
-  shouldAutoConnectCandidate,
+  normalizePhoneNumber,
   validateInterviewSchedulingFields
 } from '../utils/formatters';
+import { findCandidateDuplicateMatch } from '../utils/candidateKeys';
+import { applyCandidateSaveRules } from '../utils/dispositionRules';
 import { DateInputIN } from './DateInputIN';
 import { getAssignableRecruiters, resolveRecruiterByNameOrEmail } from '../utils/crmMetrics';
 
@@ -46,11 +47,13 @@ interface CandidateDrawerProps {
   onClose: () => void;
   currentUser: AuthUser;
   dropdowns: Record<string, DropdownOption[]>;
+  candidates?: Candidate[];
   clients?: Client[];
   openings?: Opening[];
   hrs?: HRRecord[];
   users?: RBACUser[];
   onCandidateUpdated: (updated: Candidate) => void;
+  onSelectCandidate?: (candidateId: string) => void;
 }
 
 export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
@@ -58,11 +61,13 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   onClose,
   currentUser,
   dropdowns = {},
+  candidates = [],
   clients = [],
   openings = [],
   hrs = [],
   users = [],
-  onCandidateUpdated
+  onCandidateUpdated,
+  onSelectCandidate
 }) => {
   // All hooks MUST be declared at the top level unconditionally (Rules of Hooks)
   const [candidate, setCandidate] = useState<Candidate | null>(null);
@@ -105,20 +110,21 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     };
   }, [candidateId, onClose]);
 
-  // Section 3a: Remove "Interview Schedule" from main calling disposition dropdown
   const callingDispositions: { Option: string }[] = useMemo(() => {
     const fromApi = dropdowns?.['Calling Disposition'];
     if (fromApi && fromApi.length > 0) {
-      return fromApi.filter((d) => d.Option !== 'Interview Schedule');
+      const cleaned = fromApi.filter((d) => d.Option !== 'Interview Schedule');
+      if (!cleaned.some((d) => d.Option === 'Not Called')) {
+        return [{ Option: 'Not Called' }, ...cleaned];
+      }
+      return cleaned;
     }
     return DEFAULT_CALLING_DISPOSITIONS.map((opt) => ({ Option: opt }));
   }, [dropdowns]);
 
-  // Section 3b & 3c: Under Interested: exactly Interested, Interview Schedule.
-  // Under Not Interested: add Working, Other alongside existing sub-dispositions.
-  const activeCallingDisp = formData['Calling Disposition'];
+  const activeCallingDisp = formData.callingDisposition || 'Not Called';
   const filteredSubDispositions: { Option: string }[] = useMemo(() => {
-    if (!activeCallingDisp) return [];
+    if (!activeCallingDisp || activeCallingDisp === 'Not Called') return [];
 
     if (activeCallingDisp === 'Interested') {
       return [
@@ -143,11 +149,10 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
       .map((s) => ({ Option: s.option }));
   }, [dropdowns, activeCallingDisp]);
 
-  // Section 4b & 4c: Interview Status: Pending | Attended | Rescheduled | Drop After Lineup | Other
   const interviewStatuses: { Option: string }[] = useMemo(() => {
     const fromApi = dropdowns?.['Interview Status'];
     if (fromApi && fromApi.length > 0) {
-      const filtered = fromApi.filter((i) => i.Option !== 'Not Responding').map((i) => i.Option);
+      const filtered = fromApi.map((i) => i.Option).filter(Boolean);
       if (!filtered.includes('Other')) filtered.push('Other');
       return filtered.map((opt) => ({ Option: opt }));
     }
@@ -165,7 +170,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
       setInterviews(res?.interviews || []);
       setReschedule(null);
     } catch (e: any) {
-      alert('Failed to load candidate: ' + e.message);
+      setConflictError('Failed to load candidate: ' + (e?.message || 'Unknown error'));
     } finally {
       setLoading(false);
     }
@@ -173,15 +178,15 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
 
   const isHR = currentUser.role === 'HR_RECRUITER' || currentUser.role === 'HR';
   const isManager = currentUser.role === 'RECRUITMENT_MANAGER';
-  const isOwnerHR = candidate && String(candidate['HR Email'] || '').toLowerCase() === currentUser.email.toLowerCase();
-  const isTeamHR = candidate && (currentUser.teamRecruiterEmails || []).includes(String(candidate['HR Email'] || '').toLowerCase());
+  const isOwnerHR = candidate && String(candidate.hrEmail || '').toLowerCase() === currentUser.email.toLowerCase();
+  const isTeamHR = candidate && (currentUser.teamRecruiterEmails || []).includes(String(candidate.hrEmail || '').toLowerCase());
   const canEdit = currentUser.role === 'SUPER_ADMIN' || currentUser.role === 'ADMIN' || (isHR && isOwnerHR) || (isManager && (isTeamHR || isOwnerHR));
 
   const hrAllowedFields = [
-    'Designation Applied', 'Current Location', 'Experience', 'Current Salary',
-    'Expected Salary', 'Notice Period', 'Source', 'Client Name', 'Industry',
-    'Calling Disposition', 'Sub-Disposition', 'Interview Status', 'Interview Date',
-    'Selection Status', 'Joining Status', 'Joining Date', 'Remarks', 'Pipeline Stage'
+    'designation', 'currentLocation', 'experience', 'currentSalary',
+    'expectedSalary', 'noticePeriod', 'source', 'clientName', 'industry',
+    'callingDisposition', 'subDisposition', 'interviewStatus', 'interviewDate',
+    'selectionStatus', 'joiningStatus', 'joiningDate', 'remarks', 'pipelineStage'
   ];
 
   const isFieldEditable = (fieldName: string) => {
@@ -190,98 +195,62 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     return hrAllowedFields.includes(fieldName);
   };
 
-  const handleFieldChange = (field: string, value: string) => {
+  const editDuplicateMatch = useMemo(() => {
+    if (!candidate) return null;
+    const mobile = formData.mobile !== undefined ? formData.mobile : candidate.mobile;
+    const altMobile = formData.alternateMobile !== undefined ? formData.alternateMobile : candidate.alternateMobile;
+    const email = formData.email !== undefined ? formData.email : candidate.email;
+    return findCandidateDuplicateMatch({
+      candidateIdToIgnore: candidate.candidateId,
+      mobile,
+      altMobile,
+      email,
+      existingCandidates: candidates
+    });
+  }, [candidate, formData, candidates]);
+
+  const rulePreview = useMemo(() => {
+    if (!candidate) return null;
+    const diffPatch: Partial<Candidate> = {};
+    for (const k of Object.keys(formData) as Array<keyof Candidate>) {
+      if (formData[k] !== undefined && formData[k] !== candidate[k] && !String(k).startsWith('_')) {
+        (diffPatch as any)[k] = formData[k];
+      }
+    }
+    if (Object.keys(diffPatch).length === 0) return null;
+    return applyCandidateSaveRules({ existing: candidate, incomingPatch: diffPatch });
+  }, [candidate, formData]);
+
+  const handleFieldChange = (field: keyof Candidate, value: string) => {
+    setConflictError(null);
     setFormData((prev) => {
       let sanitizedValue = value;
-      if (field === 'Mobile Number' || field === 'Alternate Mobile') {
+      if (field === 'mobile' || field === 'alternateMobile') {
         sanitizedValue = value.replace(/\D/g, '').slice(0, 10);
       }
 
-      const next = { ...prev, [field]: sanitizedValue };
+      const next: Partial<Candidate> = { ...prev, [field]: sanitizedValue };
 
-      // Auto-transition & sync HR Email when Assigned HR changes
-      if (field === 'Assigned HR') {
+      if (field === 'assignedHR') {
         if (!sanitizedValue) {
-          next['HR Email'] = '';
+          next.hrEmail = '';
           delete next.hrUid;
         } else {
           const resolved = resolveRecruiterByNameOrEmail(sanitizedValue, hrs, users);
           if (resolved) {
-            next['Assigned HR'] = resolved.hrName;
-            next['HR Email'] = resolved.hrEmail;
-            if (resolved.uid) {
-              next.hrUid = resolved.uid;
-            } else {
-              delete next.hrUid;
-            }
+            next.assignedHR = resolved.hrName;
+            next.hrEmail = resolved.hrEmail;
+            if (resolved.uid) next.hrUid = resolved.uid;
+            else delete next.hrUid;
           }
-        }
-        const autoStage = resolveAutoPipelineStage({
-          assignedHR: next['Assigned HR'],
-          currentStage: prev['Pipeline Stage'],
-          previousHR: prev['Assigned HR']
-        });
-        if (autoStage) {
-          next['Pipeline Stage'] = autoStage;
         }
       }
 
-      // If client name selected, match clientId from clients master
-      if (field === 'Client Name') {
+      if (field === 'clientName') {
         const matchedClient = clients.find((c) => c.clientName === sanitizedValue);
         if (matchedClient) {
           next.clientId = matchedClient.clientId;
         }
-      }
-
-      // Dynamic sub-disposition logic: selecting sub-disp auto-fills Call Status
-      if (field === 'Sub-Disposition') {
-        const subList = dropdowns['Sub-Disposition'] || [];
-        const match = subList.find((s) => s.Option === sanitizedValue);
-        if (match && match['Call Status']) {
-          next['Call Status'] = match['Call Status'];
-        }
-
-        // Section 3f & 4a: Selecting Interview Schedule sets Lineup, stage, and defaults Interview Status to "Pending"
-        if (sanitizedValue === 'Interview Schedule') {
-          next['Call Status'] = 'Lineup';
-          next['Pipeline Stage'] = 'Interview Scheduled';
-          if (!next['Interview Status'] || next['Interview Status'] === 'Not Responding') {
-            next['Interview Status'] = 'Pending';
-          }
-        }
-      }
-
-      // If calling disposition changed and sub-disp no longer matches parent, clear sub-disp
-      if (field === 'Calling Disposition') {
-        if (sanitizedValue === 'Interested') {
-          if (prev['Sub-Disposition'] !== 'Interview Schedule') {
-            next['Sub-Disposition'] = 'Interested';
-            next['Call Status'] = 'Interested';
-          }
-        } else {
-          const subList = dropdowns['Sub-Disposition'] || [];
-          const validSubs = subList.filter((s) => s['Parent Disposition'] === sanitizedValue);
-          if (validSubs.length > 0 && !validSubs.some((s) => s.Option === prev['Sub-Disposition'])) {
-            next['Sub-Disposition'] = validSubs[0].Option;
-            if (validSubs[0]['Call Status']) next['Call Status'] = validSubs[0]['Call Status'];
-          }
-        }
-      }
-
-      // Section 4a: When an interview date is set, Interview Status defaults to "Pending" automatically
-      if (field === 'Interview Date' && sanitizedValue && sanitizedValue !== '-') {
-        if (!next['Interview Status'] || next['Interview Status'] === 'Not Responding') {
-          next['Interview Status'] = 'Pending';
-        }
-        if (!next['Pipeline Stage'] || next['Pipeline Stage'] === 'Unassigned' || next['Pipeline Stage'] === 'Assigned – Not Called') {
-          next['Pipeline Stage'] = 'Interview Scheduled';
-        }
-      }
-
-      // Auto-mark Connect Status = "Connect" when disposition or stage implies conversation occurred
-      if (shouldAutoConnectCandidate(next)) {
-        next['Connect Status'] = 'Connect';
       }
 
       return next;
@@ -297,18 +266,18 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
     if (!candidate || !canSoftDelete || softDeleting) return;
     if (
       !confirm(
-        `Soft-delete ${candidate['Candidate Name']} (${candidate['Candidate ID']})?\n\nThe record will be marked Deleted, hidden from active lists & dashboard metrics, and preserved safely in Firestore.`
+        `Soft-delete ${candidate.candidateName} (${candidate.candidateId})?\n\nThe record will be marked Deleted, hidden from active lists & dashboard metrics, and preserved safely in Firestore.`
       )
     ) {
       return;
     }
     try {
       setSoftDeleting(true);
-      const res = await api.softDeleteCandidate(candidate['Candidate ID']);
+      const res = await api.softDeleteCandidate(candidate.candidateId);
       onCandidateUpdated(res.candidate);
       onClose();
     } catch (err: any) {
-      alert('Failed to soft-delete candidate: ' + (err?.message || 'Unknown error'));
+      setConflictError('Failed to soft-delete candidate: ' + (err?.message || 'Unknown error'));
     } finally {
       setSoftDeleting(false);
     }
@@ -320,13 +289,54 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
       setSaving(true);
       setConflictError(null);
 
-      // Validation: Interview Scheduled requires Interview Date, Client Name, Assigned HR, and Role
-      const targetStage = formData['Pipeline Stage'] || candidate['Pipeline Stage'];
-      const targetSubDisp = formData['Sub-Disposition'] !== undefined ? formData['Sub-Disposition'] : candidate['Sub-Disposition'];
-      const interviewDate = formData['Interview Date'] !== undefined ? formData['Interview Date'] : candidate['Interview Date'];
-      const targetClient = String(formData['Client Name'] !== undefined ? formData['Client Name'] : candidate['Client Name'] || '').trim();
-      const targetHR = String(formData['Assigned HR'] !== undefined ? formData['Assigned HR'] : candidate['Assigned HR'] || '').trim();
-      const targetRole = String(formData['Designation Applied'] !== undefined ? formData['Designation Applied'] : candidate['Designation Applied'] || '').trim();
+      const nextMobileRaw = formData.mobile !== undefined ? formData.mobile : candidate.mobile;
+      const nextAltRaw = formData.alternateMobile !== undefined ? formData.alternateMobile : candidate.alternateMobile;
+      const nextEmailRaw = formData.email !== undefined ? formData.email : candidate.email;
+
+      const cleanMobile = normalizePhoneNumber(nextMobileRaw);
+      if (formData.mobile !== undefined && !isValidIndianMobile(cleanMobile)) {
+        setConflictError('Mobile Number must be a valid 10-digit Indian mobile starting with 6, 7, 8, or 9.');
+        setSaving(false);
+        return;
+      }
+
+      const cleanAlt = String(nextAltRaw || '').trim() ? normalizePhoneNumber(nextAltRaw) : '';
+      if (formData.alternateMobile !== undefined && String(nextAltRaw || '').trim() && !isValidIndianMobile(cleanAlt)) {
+        setConflictError('Alternate Mobile must be a valid 10-digit Indian mobile starting with 6, 7, 8, or 9.');
+        setSaving(false);
+        return;
+      }
+
+      const cleanEmail = String(nextEmailRaw || '').trim().toLowerCase();
+      if (formData.email !== undefined && cleanEmail && cleanEmail !== '-' && !isValidEmail(cleanEmail)) {
+        setConflictError(`Invalid Email ID "${nextEmailRaw}".`);
+        setSaving(false);
+        return;
+      }
+
+      if (editDuplicateMatch) {
+        await api.logDuplicateAttempt({
+          incomingCandidateId: candidate.candidateId,
+          incomingName: String(formData.candidateName || candidate.candidateName || ''),
+          matchedCandidateId: editDuplicateMatch.matchedCandidateId,
+          matchedCandidateName: editDuplicateMatch.matchedCandidateName,
+          matchedOwnerHr: editDuplicateMatch.matchedOwnerHr,
+          matchType: editDuplicateMatch.matchField,
+          matchedValue: editDuplicateMatch.matchedValue,
+          actionSource: 'EDIT_CANDIDATE',
+          notes: editDuplicateMatch.errorMessage
+        });
+        setConflictError(editDuplicateMatch.errorMessage);
+        setSaving(false);
+        return;
+      }
+
+      const targetStage = formData.pipelineStage || candidate.pipelineStage;
+      const targetSubDisp = formData.subDisposition !== undefined ? formData.subDisposition : candidate.subDisposition;
+      const interviewDate = formData.interviewDate !== undefined ? formData.interviewDate : candidate.interviewDate;
+      const targetClient = String(formData.clientName !== undefined ? formData.clientName : candidate.clientName || '').trim();
+      const targetHR = String(formData.assignedHR !== undefined ? formData.assignedHR : candidate.assignedHR || '').trim();
+      const targetRole = String(formData.designation !== undefined ? formData.designation : candidate.designation || '').trim();
 
       if (targetStage === 'Interview Scheduled' || targetSubDisp === 'Interview Schedule') {
         const ivCheck = validateInterviewSchedulingFields({
@@ -337,45 +347,28 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
           requireDate: true
         });
         if (!ivCheck.valid) {
-          alert(ivCheck.error);
+          setConflictError(ivCheck.error || 'Please complete all required interview scheduling fields.');
           setSaving(false);
           return;
         }
       }
 
-      // Compute patch diff (skip internal/undefined fields)
       const patch: Partial<Candidate> = {};
-      for (const k in formData) {
-        if (formData[k] !== undefined && formData[k] !== candidate[k] && !k.startsWith('_')) {
-          patch[k] = formData[k];
+      for (const k of Object.keys(formData) as Array<keyof Candidate>) {
+        if (formData[k] !== undefined && formData[k] !== candidate[k] && !String(k).startsWith('_')) {
+          (patch as any)[k] = formData[k];
         }
       }
 
-      if (patch['Assigned HR'] !== undefined) {
-        const autoStage = resolveAutoPipelineStage({
-          assignedHR: patch['Assigned HR'],
-          currentStage: patch['Pipeline Stage'] ?? candidate['Pipeline Stage'],
-          previousHR: candidate['Assigned HR']
-        });
-        if (autoStage && autoStage !== candidate['Pipeline Stage']) {
-          patch['Pipeline Stage'] = autoStage;
-        }
-      }
-
-      const mergedForConnect = { ...candidate, ...patch };
-      if (shouldAutoConnectCandidate(mergedForConnect)) {
-        patch['Connect Status'] = 'Connect';
-      }
-
-      if (patch['Assigned HR']) {
-        const resolved = resolveRecruiterByNameOrEmail(String(patch['Assigned HR']), hrs, users);
+      if (patch.assignedHR) {
+        const resolved = resolveRecruiterByNameOrEmail(String(patch.assignedHR), hrs, users);
         if (!resolved || !resolved.hrEmail) {
-          alert(`Cannot save Assigned HR "${patch['Assigned HR']}": recruiter email could not be resolved.`);
+          setConflictError(`Cannot save Assigned HR "${patch.assignedHR}": recruiter email could not be resolved.`);
           setSaving(false);
           return;
         }
-        patch['Assigned HR'] = resolved.hrName;
-        patch['HR Email'] = resolved.hrEmail;
+        patch.assignedHR = resolved.hrName;
+        patch.hrEmail = resolved.hrEmail;
         if (resolved.uid) patch.hrUid = resolved.uid;
       }
 
@@ -386,12 +379,11 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         return;
       }
 
-      const res = await api.updateCandidate(candidate['Candidate ID'], patch, candidate['Record Version']);
+      const res = await api.updateCandidate(candidate.candidateId, patch);
       setSuccessToast('Changes saved successfully!');
       setTimeout(() => setSuccessToast(null), 3000);
 
-      // Reload fresh candidate
-      await loadCandidateData(candidate['Candidate ID']);
+      await loadCandidateData(candidate.candidateId);
       const updated = res.updatedCandidate || res.candidate;
       if (updated) {
         onCandidateUpdated(updated);
@@ -400,7 +392,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
       if (err.statusCode === 409 || err.message?.includes('someone else')) {
         setConflictError('This record was updated by someone else — reload to get the latest version.');
       } else {
-        alert('Error saving candidate: ' + err.message);
+        setConflictError(err?.message || 'Error saving candidate');
       }
     } finally {
       setSaving(false);
@@ -411,7 +403,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   const handleInitiateCall = async () => {
     try {
       setCallError(null);
-      const rawNumber = candidate?.['Mobile Number'];
+      const rawNumber = candidate?.mobile;
       let digits = String(rawNumber || '').replace(/\D/g, '');
       if (digits.length === 12 && digits.startsWith('91')) {
         digits = digits.slice(2);
@@ -429,16 +421,14 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
 
       const telUri = `tel:+91${digits}`;
 
-      // Switch to Calling & Status tab so HR can update disposition right after call
       try {
         setActiveTab('calling');
       } catch (tabErr) {
         console.warn('Could not switch to calling tab:', tabErr);
       }
 
-      // Automatically log call attempt in Audit Timeline (non-blocking & 2.5s debounced)
       const nowMs = Date.now();
-      const candId = candidate?.['Candidate ID'] || '-';
+      const candId = candidate?.candidateId || '-';
       const shouldLog =
         !lastCallAttemptRef.current ||
         lastCallAttemptRef.current.id !== candId ||
@@ -448,16 +438,16 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         lastCallAttemptRef.current = { id: candId, at: nowMs };
         try {
           const auditEntry: Partial<AuditLogEntry> = {
-            Timestamp: formatDateTimeIST(new Date()),
-            'Candidate ID': candId,
-            'Candidate Name': candidate?.['Candidate Name'] || 'Candidate',
-            Action: 'CALL_ATTEMPT',
-            'Action Type': 'CALL',
-            'Previous Value': candidate?.['Calling Disposition'] || 'Not Called',
-            'New Value': `Call dialed to +91${digits} via Microsoft Phone Link`,
-            'Updated By': currentUser.email,
-            'HR Name': currentUser.name,
-            'Source Spreadsheet': 'CANDIDATES'
+            timestamp: formatDateTimeIST(new Date()),
+            candidateId: candId,
+            candidateName: candidate?.candidateName || 'Candidate',
+            action: 'CALL_ATTEMPT',
+            actionType: 'CALL',
+            previousValue: candidate?.callingDisposition || 'Not Called',
+            newValue: `Call dialed to +91${digits} via Microsoft Phone Link`,
+            updatedBy: currentUser.email,
+            hrName: currentUser.name,
+            entity: 'candidates'
           };
 
           api.logAuditEntry(auditEntry).then(() => {
@@ -468,7 +458,6 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
         }
       }
 
-      // Launch tel: URI safely
       const link = document.createElement('a');
       link.href = telUri;
       document.body.appendChild(link);
@@ -481,7 +470,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
   };
 
   // Quick Action Buttons
-  const cleanMobile = String(candidate?.['Mobile Number'] || '').replace(/\D/g, '').slice(-10);
+  const cleanMobile = String(candidate?.mobile || '').replace(/\D/g, '').slice(-10);
   const selectionStatuses = dropdowns?.['Selection Status'] || [];
   const joiningStatuses = dropdowns?.['Joining Status'] || [];
 
@@ -500,17 +489,17 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
           <div>
             <div className="flex items-center gap-2 flex-wrap">
               <h2 className="text-lg font-bold text-foreground">
-                {candidate ? candidate['Candidate Name'] : 'Candidate Profile'}
+                {candidate ? candidate.candidateName : 'Candidate Profile'}
               </h2>
               {candidate && (
                 <span className="text-xs px-2.5 py-0.5 rounded-md bg-muted text-muted-foreground font-mono font-medium">
-                  {candidate['Candidate ID']}
+                  {candidate.candidateId}
                 </span>
               )}
               {candidate && (
                 <select
-                  value={formData['Pipeline Stage'] || candidate['Pipeline Stage'] || 'Unassigned'}
-                  onChange={(e) => handleFieldChange('Pipeline Stage', e.target.value)}
+                  value={formData.pipelineStage || candidate.pipelineStage || 'Unassigned'}
+                  onChange={(e) => handleFieldChange('pipelineStage', e.target.value)}
                   disabled={!canEdit}
                   className="text-xs px-2.5 py-1 rounded-md border border-border bg-background text-foreground font-semibold outline-none focus:ring-1 focus:ring-primary cursor-pointer disabled:cursor-not-allowed"
                 >
@@ -523,13 +512,15 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
               )}
             </div>
           <p className="text-xs text-muted-foreground mt-0.5">
-            Assigned to: <strong className="text-foreground">{candidate?.['Assigned HR'] || 'Unassigned'}</strong>
-            {candidate?.['Client Name'] && <> • Client: <strong className="text-foreground">{candidate['Client Name']}</strong></>}
+            Assigned to: <strong className="text-foreground">{candidate?.assignedHR || 'Unassigned'}</strong>
+            {candidate?.clientName && <> • Client: <strong className="text-foreground">{candidate.clientName}</strong></>}
           </p>
         </div>
 
         <div className="flex items-center gap-2">
           <button
+            type="button"
+            aria-label="Close drawer"
             onClick={onClose}
             className="p-1.5 rounded-lg text-muted-foreground hover:bg-muted hover:text-foreground transition-colors"
           >
@@ -540,17 +531,40 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
 
       {/* Conflict / Notification Banner */}
       {conflictError && (
-        <div className="p-3 bg-red-50 dark:bg-red-950/60 border-b border-red-200 dark:border-red-900 text-red-700 dark:text-red-200 text-xs flex items-center justify-between">
+        <div role="alert" className="p-3 bg-red-50 dark:bg-red-950/60 border-b border-red-200 dark:border-red-900 text-red-700 dark:text-red-200 text-xs flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <AlertTriangle className="h-4 w-4 shrink-0 text-red-600" />
             <span>{conflictError}</span>
           </div>
           <button
-            onClick={() => candidate && loadCandidateData(candidate['Candidate ID'])}
-            className="px-2.5 py-1 rounded bg-red-600 text-white font-medium hover:bg-red-700 flex items-center gap-1"
+            onClick={() => candidate && loadCandidateData(candidate.candidateId)}
+            className="px-2.5 py-1 rounded bg-red-600 text-white font-medium hover:bg-red-700 flex items-center gap-1 shrink-0"
           >
             <RefreshCw className="h-3 w-3" /> Reload
           </button>
+        </div>
+      )}
+
+      {editDuplicateMatch && (
+        <div role="alert" className="p-3 bg-rose-50 dark:bg-rose-950/60 border-b border-rose-300 dark:border-rose-900 text-rose-800 dark:text-rose-200 text-xs flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-600 mt-0.5" />
+            <div>
+              <div className="font-bold">{editDuplicateMatch.errorMessage}</div>
+              <div className="text-[11px] opacity-90">
+                Conflict on {editDuplicateMatch.matchField} ({editDuplicateMatch.matchedValue}).
+              </div>
+            </div>
+          </div>
+          {onSelectCandidate && (
+            <button
+              type="button"
+              onClick={() => onSelectCandidate(editDuplicateMatch.matchedCandidateId)}
+              className="px-2.5 py-1 rounded bg-primary text-primary-foreground font-semibold text-[11px] flex items-center gap-1 shrink-0 hover:bg-primary/90"
+            >
+              <ExternalLink className="h-3 w-3" /> View existing
+            </button>
+          )}
         </div>
       )}
 
@@ -565,7 +579,6 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
       {candidate && (
         <div className="px-6 py-2.5 bg-muted/40 border-b border-border flex items-center justify-between gap-2 overflow-x-auto">
           <div className="flex items-center gap-2">
-            {/* Click-to-call via Microsoft Phone Link */}
             <div className="relative inline-block">
               <button
                 type="button"
@@ -582,9 +595,8 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
               )}
             </div>
 
-            {/* WhatsApp */}
             <a
-              href={`https://wa.me/91${cleanMobile}?text=Hello%20${encodeURIComponent(candidate['Candidate Name'])},%20regarding%20your%20application%20at%20NovaPulse...`}
+              href={`https://wa.me/91${cleanMobile}?text=Hello%20${encodeURIComponent(candidate.candidateName)},%20regarding%20your%20application%20at%20NovaPulse...`}
               target="_blank"
               rel="noreferrer"
               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-green-600 hover:bg-green-700 text-white text-xs font-semibold shadow-sm transition-colors"
@@ -592,10 +604,11 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
               <MessageCircle className="h-3.5 w-3.5" /> WhatsApp
             </a>
 
-            {/* Quick Status Pill */}
-            <span className="text-xs text-muted-foreground flex items-center gap-1 ml-2">
-              <Clock className="h-3.5 w-3.5" /> Version: {candidate['Record Version']}
-            </span>
+            {candidate.updatedAt && (
+              <span className="text-xs text-muted-foreground flex items-center gap-1 ml-2">
+                <Clock className="h-3.5 w-3.5" /> Updated: {candidate.updatedAt}
+              </span>
+            )}
           </div>
 
           <div className="flex items-center gap-2">
@@ -612,8 +625,8 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             {canEdit && (
               <button
                 onClick={handleSave}
-                disabled={saving}
-                className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-sm transition-colors disabled:opacity-50"
+                disabled={saving || Boolean(editDuplicateMatch)}
+                className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-primary hover:bg-primary/90 text-primary-foreground text-xs font-semibold shadow-sm transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
               >
                 <Save className="h-3.5 w-3.5" /> {saving ? 'Saving...' : 'Save Changes'}
               </button>
@@ -657,6 +670,14 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             {/* CALLING & DISPOSITION TAB */}
             {activeTab === 'calling' && (
               <div className="space-y-5">
+                {rulePreview && rulePreview.derivedChanges.length > 0 && (
+                  <div className="p-2.5 rounded-xl bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-900 text-blue-800 dark:text-blue-200 text-xs space-y-1">
+                    <div className="font-semibold">Rule Engine (will apply &amp; audit on save):</div>
+                    {rulePreview.derivedChanges.map((d, idx) => (
+                      <div key={idx} className="text-[11px]">• {d.auditMessage}</div>
+                    ))}
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   {/* Calling Disposition */}
                   <div>
@@ -664,12 +685,11 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       Calling Disposition
                     </label>
                     <select
-                      value={formData['Calling Disposition'] || ''}
-                      onChange={(e) => handleFieldChange('Calling Disposition', e.target.value)}
-                      disabled={!isFieldEditable('Calling Disposition')}
+                      value={formData.callingDisposition || 'Not Called'}
+                      onChange={(e) => handleFieldChange('callingDisposition', e.target.value)}
+                      disabled={!isFieldEditable('callingDisposition')}
                       className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                     >
-                      <option value="">Select Disposition</option>
                       {callingDispositions.map((d) => (
                         <option key={d.Option} value={d.Option}>
                           {d.Option}
@@ -684,9 +704,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       Sub-Disposition
                     </label>
                     <select
-                      value={formData['Sub-Disposition'] || ''}
-                      onChange={(e) => handleFieldChange('Sub-Disposition', e.target.value)}
-                      disabled={!isFieldEditable('Sub-Disposition')}
+                      value={formData.subDisposition || ''}
+                      onChange={(e) => handleFieldChange('subDisposition', e.target.value)}
+                      disabled={!isFieldEditable('subDisposition')}
                       className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                     >
                       <option value="">Select Sub-Disposition</option>
@@ -707,7 +727,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     <input
                       type="text"
                       readOnly
-                      value={formData['Call Status'] || ''}
+                      value={rulePreview?.resolvedPatch?.callStatus ?? formData.callStatus ?? ''}
                       className="w-full px-3 py-2 rounded-lg border border-border bg-muted/60 text-sm text-muted-foreground font-mono outline-none cursor-not-allowed"
                     />
                   </div>
@@ -716,9 +736,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                   <div>
                     <label className="block text-xs font-semibold text-foreground mb-1.5">Connect Status</label>
                     <select
-                      value={normalizeConnectStatus(formData['Connect Status'])}
-                      onChange={(e) => handleFieldChange('Connect Status', e.target.value)}
-                      disabled={!isFieldEditable('Connect Status')}
+                      value={normalizeConnectStatus(formData.connectStatus)}
+                      onChange={(e) => handleFieldChange('connectStatus', e.target.value)}
+                      disabled={!isFieldEditable('connectStatus')}
                       className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                     >
                       {CONNECT_STATUS_OPTIONS.map((opt) => (
@@ -737,16 +757,15 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                   </label>
                   <textarea
                     rows={4}
-                    value={formData['Remarks'] || ''}
-                    onChange={(e) => handleFieldChange('Remarks', e.target.value)}
-                    disabled={!isFieldEditable('Remarks')}
+                    value={formData.remarks || ''}
+                    onChange={(e) => handleFieldChange('remarks', e.target.value)}
+                    disabled={!isFieldEditable('remarks')}
                     placeholder="Enter candidate communication notes, callback time, issues, etc..."
                     className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none resize-none disabled:bg-muted"
                   />
                 </div>
 
-                {/* Section 3f: When Interested -> Interview Schedule is selected, automatically open Interview Details section */}
-                {(formData['Sub-Disposition'] === 'Interview Schedule' || formData['Calling Disposition'] === 'Interview Schedule') && (
+                {formData.subDisposition === 'Interview Schedule' && (
                   <div className="p-4 rounded-xl border-2 border-primary/30 bg-primary/5 space-y-3 animate-in fade-in">
                     <div className="flex items-center justify-between">
                       <h4 className="text-xs font-bold text-primary flex items-center gap-1.5">
@@ -762,9 +781,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                           Interview Date * (dd/mm/yyyy)
                         </label>
                         <DateInputIN
-                          value={formData['Interview Date'] || ''}
-                          onChange={(iso) => handleFieldChange('Interview Date', iso)}
-                          disabled={!isFieldEditable('Interview Date')}
+                          value={formData.interviewDate || ''}
+                          onChange={(iso) => handleFieldChange('interviewDate', iso)}
+                          disabled={!isFieldEditable('interviewDate')}
                           className="px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                         />
                       </div>
@@ -773,9 +792,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                           Interview Status (Default: Pending)
                         </label>
                         <select
-                          value={formData['Interview Status'] || 'Pending'}
-                          onChange={(e) => handleFieldChange('Interview Status', e.target.value)}
-                          disabled={!isFieldEditable('Interview Status')}
+                          value={formData.interviewStatus || 'Pending'}
+                          onChange={(e) => handleFieldChange('interviewStatus', e.target.value)}
+                          disabled={!isFieldEditable('interviewStatus')}
                           className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                         >
                           {interviewStatuses.map((i) => (
@@ -794,7 +813,6 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             {/* INTERVIEW & JOINING TAB */}
             {activeTab === 'interview' && (
               <div className="space-y-6">
-                {/* Reschedule alert banner */}
                 {reschedule && parseInt(reschedule['Reschedule Count'], 10) >= 2 && (
                   <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/60 border border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-200 text-xs flex items-center gap-2">
                     <AlertTriangle className="h-4 w-4 text-amber-600 shrink-0" />
@@ -815,9 +833,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     <div>
                       <label className="block text-xs font-semibold text-foreground mb-1.5">Interview Date (dd/mm/yyyy)</label>
                       <DateInputIN
-                        value={formData['Interview Date'] || ''}
-                        onChange={(iso) => handleFieldChange('Interview Date', iso)}
-                        disabled={!isFieldEditable('Interview Date')}
+                        value={formData.interviewDate || ''}
+                        onChange={(iso) => handleFieldChange('interviewDate', iso)}
+                        disabled={!isFieldEditable('interviewDate')}
                         className="px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                       />
                     </div>
@@ -825,9 +843,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     <div>
                       <label className="block text-xs font-semibold text-foreground mb-1.5">Interview Status</label>
                       <select
-                        value={formData['Interview Status'] || ''}
-                        onChange={(e) => handleFieldChange('Interview Status', e.target.value)}
-                        disabled={!isFieldEditable('Interview Status')}
+                        value={formData.interviewStatus || ''}
+                        onChange={(e) => handleFieldChange('interviewStatus', e.target.value)}
+                        disabled={!isFieldEditable('interviewStatus')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                       >
                         <option value="">Select Status</option>
@@ -850,9 +868,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     <div>
                       <label className="block text-xs font-semibold text-foreground mb-1.5">Selection Status</label>
                       <select
-                        value={formData['Selection Status'] || ''}
-                        onChange={(e) => handleFieldChange('Selection Status', e.target.value)}
-                        disabled={!isFieldEditable('Selection Status')}
+                        value={formData.selectionStatus || ''}
+                        onChange={(e) => handleFieldChange('selectionStatus', e.target.value)}
+                        disabled={!isFieldEditable('selectionStatus')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                       >
                         <option value="">Select</option>
@@ -867,9 +885,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     <div>
                       <label className="block text-xs font-semibold text-foreground mb-1.5">Joining Status</label>
                       <select
-                        value={formData['Joining Status'] || ''}
-                        onChange={(e) => handleFieldChange('Joining Status', e.target.value)}
-                        disabled={!isFieldEditable('Joining Status')}
+                        value={formData.joiningStatus || ''}
+                        onChange={(e) => handleFieldChange('joiningStatus', e.target.value)}
+                        disabled={!isFieldEditable('joiningStatus')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                       >
                         <option value="">Select</option>
@@ -884,9 +902,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                     <div>
                       <label className="block text-xs font-semibold text-foreground mb-1.5">Joining Date (dd/mm/yyyy)</label>
                       <DateInputIN
-                        value={formData['Joining Date'] || ''}
-                        onChange={(iso) => handleFieldChange('Joining Date', iso)}
-                        disabled={!isFieldEditable('Joining Date')}
+                        value={formData.joiningDate || ''}
+                        onChange={(iso) => handleFieldChange('joiningDate', iso)}
+                        disabled={!isFieldEditable('joiningDate')}
                         className="px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground focus:ring-2 focus:ring-primary/20 outline-none disabled:bg-muted"
                       />
                     </div>
@@ -898,7 +916,6 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
             {/* DETAILS TAB */}
             {activeTab === 'details' && (
               <div className="space-y-6">
-                {/* Personal Information */}
                 <div>
                   <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-3 flex items-center gap-1.5">
                     <User className="h-3.5 w-3.5" /> Personal & Contact Info
@@ -908,9 +925,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Candidate Name</label>
                       <input
                         type="text"
-                        value={formData['Candidate Name'] || ''}
-                        onChange={(e) => handleFieldChange('Candidate Name', e.target.value)}
-                        disabled={!isFieldEditable('Candidate Name')}
+                        value={formData.candidateName || ''}
+                        onChange={(e) => handleFieldChange('candidateName', e.target.value)}
+                        disabled={!isFieldEditable('candidateName')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                       />
                     </div>
@@ -918,9 +935,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Mobile Number</label>
                       <input
                         type="text"
-                        value={formData['Mobile Number'] || ''}
-                        onChange={(e) => handleFieldChange('Mobile Number', e.target.value)}
-                        disabled={!isFieldEditable('Mobile Number')}
+                        value={formData.mobile || ''}
+                        onChange={(e) => handleFieldChange('mobile', e.target.value)}
+                        disabled={!isFieldEditable('mobile')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground font-mono outline-none disabled:bg-muted"
                       />
                     </div>
@@ -928,9 +945,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Alternate Mobile</label>
                       <input
                         type="text"
-                        value={formData['Alternate Mobile'] || ''}
-                        onChange={(e) => handleFieldChange('Alternate Mobile', e.target.value)}
-                        disabled={!isFieldEditable('Alternate Mobile')}
+                        value={formData.alternateMobile || ''}
+                        onChange={(e) => handleFieldChange('alternateMobile', e.target.value)}
+                        disabled={!isFieldEditable('alternateMobile')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground font-mono outline-none disabled:bg-muted"
                       />
                     </div>
@@ -938,9 +955,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Email ID</label>
                       <input
                         type="email"
-                        value={formData['Email ID'] || ''}
-                        onChange={(e) => handleFieldChange('Email ID', e.target.value)}
-                        disabled={!isFieldEditable('Email ID')}
+                        value={formData.email || ''}
+                        onChange={(e) => handleFieldChange('email', e.target.value)}
+                        disabled={!isFieldEditable('email')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                       />
                     </div>
@@ -948,16 +965,15 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Current Location</label>
                       <input
                         type="text"
-                        value={formData['Current Location'] || ''}
-                        onChange={(e) => handleFieldChange('Current Location', e.target.value)}
-                        disabled={!isFieldEditable('Current Location')}
+                        value={formData.currentLocation || ''}
+                        onChange={(e) => handleFieldChange('currentLocation', e.target.value)}
+                        disabled={!isFieldEditable('currentLocation')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                       />
                     </div>
                   </div>
                 </div>
 
-                {/* Job & Experience */}
                 <div className="pt-4 border-t border-border">
                   <h4 className="text-xs font-bold uppercase tracking-wider text-muted-foreground mb-3 flex items-center gap-1.5">
                     <Briefcase className="h-3.5 w-3.5" /> Job & Commercials
@@ -965,13 +981,13 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div>
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Designation Applied</label>
-                      {openings && openings.length > 0 && isFieldEditable('Designation Applied') ? (
+                      {openings && openings.length > 0 && isFieldEditable('designation') ? (
                         <div className="space-y-1.5">
                           <select
                             value={
-                              openings.some((o) => o['Position / Role'] === formData['Designation Applied'])
-                                ? formData['Designation Applied']
-                                : formData['Designation Applied']
+                              openings.some((o) => o['Position / Role'] === formData.designation)
+                                ? formData.designation
+                                : formData.designation
                                 ? '__CUSTOM__'
                                 : ''
                             }
@@ -979,9 +995,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                               const val = e.target.value;
                               if (val !== '__CUSTOM__') {
                                 const matchedOp = openings.find((o) => o['Position / Role'] === val);
-                                handleFieldChange('Designation Applied', val);
-                                if (matchedOp && matchedOp['Client Name'] && !formData['Client Name']) {
-                                  handleFieldChange('Client Name', matchedOp['Client Name']);
+                                handleFieldChange('designation', val);
+                                if (matchedOp && matchedOp['Client Name'] && !formData.clientName) {
+                                  handleFieldChange('clientName', matchedOp['Client Name']);
                                 }
                               }
                             }}
@@ -995,12 +1011,12 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                             ))}
                             <option value="__CUSTOM__">Other / Custom Designation</option>
                           </select>
-                          {(!openings.some((o) => o['Position / Role'] === formData['Designation Applied']) || !formData['Designation Applied']) && (
+                          {(!openings.some((o) => o['Position / Role'] === formData.designation) || !formData.designation) && (
                             <input
                               type="text"
                               placeholder="Custom Designation"
-                              value={formData['Designation Applied'] || ''}
-                              onChange={(e) => handleFieldChange('Designation Applied', e.target.value)}
+                              value={formData.designation || ''}
+                              onChange={(e) => handleFieldChange('designation', e.target.value)}
                               className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                             />
                           )}
@@ -1008,19 +1024,19 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       ) : (
                         <input
                           type="text"
-                          value={formData['Designation Applied'] || ''}
-                          onChange={(e) => handleFieldChange('Designation Applied', e.target.value)}
-                          disabled={!isFieldEditable('Designation Applied')}
+                          value={formData.designation || ''}
+                          onChange={(e) => handleFieldChange('designation', e.target.value)}
+                          disabled={!isFieldEditable('designation')}
                           className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                         />
                       )}
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Client Name</label>
-                      {clients && clients.length > 0 && isFieldEditable('Client Name') ? (
+                      {clients && clients.length > 0 && isFieldEditable('clientName') ? (
                         <select
-                          value={formData['Client Name'] || ''}
-                          onChange={(e) => handleFieldChange('Client Name', e.target.value)}
+                          value={formData.clientName || ''}
+                          onChange={(e) => handleFieldChange('clientName', e.target.value)}
                           className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                         >
                           <option value="">Select Client (from Master)</option>
@@ -1033,19 +1049,19 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       ) : (
                         <input
                           type="text"
-                          value={formData['Client Name'] || ''}
-                          onChange={(e) => handleFieldChange('Client Name', e.target.value)}
-                          disabled={!isFieldEditable('Client Name')}
+                          value={formData.clientName || ''}
+                          onChange={(e) => handleFieldChange('clientName', e.target.value)}
+                          disabled={!isFieldEditable('clientName')}
                           className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                         />
                       )}
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Assigned HR</label>
-                      {isFieldEditable('Assigned HR') ? (
+                      {isFieldEditable('assignedHR') ? (
                         <select
-                          value={formData['Assigned HR'] || ''}
-                          onChange={(e) => handleFieldChange('Assigned HR', e.target.value)}
+                          value={formData.assignedHR || ''}
+                          onChange={(e) => handleFieldChange('assignedHR', e.target.value)}
                           className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none"
                         >
                           <option value="">Unassigned</option>
@@ -1058,7 +1074,7 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       ) : (
                         <input
                           type="text"
-                          value={formData['Assigned HR'] || ''}
+                          value={formData.assignedHR || ''}
                           disabled
                           className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                         />
@@ -1068,9 +1084,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Experience</label>
                       <input
                         type="text"
-                        value={formData['Experience'] || ''}
-                        onChange={(e) => handleFieldChange('Experience', e.target.value)}
-                        disabled={!isFieldEditable('Experience')}
+                        value={formData.experience || ''}
+                        onChange={(e) => handleFieldChange('experience', e.target.value)}
+                        disabled={!isFieldEditable('experience')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                       />
                     </div>
@@ -1078,9 +1094,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Notice Period</label>
                       <input
                         type="text"
-                        value={formData['Notice Period'] || ''}
-                        onChange={(e) => handleFieldChange('Notice Period', e.target.value)}
-                        disabled={!isFieldEditable('Notice Period')}
+                        value={formData.noticePeriod || ''}
+                        onChange={(e) => handleFieldChange('noticePeriod', e.target.value)}
+                        disabled={!isFieldEditable('noticePeriod')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                       />
                     </div>
@@ -1088,9 +1104,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Current Salary (₹)</label>
                       <input
                         type="text"
-                        value={formData['Current Salary'] || ''}
-                        onChange={(e) => handleFieldChange('Current Salary', e.target.value)}
-                        disabled={!isFieldEditable('Current Salary')}
+                        value={formData.currentSalary || ''}
+                        onChange={(e) => handleFieldChange('currentSalary', e.target.value)}
+                        disabled={!isFieldEditable('currentSalary')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                       />
                     </div>
@@ -1098,9 +1114,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                       <label className="block text-xs font-medium text-muted-foreground mb-1">Expected Salary (₹)</label>
                       <input
                         type="text"
-                        value={formData['Expected Salary'] || ''}
-                        onChange={(e) => handleFieldChange('Expected Salary', e.target.value)}
-                        disabled={!isFieldEditable('Expected Salary')}
+                        value={formData.expectedSalary || ''}
+                        onChange={(e) => handleFieldChange('expectedSalary', e.target.value)}
+                        disabled={!isFieldEditable('expectedSalary')}
                         className="w-full px-3 py-2 rounded-lg border border-border bg-background text-sm text-foreground outline-none disabled:bg-muted"
                       />
                     </div>
@@ -1109,12 +1125,9 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
 
                 {/* System Info */}
                 <div className="pt-4 border-t border-border text-xs text-muted-foreground space-y-1 bg-muted/20 p-3 rounded-lg">
-                  <div>Entry Date: <strong>{candidate['Entry Date']}</strong></div>
-                  <div>Last Updated: <strong>{candidate['Last Updated']}</strong> by {candidate['Last Updated By']}</div>
-                  <div>Created By: <strong>{candidate['Created By']}</strong></div>
-                  {candidate['Duplicate Of'] && (
-                    <div className="text-amber-600 font-semibold">Duplicate Of: {candidate['Duplicate Of']}</div>
-                  )}
+                  <div>Entry Date: <strong>{candidate.entryDate}</strong></div>
+                  <div>Last Updated: <strong>{candidate.updatedAt}</strong> by {candidate.updatedBy}</div>
+                  <div>Created By: <strong>{candidate.createdBy}</strong></div>
                 </div>
               </div>
             )}
@@ -1137,17 +1150,17 @@ export const CandidateDrawer: React.FC<CandidateDrawerProps> = ({
                         <div className="absolute -left-6 top-1 h-3 w-3 rounded-full bg-primary ring-4 ring-card" />
                         <div className="text-xs">
                           <div className="flex items-center gap-2">
-                            <span className="font-semibold text-foreground">{a.Action}</span>
-                            <span className="text-[10px] text-muted-foreground">{formatDateTimeIST(a.Timestamp)}</span>
+                            <span className="font-semibold text-foreground">{a.action}</span>
+                            <span className="text-[10px] text-muted-foreground">{formatDateTimeIST(a.timestamp)}</span>
                           </div>
                           <div className="text-muted-foreground mt-0.5">
-                            By: <span className="font-medium text-foreground">{a['Updated By']}</span>
+                            By: <span className="font-medium text-foreground">{a.updatedBy}</span>
                           </div>
-                          {a['Previous Value'] && (
+                          {a.previousValue && (
                             <div className="mt-1 text-[11px] p-2 rounded bg-muted/60 font-mono text-xs">
-                              <span className="text-red-500">- {a['Previous Value']}</span>
+                              <span className="text-red-500">- {a.previousValue}</span>
                               <br />
-                              <span className="text-emerald-500">+ {a['New Value']}</span>
+                              <span className="text-emerald-500">+ {a.newValue}</span>
                             </div>
                           )}
                         </div>

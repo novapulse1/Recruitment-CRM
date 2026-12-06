@@ -306,10 +306,10 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
   const dropoffData = useMemo(() => {
     const map: Record<string, number> = {};
     safeCandidates.forEach((c) => {
-      const disp = c['Calling Disposition'] || '';
-      const intStat = c['Interview Status'] || '';
-      if (disp === 'Not Interested' || normalizeConnectStatus(c['Connect Status']) === 'Not Connect' || disp === 'Not Connected' || intStat === 'Drop After Lineup') {
-        const reason = c['Sub-Disposition'] || disp || 'Other';
+      const disp = c.callingDisposition || '';
+      const intStat = c.interviewStatus || '';
+      if (disp === 'Not Interested' || normalizeConnectStatus(c.connectStatus) === 'Not Connect' || disp === 'Not Connected' || intStat === 'Drop After Lineup') {
+        const reason = c.subDisposition || disp || 'Other';
         map[reason] = (map[reason] || 0) + 1;
       }
     });

@@ -10,8 +10,8 @@ import {
 } from '../config.ts';
 
 describe('Pipeline Stages Configuration', () => {
-  it('contains exactly the 15 verified operational recruitment stages', () => {
-    assert.strictEqual(PIPELINE_STAGES.length, 15);
+  it('contains the 14 verified operational recruitment stages (excluding DUPLICATE HOLD)', () => {
+    assert.strictEqual(PIPELINE_STAGES.length, 14);
 
     const expectedStages: PipelineStage[] = [
       'Unassigned',
@@ -27,8 +27,7 @@ describe('Pipeline Stages Configuration', () => {
       'Joined',
       'On Hold',
       'Rejected',
-      'Dropped / Not Joined',
-      'DUPLICATE HOLD'
+      'Dropped / Not Joined'
     ];
 
     expectedStages.forEach((stage) => {
@@ -37,6 +36,7 @@ describe('Pipeline Stages Configuration', () => {
         `Pipeline stages must include '${stage}'`
       );
     });
+    assert.ok(!PIPELINE_STAGES.includes('DUPLICATE HOLD' as any), 'DUPLICATE HOLD stage must be removed');
   });
 
   it('defines valid badge classes, labels, and categories for every stage', () => {
@@ -53,14 +53,16 @@ describe('Pipeline Stages Configuration', () => {
     });
   });
 
-  it('verifies Calling Disposition options (removes Interview Schedule)', () => {
-    assert.strictEqual(DEFAULT_CALLING_DISPOSITIONS.length, 5);
-    assert.ok(DEFAULT_CALLING_DISPOSITIONS.includes('Interested'));
-    assert.ok(DEFAULT_CALLING_DISPOSITIONS.includes('Not Interested'));
-    assert.ok(DEFAULT_CALLING_DISPOSITIONS.includes('Call Back'));
-    assert.ok(DEFAULT_CALLING_DISPOSITIONS.includes('Not Prospect'));
-    assert.ok(DEFAULT_CALLING_DISPOSITIONS.includes('Not Connected'));
-    assert.ok(!DEFAULT_CALLING_DISPOSITIONS.includes('Interview Schedule'), 'Interview Schedule must be removed from Calling Disposition');
+  it('verifies Calling Disposition options include Not Called and exclude Interview Schedule', () => {
+    const disps: readonly string[] = DEFAULT_CALLING_DISPOSITIONS;
+    assert.strictEqual(disps.length, 6);
+    assert.ok(disps.includes('Not Called'));
+    assert.ok(disps.includes('Interested'));
+    assert.ok(disps.includes('Not Interested'));
+    assert.ok(disps.includes('Call Back'));
+    assert.ok(disps.includes('Not Prospect'));
+    assert.ok(disps.includes('Not Connected'));
+    assert.ok(!disps.includes('Interview Schedule'), 'Interview Schedule must be removed from Calling Disposition');
   });
 
   it('verifies Sub-Disposition options for Interested and Not Interested', () => {
@@ -79,13 +81,14 @@ describe('Pipeline Stages Configuration', () => {
     assert.ok(notInterestedSubs.includes('Not Interested'));
   });
 
-  it('verifies Interview Status options (removes Not Responding, adds Other)', () => {
-    assert.strictEqual(DEFAULT_INTERVIEW_STATUSES.length, 5);
-    assert.ok(DEFAULT_INTERVIEW_STATUSES.includes('Pending'));
-    assert.ok(DEFAULT_INTERVIEW_STATUSES.includes('Attended'));
-    assert.ok(DEFAULT_INTERVIEW_STATUSES.includes('Rescheduled'));
-    assert.ok(DEFAULT_INTERVIEW_STATUSES.includes('Drop After Lineup'));
-    assert.ok(DEFAULT_INTERVIEW_STATUSES.includes('Other'));
-    assert.ok(!DEFAULT_INTERVIEW_STATUSES.includes('Not Responding'), 'Not Responding must be removed from Interview Status');
+  it('verifies Interview Status options exclude Not Responding and include Other', () => {
+    const statuses: readonly string[] = DEFAULT_INTERVIEW_STATUSES;
+    assert.strictEqual(statuses.length, 5);
+    assert.ok(statuses.includes('Pending'));
+    assert.ok(statuses.includes('Attended'));
+    assert.ok(statuses.includes('Rescheduled'));
+    assert.ok(statuses.includes('Drop After Lineup'));
+    assert.ok(statuses.includes('Other'));
+    assert.ok(!statuses.includes('Not Responding'), 'Not Responding must be removed from Interview Status');
   });
 });

@@ -14,7 +14,7 @@ import type { Candidate, HRRecord, DropdownOption, User } from '../types';
 import { api } from '../services/api';
 import { firebaseConfig, isFirebaseConfigured } from '../services/firebase';
 import { formatDateTimeIST } from '../utils/formatters';
-import { deduplicateHRRecords } from '../utils/crmMetrics';
+import { deduplicateHRRecords, isActiveCandidate } from '../utils/crmMetrics';
 
 interface AdminSettingsViewProps {
   currentUser: User;
@@ -165,10 +165,10 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
   };
 
   const handleToggleHR = async (hr: HRRecord) => {
-    const nextStatus = hr['Active Status'] === 'Active' ? 'Inactive' : 'Active';
-    if (!confirm(`Are you sure you want to change ${hr['HR Name']} status to ${nextStatus}?`)) return;
+    const nextStatus = hr.activeStatus === 'Active' ? 'Inactive' : 'Active';
+    if (!confirm(`Are you sure you want to change ${hr.hrName} status to ${nextStatus}?`)) return;
     try {
-      await api.toggleHRStatus(hr['HR ID'], nextStatus);
+      await api.toggleHRStatus(hr.hrId, nextStatus);
       loadSectionData();
     } catch (e: any) {
       alert('Error updating HR status: ' + e.message);
@@ -288,7 +288,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
       {/* HR REGISTRY SECTION */}
       {activeSection === 'hrs' && (() => {
         const missingRbacCount = hrs.filter((hr) => {
-          const email = String(hr['HR Email'] || '').trim().toLowerCase();
+          const email = String(hr.hrEmail || '').trim().toLowerCase();
           return Boolean(email) && rbacEmails.size > 0 && !rbacEmails.has(email);
         }).length;
 
@@ -333,7 +333,6 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                   <th className="p-3 whitespace-nowrap">Email Address</th>
                   <th className="p-3 whitespace-nowrap">Status</th>
                   <th className="p-3 whitespace-nowrap">Assigned Candidates</th>
-                  <th className="p-3 whitespace-nowrap">Sync Mode</th>
                   <th className="p-3 whitespace-nowrap">Registration Date</th>
                   <th className="p-3 whitespace-nowrap text-right">Action</th>
                 </tr>
@@ -341,51 +340,48 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
               <tbody className="divide-y divide-border">
                 {hrs.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="p-8 text-center text-muted-foreground">
+                    <td colSpan={7} className="p-8 text-center text-muted-foreground">
                       No HR recruiters registered yet.
                     </td>
                   </tr>
                 ) : (
                   hrs.map((hr) => (
-                    <tr key={hr['HR ID']} className="hover:bg-muted/40">
-                    <td className="p-3 sticky left-0 z-10 bg-card font-mono font-bold text-foreground whitespace-nowrap">{hr['HR ID']}</td>
-                    <td className="p-3 font-semibold text-foreground whitespace-nowrap">{hr['HR Name']}</td>
-                    <td className="p-3 text-muted-foreground whitespace-nowrap">{hr['HR Email']}</td>
+                    <tr key={hr.hrId} className="hover:bg-muted/40">
+                    <td className="p-3 sticky left-0 z-10 bg-card font-mono font-bold text-foreground whitespace-nowrap">{hr.hrId}</td>
+                    <td className="p-3 font-semibold text-foreground whitespace-nowrap">{hr.hrName}</td>
+                    <td className="p-3 text-muted-foreground whitespace-nowrap">{hr.hrEmail}</td>
                     <td className="p-3 whitespace-nowrap">
-                      <span
-                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                          hr['Active Status'] === 'Active'
-                            ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
-                            : 'bg-muted text-muted-foreground'
-                        }`}
-                      >
-                        {hr['Active Status']}
-                      </span>
-                    </td>
-                    <td className="p-3 font-bold text-foreground whitespace-nowrap">{hr['Assigned Candidate Count']}</td>
-                    <td className="p-3 text-muted-foreground whitespace-nowrap">
                       <div className="flex items-center gap-1.5">
-                        <span>{hr['Sync Mode'] || 'EDIT TRIGGER'}</span>
-                        {rbacEmails.size > 0 && !rbacEmails.has(String(hr['HR Email'] || '').trim().toLowerCase()) && (
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                            hr.activeStatus === 'Active'
+                              ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                              : 'bg-muted text-muted-foreground'
+                          }`}
+                        >
+                          {hr.activeStatus}
+                        </span>
+                        {rbacEmails.size > 0 && !rbacEmails.has(String(hr.hrEmail || '').trim().toLowerCase()) && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300 text-[10px] font-semibold">
                             Missing RBAC
                           </span>
                         )}
                       </div>
                     </td>
+                    <td className="p-3 font-bold text-foreground whitespace-nowrap">{hr.assignedCandidateCount}</td>
                     <td className="p-3 text-muted-foreground text-[11px] whitespace-nowrap">
-                      {formatDateTimeIST(hr['Registration Date'])}
+                      {formatDateTimeIST(hr.registrationDate)}
                     </td>
                     <td className="p-3 text-right whitespace-nowrap">
                       <button
                         onClick={() => handleToggleHR(hr)}
                         className={`px-2.5 py-1 rounded text-[11px] font-semibold border ${
-                          hr['Active Status'] === 'Active'
+                          hr.activeStatus === 'Active'
                             ? 'border-red-300 text-red-600 hover:bg-red-50 dark:hover:bg-red-950'
                             : 'border-emerald-300 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950'
                         }`}
                       >
-                        {hr['Active Status'] === 'Active' ? 'Deactivate' : 'Activate'}
+                        {hr.activeStatus === 'Active' ? 'Deactivate' : 'Activate'}
                       </button>
                     </td>
                   </tr>
@@ -491,8 +487,6 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
               >
                 <option value="AUDIT_LOG">Audit Log (Field Changes)</option>
                 <option value="DUPLICATE_LOG">Duplicate Detection Log</option>
-                <option value="SYNC_QUEUE">Sync Queue</option>
-                <option value="CONFLICT_QUEUE">Conflict Queue</option>
               </select>
             </div>
 
@@ -505,9 +499,9 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
             {logs.length === 0 ? (
               <div className="py-12 text-center text-muted-foreground text-xs">No records found in {selectedLogType}.</div>
             ) : (() => {
-              const hiddenCols = new Set(['createdAt', 'Action Type', 'Source Spreadsheet', 'id']);
+              const hiddenCols = new Set(['createdAt', 'actionType', 'Action Type', 'entity', 'Source Spreadsheet', 'id']);
               const visibleHeaders = Object.keys(logs[0] || {})
-                .filter((k) => !k.startsWith('_') && !k.startsWith('MOVED:') && !hiddenCols.has(k))
+                .filter((k) => !k.startsWith('_') && !hiddenCols.has(k))
                 .slice(0, 7);
               return (
                 <table className="w-full text-left text-xs border-collapse">
@@ -518,7 +512,7 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                           key={h}
                           className={`p-3 whitespace-nowrap ${idx === 0 ? 'sticky left-0 z-20 bg-muted/95' : ''}`}
                         >
-                          {h}
+                          {h.replace(/([a-z])([A-Z])/g, '$1 $2')}
                         </th>
                       ))}
                     </tr>
@@ -528,11 +522,11 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                       <tr key={row.id || i} className="hover:bg-muted/40 font-mono text-[11px]">
                         {visibleHeaders.map((h, idx) => {
                           let displayVal: string;
-                          if (h === 'Timestamp') {
-                            displayVal = formatDateTimeIST(row.Timestamp || row.createdAt);
-                          } else if (h === 'Action') {
-                            const act = String(row.Action || '').trim();
-                            const actType = String(row['Action Type'] || '').trim();
+                          if (h === 'timestamp' || h === 'Timestamp') {
+                            displayVal = formatDateTimeIST(row.timestamp || row.Timestamp || row.createdAt);
+                          } else if (h === 'action' || h === 'Action') {
+                            const act = String(row.action || row.Action || '').trim();
+                            const actType = String(row.actionType || row['Action Type'] || '').trim();
                             displayVal = actType && actType !== act && !act.includes(actType)
                               ? `${act} (${actType})`
                               : act || actType || '-';
@@ -672,9 +666,9 @@ export const AdminSettingsView: React.FC<AdminSettingsViewProps> = ({
                   <div className="font-mono font-bold text-primary truncate mt-0.5">{currentUser.email} ({currentUser.role})</div>
                 </div>
                 <div>
-                  <span className="text-muted-foreground">Loaded Records Snapshot:</span>
+                  <span className="text-muted-foreground">Loaded Active Candidates Snapshot:</span>
                   <div className="font-mono font-bold text-foreground mt-0.5">
-                    {candidates.length} candidates • {hrs.length} HRs
+                    {candidates.filter((c) => isActiveCandidate(c)).length} candidates • {hrs.length} HRs
                   </div>
                 </div>
               </div>

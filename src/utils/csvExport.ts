@@ -7,7 +7,7 @@
  */
 
 import { api } from '../services/api';
-import { parseCurrency, formatDateIST, formatDateTimeIST, normalizePhoneNumber } from './formatters';
+import { parseCurrency, formatDateIST, formatDateTimeIST } from './formatters';
 
 export interface CSVColumn<T = any> {
   key: string;
@@ -87,16 +87,16 @@ export async function downloadCSV<T = any>({
   // Log audit trail entry
   try {
     await api.logAuditEntry({
-      Timestamp: formatDateTimeIST(new Date()),
-      Action: 'CSV_EXPORT',
-      'Action Type': 'EXPORT',
-      'Candidate ID': '-',
-      'Candidate Name': `${data.length} records exported`,
-      'Previous Value': 'UI View',
-      'New Value': `${filename} (${data.length} rows)`,
-      'Updated By': currentUserEmail || 'system',
-      'HR Name': currentUserEmail || 'Admin',
-      'Source Spreadsheet': moduleName.toUpperCase()
+      timestamp: formatDateTimeIST(new Date()),
+      action: 'CSV_EXPORT',
+      actionType: 'EXPORT',
+      candidateId: '-',
+      candidateName: `${data.length} records exported`,
+      previousValue: 'UI View',
+      newValue: `${filename} (${data.length} rows)`,
+      updatedBy: currentUserEmail || 'system',
+      hrName: currentUserEmail || 'Admin',
+      entity: moduleName.toLowerCase()
     });
   } catch (err) {
     console.warn('[CSV Export] Failed to log audit trail:', err);

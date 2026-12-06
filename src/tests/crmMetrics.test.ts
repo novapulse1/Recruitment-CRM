@@ -30,10 +30,9 @@ import {
   matchesMonthFilter,
   normalizeConnectStatus,
   normalizePersonName,
-  resolveAutoPipelineStage,
-  shouldAutoConnectCandidate,
   validateInterviewSchedulingFields
 } from '../utils/formatters.ts';
+import { applyCandidateSaveRules } from '../utils/dispositionRules.ts';
 import type { Candidate, Client, HRRecord, InterviewItem, JoiningRecord, Opening } from '../types/index.ts';
 
 // Deterministic "today" = 01-Dec-2026 12:00 IST (06:30 UTC)
@@ -222,15 +221,15 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
     it('hydrates Role, Client, and Phone from Candidate Master onto interview rows', () => {
       const candidates = [
         {
-          'Candidate ID': 'NP-CAN-000043',
-          'Candidate Name': 'Deepak',
-          'Mobile Number': '9876543210',
-          'Designation Applied': 'Field Sales',
-          'Client Name': 'Ramfirncop',
-          'Assigned HR': 'Jigyasha',
-          'HR Email': 'gjigyasa11@gmail.com',
-          'Interview Status': 'Attended',
-          'Interview Date': '10-Nov-2026'
+          candidateId: 'NP-CAN-000043',
+          candidateName: 'Deepak',
+          mobile: '9876543210',
+          designation: 'Field Sales',
+          clientName: 'Ramfirncop',
+          assignedHR: 'Jigyasha',
+          hrEmail: 'gjigyasa11@gmail.com',
+          interviewStatus: 'Attended',
+          interviewDate: '10-Nov-2026'
         } as Candidate
       ];
       const interviews: InterviewItem[] = [
@@ -289,12 +288,12 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
 
     it('deduplicates HR records by email and recalculates assigned candidate count', () => {
       const hrs = [
-        { 'HR ID': 'NP-HR-001', 'HR Name': 'Anshu', 'HR Email': 'hr@novapulse.co.in', 'Assigned Candidate Count': '319' } as HRRecord,
-        { 'HR ID': 'HR-9999', 'HR Name': 'Anshu', 'HR Email': 'HR@NOVAPULSE.CO.IN', 'Assigned Candidate Count': '75' } as HRRecord
+        { hrId: 'NP-HR-001', hrName: 'Anshu', hrEmail: 'hr@novapulse.co.in', assignedCandidateCount: 319 } as HRRecord,
+        { hrId: 'HR-9999', hrName: 'Anshu', hrEmail: 'HR@NOVAPULSE.CO.IN', assignedCandidateCount: 75 } as HRRecord
       ];
       const deduped = deduplicateHRRecords(hrs, []);
       assert.strictEqual(deduped.length, 1);
-      assert.strictEqual(deduped[0]['Assigned Candidate Count'], 394);
+      assert.strictEqual(deduped[0].assignedCandidateCount, 394);
     });
   });
 
@@ -349,9 +348,9 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       assert.strictEqual(calcRate(5, 0), '—');
 
       const candidates = [
-        { 'Candidate ID': 'NP-CAN-000001', 'Assigned HR': 'Anshu', 'Client Name': 'Ramfirncop', 'Joining Status': 'Joined', 'Connect Status': 'Connect' },
-        { 'Candidate ID': 'NP-CAN-000002', 'Assigned HR': 'Anshu', 'Client Name': 'Ramfirncop', 'Connect Status': 'Connect' },
-        { 'Candidate ID': 'NP-CAN-000003', 'Assigned HR': 'Jigyasha', 'Client Name': 'Basecop', 'Record Status': 'Deleted' }
+        { candidateId: 'NP-CAN-000001', assignedHR: 'Anshu', clientName: 'Ramfirncop', joiningStatus: 'Joined', connectStatus: 'Connect' },
+        { candidateId: 'NP-CAN-000002', assignedHR: 'Anshu', clientName: 'Ramfirncop', connectStatus: 'Connect' },
+        { candidateId: 'NP-CAN-000003', assignedHR: 'Jigyasha', clientName: 'Basecop', recordStatus: 'Deleted' }
       ] as Candidate[];
 
       const analytics = computeDashboardAnalytics({
@@ -374,8 +373,8 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
 
     it('computes Lineups / Scheduled and Interview Attendance from one selector where Attended checks Interview Status only', () => {
       const candidates = [
-        { 'Candidate ID': 'NP-CAN-000101', 'Interview Date': '01-Dec-2026', 'Pipeline Stage': 'Interview Attended', 'Interview Status': 'Pending' },
-        { 'Candidate ID': 'NP-CAN-000102', 'Interview Date': '01-Dec-2026', 'Interview Status': 'Attended' }
+        { candidateId: 'NP-CAN-000101', interviewDate: '01-Dec-2026', pipelineStage: 'Interview Attended', interviewStatus: 'Pending' },
+        { candidateId: 'NP-CAN-000102', interviewDate: '01-Dec-2026', interviewStatus: 'Attended' }
       ] as Candidate[];
       const interviews = [
         { candidateId: 'NP-CAN-000101', interviewDate: '01-Dec-2026', interviewStatus: 'Pending' },
@@ -401,7 +400,7 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       const report = detectDataIntegrityIssues({
         currentCandidateCount: 100,
         lastKnownCandidateCount: 1057,
-        candidates: [{ 'Candidate ID': 'NP-CAN-000043' } as Candidate],
+        candidates: [{ candidateId: 'NP-CAN-000043' } as Candidate],
         interviews: [
           { candidateId: 'NP-CAN-000043' } as InterviewItem,
           { candidateId: 'NP-CAN-000999' } as InterviewItem
@@ -443,9 +442,9 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
 
     it('creates accounts only for missing HRs like Ayushi and never modifies existing accounts', () => {
       const hrs = [
-        { 'HR ID': 'NP-HR-001', 'HR Name': 'Anshu', 'HR Email': 'hr@novapulse.co.in', 'Active Status': 'Active' },
-        { 'HR ID': 'NP-HR-002', 'HR Name': 'Jigyasha', 'HR Email': 'gjigyasa11@gmail.com', 'Active Status': 'Active' },
-        { 'HR ID': 'NP-HR-003', 'HR Name': 'Ayushi Thapa', 'HR Email': 'ayushithapa58@gmail.com', 'Active Status': 'Active' }
+        { hrId: 'NP-HR-001', hrName: 'Anshu', hrEmail: 'hr@novapulse.co.in', activeStatus: 'Active' },
+        { hrId: 'NP-HR-002', hrName: 'Jigyasha', hrEmail: 'gjigyasa11@gmail.com', activeStatus: 'Active' },
+        { hrId: 'NP-HR-003', hrName: 'Ayushi Thapa', hrEmail: 'ayushithapa58@gmail.com', activeStatus: 'Active' }
       ] as HRRecord[];
 
       const existingUsers = [
@@ -466,9 +465,9 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
 
   describe('HR Reassignment Resolution & Leaderboard Scoping', () => {
     const hrs = [
-      { 'HR ID': 'NP-HR-001', 'HR Name': 'Anshu', 'HR Email': 'hr@novapulse.co.in', 'Active Status': 'Active' },
-      { 'HR ID': 'NP-HR-002', 'HR Name': 'Jigyasha', 'HR Email': 'gjigyasa11@gmail.com', 'Active Status': 'Active' },
-      { 'HR ID': 'NP-HR-003', 'HR Name': 'Ayushi Thapa', 'HR Email': 'ayushithapa58@gmail.com', 'Active Status': 'Active' }
+      { hrId: 'NP-HR-001', hrName: 'Anshu', hrEmail: 'hr@novapulse.co.in', activeStatus: 'Active' },
+      { hrId: 'NP-HR-002', hrName: 'Jigyasha', hrEmail: 'gjigyasa11@gmail.com', activeStatus: 'Active' },
+      { hrId: 'NP-HR-003', hrName: 'Ayushi Thapa', hrEmail: 'ayushithapa58@gmail.com', activeStatus: 'Active' }
     ] as HRRecord[];
 
     const rbacUsers = [
@@ -504,10 +503,10 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       const candidates = ['NP-CAN-001163', 'NP-CAN-001164', 'NP-CAN-001165', 'NP-CAN-001166', 'NP-CAN-001167'].map(
         (id) =>
           ({
-            'Candidate ID': id,
-            'Assigned HR': 'Ayushi Thapa',
-            'HR Email': 'ayushithapa58@gmail.com',
-            'Record Status': 'Active'
+            candidateId: id,
+            assignedHR: 'Ayushi Thapa',
+            hrEmail: 'ayushithapa58@gmail.com',
+            recordStatus: 'Active'
           }) as Candidate
       );
 
@@ -523,70 +522,39 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
   });
 
   describe('Pipeline Logic, Validation, Test Flagging & Filter Consistency', () => {
-    it('auto-sets Connect Status = Connect for progressed dispositions and stages', () => {
-      assert.strictEqual(
-        shouldAutoConnectCandidate({
-          'Connect Status': 'Pending',
-          'Calling Disposition': 'Interested'
-        }),
-        true
-      );
-      assert.strictEqual(
-        shouldAutoConnectCandidate({
-          'Connect Status': 'Pending',
-          'Calling Disposition': 'Call Back'
-        }),
-        true
-      );
-      assert.strictEqual(
-        shouldAutoConnectCandidate({
-          'Connect Status': 'Pending',
-          'Calling Disposition': 'Not Interested'
-        }),
-        true
-      );
-      assert.strictEqual(
-        shouldAutoConnectCandidate({
-          'Connect Status': 'Pending',
-          'Pipeline Stage': 'Interview Scheduled'
-        }),
-        true
-      );
-      assert.strictEqual(
-        shouldAutoConnectCandidate({
-          'Connect Status': 'Pending',
-          'Calling Disposition': 'Ringing No Response',
-          'Pipeline Stage': 'Assigned – Not Called'
-        }),
-        false
-      );
-    });
+    it('derives Connect Status and Pipeline Stage explicitly on save via dispositionRules and records derived changes', () => {
+      const r1 = applyCandidateSaveRules({
+        existing: { connectStatus: 'Pending', callingDisposition: 'Not Called', pipelineStage: 'Assigned – Not Called' },
+        incomingPatch: { callingDisposition: 'Interested' }
+      });
+      assert.strictEqual(r1.resolvedPatch.connectStatus, 'Connect');
+      assert.strictEqual(r1.resolvedPatch.pipelineStage, 'Interested');
+      assert.ok(r1.derivedChanges.some((d) => d.field === 'connectStatus' && d.newValue === 'Connect'));
 
-    it('auto-transitions Unassigned <-> Assigned – Not Called on HR assignment/unassignment', () => {
-      assert.strictEqual(
-        resolveAutoPipelineStage({
-          assignedHR: 'Ayushi Thapa',
-          currentStage: 'Unassigned'
-        }),
-        'Assigned – Not Called'
-      );
-      assert.strictEqual(
-        resolveAutoPipelineStage({
-          assignedHR: '',
-          previousHR: 'Ayushi Thapa',
-          currentStage: 'Assigned – Not Called'
-        }),
-        'Unassigned'
-      );
-      // Preserves advanced stages when HR is reassigned
-      assert.strictEqual(
-        resolveAutoPipelineStage({
-          assignedHR: 'Jigyasha',
-          previousHR: 'Ayushi Thapa',
-          currentStage: 'Interview Scheduled'
-        }),
-        undefined
-      );
+      const r2 = applyCandidateSaveRules({
+        existing: { connectStatus: 'Pending', callingDisposition: 'Not Called', pipelineStage: 'Assigned – Not Called' },
+        incomingPatch: { callingDisposition: 'Not Connected', subDisposition: 'Ringing' }
+      });
+      assert.strictEqual(r2.resolvedPatch.connectStatus, 'Not Connect');
+      assert.strictEqual(r2.resolvedPatch.pipelineStage, 'Not Reachable');
+
+      const r3 = applyCandidateSaveRules({
+        existing: { assignedHR: '', pipelineStage: 'Unassigned' },
+        incomingPatch: { assignedHR: 'Ayushi Thapa' }
+      });
+      assert.strictEqual(r3.resolvedPatch.pipelineStage, 'Assigned – Not Called');
+
+      const r4 = applyCandidateSaveRules({
+        existing: { assignedHR: 'Ayushi Thapa', pipelineStage: 'Assigned – Not Called' },
+        incomingPatch: { assignedHR: '' }
+      });
+      assert.strictEqual(r4.resolvedPatch.pipelineStage, 'Unassigned');
+
+      const r5 = applyCandidateSaveRules({
+        existing: { assignedHR: 'Ayushi Thapa', pipelineStage: 'Interview Scheduled' },
+        incomingPatch: { assignedHR: 'Jigyasha' }
+      });
+      assert.strictEqual(r5.resolvedPatch.pipelineStage, undefined);
     });
 
     it('rejects scheduling interviews with missing Client Name, Assigned HR, or Role', () => {
@@ -635,22 +603,22 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
     it('treats initial booking as 0 reschedules and flags >= 2 reschedules cleanly', () => {
       const candidates: Candidate[] = [
         {
-          'Candidate ID': 'NP-CAN-001001',
-          'Candidate Name': 'Asha Devi',
-          'Assigned HR': 'Ayushi Thapa',
-          'Client Name': 'HDFC Bank',
-          'Interview Date': '2026-12-02',
-          'Interview Status': 'Scheduled',
-          'Record Status': 'Active'
+          candidateId: 'NP-CAN-001001',
+          candidateName: 'Asha Devi',
+          assignedHR: 'Ayushi Thapa',
+          clientName: 'HDFC Bank',
+          interviewDate: '2026-12-02',
+          interviewStatus: 'Scheduled',
+          recordStatus: 'Active'
         } as Candidate,
         {
-          'Candidate ID': 'NP-CAN-001002',
-          'Candidate Name': 'Rohan Verma',
-          'Assigned HR': 'Ayushi Thapa',
-          'Client Name': 'HDFC Bank',
-          'Interview Date': '2026-12-03',
-          'Interview Status': 'Rescheduled',
-          'Record Status': 'Active'
+          candidateId: 'NP-CAN-001002',
+          candidateName: 'Rohan Verma',
+          assignedHR: 'Ayushi Thapa',
+          clientName: 'HDFC Bank',
+          interviewDate: '2026-12-03',
+          interviewStatus: 'Rescheduled',
+          recordStatus: 'Active'
         } as Candidate
       ];
       const interviews: InterviewItem[] = [
@@ -698,40 +666,40 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
     it('excludes test candidates (NP-CAN-002516 / Anshu Test), enforces subset funnel invariant, and filters leaderboard', () => {
       const candidates: Candidate[] = [
         {
-          'Candidate ID': 'NP-CAN-002516',
-          'Candidate Name': 'Anshu Test',
-          'Connect Status': 'Connect',
-          'Calling Disposition': 'Interested',
-          'Pipeline Stage': 'Interview Scheduled',
-          'Assigned HR': 'Anshu',
-          'Client Name': 'HDFC Bank',
-          'Record Status': 'Active'
+          candidateId: 'NP-CAN-002516',
+          candidateName: 'Anshu Test',
+          connectStatus: 'Connect',
+          callingDisposition: 'Interested',
+          pipelineStage: 'Interview Scheduled',
+          assignedHR: 'Anshu',
+          clientName: 'HDFC Bank',
+          recordStatus: 'Active'
         } as Candidate,
         {
-          'Candidate ID': 'NP-CAN-001010',
-          'Candidate Name': 'Deepak Sharma',
-          'Connect Status': 'Pending', // Legacy bug: Interested without Connect Status = Connect
-          'Calling Disposition': 'Interested',
-          'Pipeline Stage': 'Interview Scheduled',
-          'Interview Date': '2026-12-02',
-          'Interview Status': 'Scheduled',
-          'Assigned HR': 'Ayushi Thapa',
-          'Client Name': 'HDFC Bank',
-          'Entry Date': '2026-12-01',
-          'Record Status': 'Active'
+          candidateId: 'NP-CAN-001010',
+          candidateName: 'Deepak Sharma',
+          connectStatus: 'Pending', // No read-time auto-connect or funnel min/max clamping
+          callingDisposition: 'Interested',
+          pipelineStage: 'Interview Scheduled',
+          interviewDate: '2026-12-02',
+          interviewStatus: 'Scheduled',
+          assignedHR: 'Ayushi Thapa',
+          clientName: 'HDFC Bank',
+          entryDate: '2026-12-01',
+          recordStatus: 'Active'
         } as Candidate,
         {
-          'Candidate ID': 'NP-CAN-001011',
-          'Candidate Name': 'Priya Singh',
-          'Connect Status': 'Connect',
-          'Calling Disposition': 'Interested',
-          'Pipeline Stage': 'Joined',
-          'Selection Status': 'Selected',
-          'Joining Status': 'Joined',
-          'Assigned HR': 'Jigyasha',
-          'Client Name': 'Axis Bank',
-          'Entry Date': '2026-12-01',
-          'Record Status': 'Active'
+          candidateId: 'NP-CAN-001011',
+          candidateName: 'Priya Singh',
+          connectStatus: 'Connect',
+          callingDisposition: 'Interested',
+          pipelineStage: 'Joined',
+          selectionStatus: 'Selected',
+          joiningStatus: 'Joined',
+          assignedHR: 'Jigyasha',
+          clientName: 'Axis Bank',
+          entryDate: '2026-12-01',
+          recordStatus: 'Active'
         } as Candidate
       ];
 
@@ -741,17 +709,19 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
         joinings: [],
         clients: [],
         hrs: [
-          { 'HR ID': 'HR-1', 'HR Name': 'Ayushi Thapa', 'HR Email': 'ayushithapa58@gmail.com', 'Active Status': 'Active' } as HRRecord,
-          { 'HR ID': 'HR-2', 'HR Name': 'Jigyasha', 'HR Email': 'gjigyasa11@gmail.com', 'Active Status': 'Active' } as HRRecord
+          { hrId: 'HR-1', hrName: 'Ayushi Thapa', hrEmail: 'ayushithapa58@gmail.com', activeStatus: 'Active' } as HRRecord,
+          { hrId: 'HR-2', hrName: 'Jigyasha', hrEmail: 'gjigyasa11@gmail.com', activeStatus: 'Active' } as HRRecord
         ],
         filters: { hr: 'Ayushi Thapa', client: '', month: '2026-12' },
         referenceNow: DEC_01_2026
       });
 
       // Only Deepak matches Ayushi Thapa (Anshu Test excluded; Priya is Jigyasha)
+      // Dashboard counts stored fields directly without min/max funnel clamping
       assert.strictEqual(metrics.funnel.sourced, 1);
-      assert.ok(metrics.funnel.connected >= metrics.funnel.interested);
-      assert.ok(metrics.funnel.interested >= metrics.funnel.interviewScheduled);
+      assert.strictEqual(metrics.funnel.connected, 0);
+      assert.strictEqual(metrics.funnel.interested, 1);
+      assert.strictEqual(metrics.funnel.interviewScheduled, 1);
       assert.strictEqual(metrics.leaderboard.length, 1);
       assert.strictEqual(metrics.leaderboard[0].hrName, 'Ayushi Thapa');
       assert.strictEqual(metrics.leaderboard[0].rank, 1);
@@ -770,25 +740,25 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
 
       const candidates: Candidate[] = [
         {
-          'Candidate ID': 'NP-CAN-002001',
-          'Candidate Name': 'Aarav',
-          'Opening ID': 'OP-001',
-          'Client Name': 'Basecop Luxgery',
+          candidateId: 'NP-CAN-002001',
+          candidateName: 'Aarav',
+          openingId: 'OP-001',
+          clientName: 'Basecop Luxgery',
           clientId: 'CL-008',
-          'Designation Applied': 'MIS Executive',
-          'Pipeline Stage': 'Lined up',
-          'Interview Date': '2026-12-05',
-          'Record Status': 'Active'
+          designation: 'MIS Executive',
+          pipelineStage: 'Lined up',
+          interviewDate: '2026-12-05',
+          recordStatus: 'Active'
         } as Candidate,
         {
-          'Candidate ID': 'NP-CAN-002002',
-          'Candidate Name': 'Neha',
-          'Client Name': 'Basecop Luxgery',
-          'Designation Applied': 'MIS Executive',
-          'Pipeline Stage': 'Joined',
-          'Selection Status': 'Selected',
-          'Joining Status': 'Joined',
-          'Record Status': 'Active'
+          candidateId: 'NP-CAN-002002',
+          candidateName: 'Neha',
+          clientName: 'Basecop Luxgery',
+          designation: 'MIS Executive',
+          pipelineStage: 'Joined',
+          selectionStatus: 'Selected',
+          joiningStatus: 'Joined',
+          recordStatus: 'Active'
         } as Candidate
       ];
 

@@ -1,13 +1,13 @@
 /**
  * NovaPulse CRM - Firebase Client Configuration
- * 
+ *
  * Initializes Firebase Authentication and Cloud Firestore using VITE_FIREBASE_* environment variables.
- * Disallows any local fallback mode if configuration is missing.
+ * Supports connecting to local Firebase Emulator Suite when VITE_USE_EMULATOR=true.
  */
 
 import { initializeApp, getApps, getApp, type FirebaseApp } from 'firebase/app';
-import { getAuth, type Auth } from 'firebase/auth';
-import { getFirestore, type Firestore } from 'firebase/firestore';
+import { getAuth, connectAuthEmulator, type Auth } from 'firebase/auth';
+import { getFirestore, connectFirestoreEmulator, type Firestore } from 'firebase/firestore';
 import { getStorage, type FirebaseStorage } from 'firebase/storage';
 
 export interface FirebaseConfig {
@@ -30,17 +30,19 @@ export const firebaseConfig: FirebaseConfig = {
   measurementId: (import.meta.env.VITE_FIREBASE_MEASUREMENT_ID || '').trim()
 };
 
-/**
- * Validates that all required Firebase configuration parameters are present and non-empty.
- */
+const useEmulator =
+  String(import.meta.env.VITE_USE_EMULATOR || '').toLowerCase() === 'true' ||
+  (typeof window !== 'undefined' && Boolean((window as any).__NOVAPULSE_USE_EMULATOR__));
+
 export function isFirebaseConfigured(): boolean {
+  if (useEmulator) return Boolean(firebaseConfig.projectId || 'novapulse-crm');
   return Boolean(
     firebaseConfig.apiKey &&
-    firebaseConfig.authDomain &&
-    firebaseConfig.projectId &&
-    firebaseConfig.appId &&
-    !firebaseConfig.apiKey.includes('YOUR_') &&
-    firebaseConfig.apiKey.length > 5
+      firebaseConfig.authDomain &&
+      firebaseConfig.projectId &&
+      firebaseConfig.appId &&
+      !firebaseConfig.apiKey.includes('YOUR_') &&
+      firebaseConfig.apiKey.length > 5
   );
 }
 
@@ -59,20 +61,37 @@ let app: FirebaseApp | null = null;
 let auth: Auth | null = null;
 let db: Firestore | null = null;
 let storage: FirebaseStorage | null = null;
+let emulatorsConnected = false;
+
+const effectiveConfig: FirebaseConfig = useEmulator
+  ? {
+      apiKey: firebaseConfig.apiKey || 'demo-novapulse-key',
+      authDomain: firebaseConfig.authDomain || '127.0.0.1',
+      projectId: firebaseConfig.projectId || 'novapulse-crm',
+      storageBucket: firebaseConfig.storageBucket || 'novapulse-crm.appspot.com',
+      messagingSenderId: firebaseConfig.messagingSenderId || '000000000000',
+      appId: firebaseConfig.appId || '1:000000000000:web:emulator'
+    }
+  : firebaseConfig;
 
 if (isFirebaseConfigured()) {
   try {
-    app = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+    app = getApps().length > 0 ? getApp() : initializeApp(effectiveConfig);
     auth = getAuth(app);
     db = getFirestore(app);
+    if (useEmulator && !emulatorsConnected) {
+      connectAuthEmulator(auth, 'http://127.0.0.1:9099', { disableWarnings: true });
+      connectFirestoreEmulator(db, '127.0.0.1', 8080);
+      emulatorsConnected = true;
+    }
     try {
       storage = getStorage(app);
     } catch {
       storage = null;
     }
-  } catch (error) {
-    console.error('Failed to initialize Firebase App:', error);
+  } catch (err) {
+    console.error('Firebase initialization failed:', err);
   }
 }
 
-export { app, auth, db, storage };
+export { app, auth, db, storage, useEmulator };

@@ -5,30 +5,49 @@ import {
   isValidIndianMobile,
   isValidEmail,
   isValidCandidateId,
+  isSoftDeletedRecord,
   parseCandidateIdNumber,
   normalizePersonName,
-  normalizeConnectStatus,
-  shouldAutoConnectCandidate,
-  resolveAutoPipelineStage
+  normalizeConnectStatus
 } from './formatters.ts';
+import { applyCandidateSaveRules } from './dispositionRules.ts';
+import {
+  formatCsvDuplicateReason,
+  normalizeEmailStrict,
+  type CandidateKeyField
+} from './candidateKeys.ts';
 import { normalizeRoleWithSynonyms, resolveRecruiterByNameOrEmail } from './crmMetrics.ts';
 
-export type DuplicateStrategy = 'skip' | 'update' | 'hold';
+export interface CsvRejectedRow {
+  rowIndex: number;
+  rowNumber: number;
+  candidateName: string;
+  matchedField: CandidateKeyField | 'Validation';
+  matchedValue: string;
+  reason: string;
+  existingCandidateId?: string;
+  existingCandidateName?: string;
+  existingOwnerHr?: string;
+  raw: Record<string, any>;
+}
 
 export interface CsvValidationRow {
   rowIndex: number;
   raw: Record<string, any>;
   extracted: Partial<Candidate>;
   normalizedPhone: string;
+  normalizedAltPhone: string;
+  normalizedEmail: string;
   candidateIdProvided: string;
   idExistsInDb: boolean;
-  /** 'New' = ready insert, 'UpsertUpdate' = matched by Candidate ID under upsert mode, 'Duplicate' = phone/email duplicate (or existing ID collision when upsert off), 'Error' = invalid */
+  /** 'Ready' = new insert, 'UpsertUpdate' = Super Admin ID upsert, 'Duplicate' = rejected duplicate, 'Error' = invalid */
   status: 'Ready' | 'UpsertUpdate' | 'Duplicate' | 'Error';
   errorMessages: string[];
   duplicateMatch?: Candidate;
   duplicateReason?: string;
-  duplicateMatchType?: 'Candidate ID' | 'Mobile Number' | 'Email ID';
+  duplicateMatchType?: CandidateKeyField;
   matchedValue?: string;
+  matchedOwnerHr?: string;
   unknownClient?: string;
   unknownHR?: string;
 }
@@ -37,15 +56,15 @@ export interface CsvImportPlan {
   toCreateWithPreservedId: Candidate[];
   toCreateNeedingNewId: Candidate[];
   toCreate: Candidate[];
-  toUpdate: { candidateId: string; patch: Partial<Candidate> }[];
+  toUpdate: { candidateId: string; patch: Partial<Candidate>; rowNumber?: number; raw?: Record<string, any> }[];
   duplicateLogs: Partial<DuplicateLogEntry>[];
+  rejectedRows: CsvRejectedRow[];
   newByPreservedIdCount: number;
   newGeneratedIdCount: number;
   updatedByIdCount: number;
-  updatedByDupCount: number;
   duplicateByPhoneOrEmailCount: number;
   invalidCount: number;
-  skippedCount: number;
+  rejectedCount: number;
   totalToProcess: number;
   highestImportedIdNum: number;
   missingFieldCounts: {
@@ -55,6 +74,32 @@ export interface CsvImportPlan {
     missingIndustry: number;
   };
 }
+
+const LEGACY_FIELD_TO_CAMEL: Record<string, keyof Candidate> = {
+  'Candidate ID': 'candidateId',
+  'Candidate Name': 'candidateName',
+  'Mobile Number': 'mobile',
+  'Alternate Mobile': 'alternateMobile',
+  'Email ID': 'email',
+  'Designation Applied': 'designation',
+  'Current Location': 'currentLocation',
+  'Experience': 'experience',
+  'Current Salary': 'currentSalary',
+  'Expected Salary': 'expectedSalary',
+  'Notice Period': 'noticePeriod',
+  'Source': 'source',
+  'Client Name': 'clientName',
+  'Assigned HR': 'assignedHR',
+  'HR Email': 'hrEmail',
+  'Calling Disposition': 'callingDisposition',
+  'Sub-Disposition': 'subDisposition',
+  'Pipeline Stage': 'pipelineStage',
+  'Connect Status': 'connectStatus',
+  'Interview Date': 'interviewDate',
+  'Joining Date': 'joiningDate',
+  'Remarks': 'remarks',
+  'Industry': 'industry'
+};
 
 export function chunkArray<T>(items: T[], chunkSize: number): T[][] {
   if (chunkSize <= 0) return [items];
@@ -96,31 +141,33 @@ export function validateAndNormalizeCsvRows(params: {
   const emailMap = new Map<string, Candidate>();
   const candidateIdMap = new Map<string, Candidate>();
 
-  existingCandidates.forEach((c) => {
-    const cid = String(c['Candidate ID'] || '').trim().toUpperCase();
+  (existingCandidates || []).forEach((c) => {
+    if (!c || isSoftDeletedRecord(c)) return;
+    const cid = String(c.candidateId || c['Candidate ID'] || '').trim().toUpperCase();
     if (cid) candidateIdMap.set(cid, c);
 
-    const p1 = normalizePhoneNumber(c['Mobile Number']);
-    if (p1 && p1.length === 10) phoneMap.set(p1, c);
+    const p1 = normalizePhoneNumber(c.mobile ?? c['Mobile Number']);
+    if (isValidIndianMobile(p1) && !phoneMap.has(p1)) phoneMap.set(p1, c);
 
-    const p2 = normalizePhoneNumber(c['Alternate Mobile']);
-    if (p2 && p2.length === 10) phoneMap.set(p2, c);
+    const p2 = normalizePhoneNumber(c.alternateMobile ?? c['Alternate Mobile']);
+    if (isValidIndianMobile(p2) && !phoneMap.has(p2)) phoneMap.set(p2, c);
 
-    const em = String(c['Email ID'] || '').toLowerCase().trim();
-    if (em) emailMap.set(em, c);
+    const em = normalizeEmailStrict(c.email ?? c['Email ID']);
+    if (em && !emailMap.has(em)) emailMap.set(em, c);
   });
 
-  const seenFilePhones = new Map<string, number>();
-  const seenFileEmails = new Map<string, number>();
-  const seenFileIds = new Map<string, number>();
+  const seenFilePhones = new Map<string, { rowIndex: number; name: string }>();
+  const seenFileEmails = new Map<string, { rowIndex: number; name: string }>();
+  const seenFileIds = new Map<string, { rowIndex: number; name: string }>();
 
   return rawRows.map((rawRow, idx) => {
     const extracted: Partial<Candidate> = {};
-    Object.entries(columnMapping).forEach(([csvCol, stdField]) => {
-      if (stdField && stdField !== '__SKIP__') {
+    Object.entries(columnMapping).forEach(([csvCol, rawStdField]) => {
+      if (rawStdField && rawStdField !== '__SKIP__') {
+        const stdField = LEGACY_FIELD_TO_CAMEL[rawStdField] || (rawStdField as keyof Candidate);
         const val = rawRow[csvCol];
         if (val !== undefined && val !== null) {
-          extracted[stdField as keyof Candidate] = String(val).trim();
+          (extracted as any)[stdField] = String(val).trim();
         }
       }
     });
@@ -128,137 +175,173 @@ export function validateAndNormalizeCsvRows(params: {
     const errors: string[] = [];
 
     // 0. Candidate ID normalization & format check
-    const rawCandidateId = String(extracted['Candidate ID'] || '').trim().toUpperCase();
+    const rawCandidateId = String(extracted.candidateId || '').trim().toUpperCase();
     if (rawCandidateId) {
       if (!isValidCandidateId(rawCandidateId)) {
         errors.push(`Invalid Candidate ID format "${rawCandidateId}" (expected NP-CAN-000123)`);
       } else {
-        extracted['Candidate ID'] = rawCandidateId;
+        extracted.candidateId = rawCandidateId;
       }
     } else {
-      delete extracted['Candidate ID'];
+      delete extracted.candidateId;
     }
 
-    // 1. Candidate Name normalization (trim + strip stray punctuation like "Kour.(")
-    const normalizedName = normalizePersonName(extracted['Candidate Name']);
-    extracted['Candidate Name'] = normalizedName;
+    // 1. Candidate Name normalization
+    const normalizedName = normalizePersonName(extracted.candidateName);
+    extracted.candidateName = normalizedName;
     if (!normalizedName) {
       errors.push('Missing Candidate Name');
     }
 
-    // 2. Primary Mobile validation (10-digit Indian mobile)
-    const rawMobile = String(extracted['Mobile Number'] || '');
+    // 2. Primary Mobile validation
+    const rawMobile = String(extracted.mobile || '');
     const normMobile = normalizePhoneNumber(rawMobile);
+    const validMobile = isValidIndianMobile(normMobile);
     if (!rawMobile.trim()) {
       errors.push('Missing Mobile Number');
-    } else if (!isValidIndianMobile(normMobile)) {
+    } else if (!validMobile) {
       errors.push(`Invalid 10-digit Indian mobile: "${rawMobile}"`);
     } else {
-      extracted['Mobile Number'] = normMobile;
+      extracted.mobile = normMobile;
     }
 
     // 3. Alternate Mobile validation
-    const rawAltMobile = String(extracted['Alternate Mobile'] || '');
+    const rawAltMobile = String(extracted.alternateMobile || '');
     const normAltMobile = normalizePhoneNumber(rawAltMobile);
+    const validAltMobile = Boolean(rawAltMobile.trim() && isValidIndianMobile(normAltMobile));
     if (rawAltMobile.trim()) {
-      if (!isValidIndianMobile(normAltMobile)) {
+      if (!validAltMobile) {
         errors.push(`Invalid 10-digit Alternate Mobile: "${rawAltMobile}"`);
       } else {
-        extracted['Alternate Mobile'] = normAltMobile;
+        extracted.alternateMobile = normAltMobile;
       }
     }
 
-    // 4. Email validation (when provided)
-    const rawEmail = String(extracted['Email ID'] || '').toLowerCase().trim();
-    if (rawEmail) {
-      if (!isValidEmail(rawEmail)) {
-        errors.push(`Invalid Email Address: "${extracted['Email ID']}"`);
+    // 4. Email validation
+    const rawEmailInput = String(extracted.email || '').trim();
+    const normEmail = rawEmailInput && rawEmailInput !== '-' ? rawEmailInput.toLowerCase() : '';
+    if (normEmail) {
+      if (!isValidEmail(normEmail)) {
+        errors.push(`Invalid Email Address: "${extracted.email}"`);
       } else {
-        extracted['Email ID'] = rawEmail;
+        extracted.email = normEmail;
       }
     }
 
     // 5. Role synonym normalization
-    if (extracted['Designation Applied']) {
-      extracted['Designation Applied'] = normalizeRoleWithSynonyms(
-        extracted['Designation Applied'],
-        allowedRoles
-      );
+    if (extracted.designation) {
+      extracted.designation = normalizeRoleWithSynonyms(extracted.designation, allowedRoles);
     }
 
-    // 6. Connect Status normalization
-    if (extracted['Connect Status']) {
-      extracted['Connect Status'] = normalizeConnectStatus(extracted['Connect Status']);
+    // 6. Connect Status normalization (respect explicit CSV value; default Pending)
+    if (extracted.connectStatus) {
+      extracted.connectStatus = normalizeConnectStatus(extracted.connectStatus);
     }
 
-    // 7. ID & Duplicate resolution
+    // 7. ID & strict cross-field duplicate detection
     const validProvidedId = rawCandidateId && isValidCandidateId(rawCandidateId) ? rawCandidateId : '';
     const existingById = validProvidedId ? candidateIdMap.get(validProvidedId) : undefined;
     const idExistsInDb = Boolean(existingById || (validProvidedId && remoteExistingIds.has(validProvidedId)));
 
     let duplicateMatch: Candidate | undefined = undefined;
     let duplicateReason: string | undefined = undefined;
-    let duplicateMatchType: 'Candidate ID' | 'Mobile Number' | 'Email ID' | undefined = undefined;
+    let duplicateMatchType: CandidateKeyField | undefined = undefined;
     let matchedValue: string | undefined = undefined;
+    let matchedOwnerHr: string | undefined = undefined;
 
     if (validProvidedId && seenFileIds.has(validProvidedId)) {
-      errors.push(`Duplicate Candidate ID inside CSV (same as row #${seenFileIds.get(validProvidedId)! + 1})`);
+      const first = seenFileIds.get(validProvidedId)!;
+      duplicateReason = `Duplicate Candidate ID inside CSV (same as row #${first.rowIndex + 1}${first.name ? ` – ${first.name}` : ''})`;
+      duplicateMatchType = 'Candidate ID';
+      matchedValue = validProvidedId;
     }
     if (validProvidedId && !seenFileIds.has(validProvidedId)) {
-      seenFileIds.set(validProvidedId, idx);
+      seenFileIds.set(validProvidedId, { rowIndex: idx, name: normalizedName });
     }
 
-    const isUpsertMatch = Boolean(validProvidedId && idExistsInDb && upsertById);
+    const isUpsertMatch = Boolean(validProvidedId && idExistsInDb && upsertById && !duplicateReason);
 
-    // Check phone/email duplicates only when not explicitly matched for ID upsert
-    if (!isUpsertMatch) {
-      if (validProvidedId && idExistsInDb && !upsertById) {
-        duplicateMatch = existingById;
-        duplicateReason = `Candidate ID ${validProvidedId} already exists in Firestore (enable Upsert by ID to update)`;
+    const setExistingMatch = (match: Candidate, field: CandidateKeyField, value: string) => {
+      duplicateMatch = match;
+      duplicateMatchType = field;
+      matchedValue = value;
+      matchedOwnerHr = String(match.assignedHR || match['Assigned HR'] || 'Unassigned').trim() || 'Unassigned';
+      duplicateReason = formatCsvDuplicateReason({
+        candidateId: match.candidateId || match['Candidate ID'],
+        candidateName: match.candidateName || match['Candidate Name'],
+        ownerHr: matchedOwnerHr
+      });
+    };
+
+    const setInFileMatch = (first: { rowIndex: number; name: string }, field: CandidateKeyField, value: string) => {
+      duplicateMatchType = field;
+      matchedValue = value;
+      duplicateReason = `Duplicate ${field} inside CSV (already in row #${first.rowIndex + 1}${first.name ? ` – ${first.name}` : ''})`;
+    };
+
+    if (!duplicateReason && validProvidedId && idExistsInDb && !upsertById) {
+      if (existingById) {
+        setExistingMatch(existingById, 'Candidate ID', validProvidedId);
+      } else {
         duplicateMatchType = 'Candidate ID';
         matchedValue = validProvidedId;
-      } else if (normMobile.length === 10) {
-        if (phoneMap.has(normMobile)) {
-          duplicateMatch = phoneMap.get(normMobile);
-          duplicateReason = `Mobile matches existing candidate ${duplicateMatch?.['Candidate ID']} (${duplicateMatch?.['Candidate Name']})`;
-          duplicateMatchType = 'Mobile Number';
-          matchedValue = normMobile;
-        } else if (seenFilePhones.has(normMobile)) {
-          duplicateReason = `Duplicate mobile inside uploaded file (same as row #${seenFilePhones.get(normMobile)! + 1})`;
-          duplicateMatchType = 'Mobile Number';
-          matchedValue = normMobile;
-        }
-      }
-
-      if (!duplicateMatch && !duplicateReason && rawEmail) {
-        if (emailMap.has(rawEmail)) {
-          duplicateMatch = emailMap.get(rawEmail);
-          duplicateReason = `Email matches existing candidate ${duplicateMatch?.['Candidate ID']} (${duplicateMatch?.['Candidate Name']})`;
-          duplicateMatchType = 'Email ID';
-          matchedValue = rawEmail;
-        } else if (seenFileEmails.has(rawEmail)) {
-          duplicateReason = `Duplicate email inside uploaded file (same as row #${seenFileEmails.get(rawEmail)! + 1})`;
-          duplicateMatchType = 'Email ID';
-          matchedValue = rawEmail;
-        }
+        duplicateReason = `Already exists as ${validProvidedId} in Firestore`;
       }
     }
 
-    if (normMobile.length === 10 && !seenFilePhones.has(normMobile)) {
-      seenFilePhones.set(normMobile, idx);
+    if (!duplicateReason && validMobile) {
+      const dbMatch = phoneMap.get(normMobile);
+      const dbMatchCid = String(dbMatch?.candidateId || dbMatch?.['Candidate ID'] || '').toUpperCase();
+      if (dbMatch && (!isUpsertMatch || dbMatchCid !== validProvidedId)) {
+        setExistingMatch(dbMatch, 'Mobile Number', normMobile);
+      } else if (seenFilePhones.has(normMobile)) {
+        const first = seenFilePhones.get(normMobile)!;
+        setInFileMatch(first, 'Mobile Number', normMobile);
+      }
     }
-    if (rawEmail && !seenFileEmails.has(rawEmail)) {
-      seenFileEmails.set(rawEmail, idx);
+
+    if (!duplicateReason && validAltMobile) {
+      const dbMatch = phoneMap.get(normAltMobile);
+      const dbMatchCid = String(dbMatch?.candidateId || dbMatch?.['Candidate ID'] || '').toUpperCase();
+      if (dbMatch && (!isUpsertMatch || dbMatchCid !== validProvidedId)) {
+        setExistingMatch(dbMatch, 'Alternate Mobile', normAltMobile);
+      } else if (seenFilePhones.has(normAltMobile)) {
+        const first = seenFilePhones.get(normAltMobile)!;
+        setInFileMatch(first, 'Alternate Mobile', normAltMobile);
+      }
+    }
+
+    if (!duplicateReason && normEmail && isValidEmail(normEmail)) {
+      const dbMatch = emailMap.get(normEmail);
+      const dbMatchCid = String(dbMatch?.candidateId || dbMatch?.['Candidate ID'] || '').toUpperCase();
+      if (dbMatch && (!isUpsertMatch || dbMatchCid !== validProvidedId)) {
+        setExistingMatch(dbMatch, 'Email ID', normEmail);
+      } else if (seenFileEmails.has(normEmail)) {
+        const first = seenFileEmails.get(normEmail)!;
+        setInFileMatch(first, 'Email ID', normEmail);
+      }
+    }
+
+    if (errors.length === 0 && !duplicateReason) {
+      if (validMobile && !seenFilePhones.has(normMobile)) {
+        seenFilePhones.set(normMobile, { rowIndex: idx, name: normalizedName });
+      }
+      if (validAltMobile && !seenFilePhones.has(normAltMobile)) {
+        seenFilePhones.set(normAltMobile, { rowIndex: idx, name: normalizedName });
+      }
+      if (normEmail && isValidEmail(normEmail) && !seenFileEmails.has(normEmail)) {
+        seenFileEmails.set(normEmail, { rowIndex: idx, name: normalizedName });
+      }
     }
 
     // 8. Client validation & remap
-    let rawClient = String(extracted['Client Name'] || '').trim();
+    let rawClient = String(extracted.clientName || '').trim();
     let unknownClient: string | undefined = undefined;
     if (rawClient) {
       const remapped = clientRemaps[rawClient];
       if (remapped !== undefined) {
         rawClient = remapped;
-        extracted['Client Name'] = remapped;
+        extracted.clientName = remapped;
       }
       if (rawClient && availableClientNames.length > 0 && !availableClientNames.includes(rawClient)) {
         unknownClient = rawClient;
@@ -266,57 +349,62 @@ export function validateAndNormalizeCsvRows(params: {
     }
 
     // 9. HR validation & automatic HR Email lookup
-    const rawHR = String(extracted['Assigned HR'] || '').trim();
+    const rawHR = String(extracted.assignedHR || '').trim();
     let unknownHR: string | undefined = undefined;
     if (rawHR) {
       const resolvedHR = resolveRecruiterByNameOrEmail(rawHR, hrs, users);
       if (resolvedHR) {
-        extracted['Assigned HR'] = resolvedHR.hrName;
-        if (!extracted['HR Email']) {
-          extracted['HR Email'] = resolvedHR.hrEmail;
+        extracted.assignedHR = resolvedHR.hrName;
+        if (!extracted.hrEmail) {
+          extracted.hrEmail = resolvedHR.hrEmail;
         }
       } else if (uniqueHRs.length > 0 && !uniqueHRs.includes(rawHR)) {
         unknownHR = rawHR;
       }
     }
 
-    // 10. Pipeline Stage resolution (sensible default when stage missing/invalid)
-    let stage = String(extracted['Pipeline Stage'] || '').trim();
-    if (!stage || !PIPELINE_STAGES.includes(stage as PipelineStage)) {
-      if (extracted['Joining Date']) {
-        stage = 'Joined';
-      } else if (extracted['Interview Date']) {
-        stage = 'Interview Scheduled';
-      } else {
-        stage = resolveAutoPipelineStage({ assignedHR: extracted['Assigned HR'], currentStage: '' }) || 'Unassigned';
-      }
-    } else if (extracted['Assigned HR'] && stage === 'Unassigned') {
-      stage = 'Assigned – Not Called';
+    // 10. Explicit disposition + stage save rules
+    if (!extracted.callingDisposition) {
+      extracted.callingDisposition = 'Not Called';
     }
-    extracted['Pipeline Stage'] = stage;
+    if (extracted.connectStatus === 'Pending' && extracted.callingDisposition !== 'Not Called') {
+      delete extracted.connectStatus;
+    }
+    const providedStage = String(extracted.pipelineStage || '').trim();
+    const validStage = providedStage && PIPELINE_STAGES.includes(providedStage as PipelineStage) ? providedStage : '';
+    if (validStage) {
+      extracted.pipelineStage = validStage;
+    } else {
+      delete extracted.pipelineStage;
+    }
 
-    // 11. Auto Connect Status when disposition/stage already progressed
-    if (shouldAutoConnectCandidate(extracted)) {
-      extracted['Connect Status'] = 'Connect';
-    } else if (!extracted['Connect Status']) {
-      extracted['Connect Status'] = 'Pending';
+    const { resolvedPatch } = applyCandidateSaveRules({
+      existing: null,
+      incomingPatch: extracted
+    });
+    Object.assign(extracted, resolvedPatch);
+
+    if (!extracted.connectStatus) {
+      extracted.connectStatus = 'Pending';
     }
 
     let status: CsvValidationRow['status'] = 'Ready';
     if (errors.length > 0) {
       status = 'Error';
+    } else if (duplicateMatch || duplicateReason) {
+      status = 'Duplicate';
     } else if (isUpsertMatch) {
       status = 'UpsertUpdate';
       duplicateMatch = existingById;
-    } else if (duplicateMatch || duplicateReason) {
-      status = 'Duplicate';
     }
 
     return {
       rowIndex: idx,
       raw: rawRow,
       extracted,
-      normalizedPhone: normMobile,
+      normalizedPhone: validMobile ? normMobile : '',
+      normalizedAltPhone: validAltMobile ? normAltMobile : '',
+      normalizedEmail: isValidEmail(normEmail) ? normEmail : '',
       candidateIdProvided: validProvidedId,
       idExistsInDb,
       status,
@@ -325,6 +413,7 @@ export function validateAndNormalizeCsvRows(params: {
       duplicateReason,
       duplicateMatchType,
       matchedValue,
+      matchedOwnerHr,
       unknownClient,
       unknownHR
     };
@@ -333,36 +422,34 @@ export function validateAndNormalizeCsvRows(params: {
 
 export function buildCsvImportPlan(params: {
   validatedRows: CsvValidationRow[];
-  duplicateStrategy: DuplicateStrategy;
   clients: Client[];
   detectedByEmail: string;
 }): CsvImportPlan {
-  const { validatedRows, duplicateStrategy, clients, detectedByEmail } = params;
+  const { validatedRows, clients, detectedByEmail } = params;
 
   const clientNameToIdMap = new Map<string, string>();
   clients.forEach((c) => {
-    const name = String(c.clientName || c['Client Name'] || '').trim().toLowerCase();
-    const cid = String(c.clientId || c['Client ID'] || '').trim();
+    const name = String(c.clientName || '').trim().toLowerCase();
+    const cid = String(c.clientId || '').trim();
     if (name && cid) clientNameToIdMap.set(name, cid);
   });
 
   const attachClientId = (obj: Partial<Candidate>) => {
-    if (obj['Client Name']) {
-      const cId = clientNameToIdMap.get(String(obj['Client Name']).toLowerCase().trim());
+    if (obj.clientName) {
+      const cId = clientNameToIdMap.get(String(obj.clientName).toLowerCase().trim());
       if (cId) obj.clientId = cId;
     }
   };
 
   const toCreateWithPreservedId: Candidate[] = [];
   const toCreateNeedingNewId: Candidate[] = [];
-  const toUpdate: { candidateId: string; patch: Partial<Candidate> }[] = [];
+  const toUpdate: { candidateId: string; patch: Partial<Candidate>; rowNumber?: number; raw?: Record<string, any> }[] = [];
   const duplicateLogs: Partial<DuplicateLogEntry>[] = [];
+  const rejectedRows: CsvRejectedRow[] = [];
 
   let updatedByIdCount = 0;
-  let updatedByDupCount = 0;
   let duplicateByPhoneOrEmailCount = 0;
   let invalidCount = 0;
-  let skippedCount = 0;
   let highestImportedIdNum = 0;
 
   const trackImportedId = (id: string | undefined) => {
@@ -372,113 +459,105 @@ export function buildCsvImportPlan(params: {
     }
   };
 
-  const buildUpdatePatch = (extracted: Partial<Candidate>, existing?: Candidate): Partial<Candidate> => {
+  const buildUpdatePatch = (extracted: Partial<Candidate>): Partial<Candidate> => {
     const patch: Partial<Candidate> = {};
     Object.entries(extracted).forEach(([k, v]) => {
-      if (v !== undefined && v !== '' && k !== 'Candidate ID') {
+      if (v !== undefined && v !== '' && k !== 'candidateId') {
         (patch as any)[k] = v;
       }
     });
     attachClientId(patch);
-    patch['Record Version'] = Number(existing?.['Record Version'] || 1) + 1;
     return patch;
   };
 
   validatedRows.forEach((row) => {
+    const rowNumber = row.rowIndex + 1;
+    const candName = String(row.extracted.candidateName || row.raw['Candidate Name'] || row.raw['Name'] || '').trim();
+
     if (row.status === 'Error') {
       invalidCount++;
-      skippedCount++;
-      return;
-    }
-
-    if (row.status === 'UpsertUpdate' && row.candidateIdProvided) {
-      const patch = buildUpdatePatch(row.extracted, row.duplicateMatch);
-      toUpdate.push({ candidateId: row.candidateIdProvided, patch });
-      trackImportedId(row.candidateIdProvided);
-      updatedByIdCount++;
+      rejectedRows.push({
+        rowIndex: row.rowIndex,
+        rowNumber,
+        candidateName: candName || '(Missing Name)',
+        matchedField: 'Validation',
+        matchedValue: row.normalizedPhone || row.normalizedEmail || '',
+        reason: row.errorMessages.join('; '),
+        raw: row.raw
+      });
       return;
     }
 
     if (row.status === 'Duplicate') {
       duplicateByPhoneOrEmailCount++;
-
-      // Log phone/email duplicate detection into `duplicates` collection
-      if (row.duplicateMatchType === 'Mobile Number' || row.duplicateMatchType === 'Email ID') {
-        duplicateLogs.push({
-          'Candidate ID (new/incoming)': row.candidateIdProvided || 'CSV_ROW_' + (row.rowIndex + 1),
-          'Candidate Name': String(row.extracted['Candidate Name'] || ''),
-          'Matched Candidate ID': row.duplicateMatch?.['Candidate ID'] || 'IN_FILE_DUPLICATE',
-          'Matched Candidate Name': row.duplicateMatch?.['Candidate Name'] || '',
-          'Match Type': row.duplicateMatchType,
-          'Matched Value': row.matchedValue || row.normalizedPhone || '',
-          'Detected By': detectedByEmail,
-          'Decision': duplicateStrategy.toUpperCase(),
-          'Reviewed By': detectedByEmail,
-          'Review Date': new Date().toLocaleDateString('en-GB'),
-          Notes: row.duplicateReason || 'Detected during CSV import'
+      const matchedId = row.duplicateMatch?.candidateId || row.duplicateMatch?.['Candidate ID'];
+      const matchedName = row.duplicateMatch?.candidateName || row.duplicateMatch?.['Candidate Name'] || '';
+      const ownerHr = row.matchedOwnerHr || row.duplicateMatch?.assignedHR || row.duplicateMatch?.['Assigned HR'] || 'Unassigned';
+      const reason =
+        row.duplicateReason ||
+        formatCsvDuplicateReason({
+          candidateId: matchedId,
+          candidateName: matchedName,
+          ownerHr
         });
-      }
 
-      if (duplicateStrategy === 'skip') {
-        skippedCount++;
-        return;
-      }
+      duplicateLogs.push({
+        incomingCandidateId: row.candidateIdProvided || `CSV_ROW_${rowNumber}`,
+        candidateName: candName,
+        matchedCandidateId: matchedId || 'IN_FILE_DUPLICATE',
+        matchedCandidateName: matchedName,
+        matchType: row.duplicateMatchType || 'Mobile Number',
+        matchedValue: row.matchedValue || row.normalizedPhone || row.normalizedEmail || '',
+        detectedBy: detectedByEmail,
+        decision: 'REJECTED',
+        actionSource: 'CSV_IMPORT',
+        reviewedBy: detectedByEmail,
+        reviewDate: new Date().toLocaleDateString('en-GB'),
+        notes: reason
+      });
 
-      if (duplicateStrategy === 'update') {
-        if (row.duplicateMatch?.['Candidate ID']) {
-          const patch = buildUpdatePatch(row.extracted, row.duplicateMatch);
-          toUpdate.push({
-            candidateId: row.duplicateMatch['Candidate ID'],
-            patch
-          });
-          trackImportedId(row.duplicateMatch['Candidate ID']);
-          updatedByDupCount++;
-        } else {
-          skippedCount++;
-        }
-        return;
-      }
-
-      if (duplicateStrategy === 'hold') {
-        const candidateData: Partial<Candidate> = {
-          ...row.extracted,
-          'Pipeline Stage': 'DUPLICATE HOLD',
-          'Duplicate Of': row.duplicateMatch?.['Candidate ID'] || 'Existing Match',
-          Remarks: [
-            row.extracted.Remarks,
-            `[Imported as Duplicate of ${row.duplicateMatch?.['Candidate ID'] || 'record'}]`
-          ]
-            .filter(Boolean)
-            .join(' | ')
-        };
-        attachClientId(candidateData);
-
-        if (row.candidateIdProvided && !row.idExistsInDb) {
-          candidateData['Candidate ID'] = row.candidateIdProvided;
-          trackImportedId(row.candidateIdProvided);
-          toCreateWithPreservedId.push(candidateData as Candidate);
-        } else {
-          delete candidateData['Candidate ID'];
-          toCreateNeedingNewId.push(candidateData as Candidate);
-        }
-        return;
-      }
+      rejectedRows.push({
+        rowIndex: row.rowIndex,
+        rowNumber,
+        candidateName: candName,
+        matchedField: row.duplicateMatchType || 'Mobile Number',
+        matchedValue: row.matchedValue || row.normalizedPhone || row.normalizedEmail || '',
+        reason,
+        existingCandidateId: matchedId,
+        existingCandidateName: matchedName,
+        existingOwnerHr: matchedId ? ownerHr : undefined,
+        raw: row.raw
+      });
+      return;
     }
 
-    // Ready status (brand new record)
+    if (row.status === 'UpsertUpdate' && row.candidateIdProvided) {
+      const patch = buildUpdatePatch(row.extracted);
+      toUpdate.push({
+        candidateId: row.candidateIdProvided,
+        patch,
+        rowNumber,
+        raw: row.raw
+      });
+      trackImportedId(row.candidateIdProvided);
+      updatedByIdCount++;
+      return;
+    }
+
     if (row.status === 'Ready') {
-      const candidateData: Partial<Candidate> = {
+      const candidateData: Partial<Candidate> & { _sourceRowNumber?: number } = {
         ...row.extracted,
-        'Mobile Number': row.normalizedPhone || String(row.extracted['Mobile Number'] || '')
+        mobile: row.normalizedPhone || String(row.extracted.mobile || ''),
+        _sourceRowNumber: rowNumber
       };
       attachClientId(candidateData);
 
       if (row.candidateIdProvided && !row.idExistsInDb) {
-        candidateData['Candidate ID'] = row.candidateIdProvided;
+        candidateData.candidateId = row.candidateIdProvided;
         trackImportedId(row.candidateIdProvided);
         toCreateWithPreservedId.push(candidateData as Candidate);
       } else {
-        delete candidateData['Candidate ID'];
+        delete candidateData.candidateId;
         toCreateNeedingNewId.push(candidateData as Candidate);
       }
     }
@@ -487,10 +566,10 @@ export function buildCsvImportPlan(params: {
   const toCreate = [...toCreateWithPreservedId, ...toCreateNeedingNewId];
   const allPlanned = [...toCreate, ...toUpdate.map((u) => u.patch)];
   const missingFieldCounts = {
-    missingClient: allPlanned.filter((r) => !String(r['Client Name'] || '').trim()).length,
-    missingHR: allPlanned.filter((r) => !String(r['Assigned HR'] || '').trim()).length,
-    missingRole: allPlanned.filter((r) => !String(r['Designation Applied'] || '').trim()).length,
-    missingIndustry: allPlanned.filter((r) => !String(r['Industry'] || '').trim()).length
+    missingClient: allPlanned.filter((r) => !String(r.clientName || '').trim()).length,
+    missingHR: allPlanned.filter((r) => !String(r.assignedHR || '').trim()).length,
+    missingRole: allPlanned.filter((r) => !String(r.designation || '').trim()).length,
+    missingIndustry: allPlanned.filter((r) => !String(r.industry || '').trim()).length
   };
 
   return {
@@ -499,13 +578,13 @@ export function buildCsvImportPlan(params: {
     toCreate,
     toUpdate,
     duplicateLogs,
+    rejectedRows,
     newByPreservedIdCount: toCreateWithPreservedId.length,
     newGeneratedIdCount: toCreateNeedingNewId.length,
     updatedByIdCount,
-    updatedByDupCount,
     duplicateByPhoneOrEmailCount,
     invalidCount,
-    skippedCount,
+    rejectedCount: rejectedRows.length,
     totalToProcess: toCreate.length + toUpdate.length,
     highestImportedIdNum,
     missingFieldCounts
