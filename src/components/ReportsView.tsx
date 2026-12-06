@@ -253,7 +253,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
 
   // 2. JOININGS DATA (shared enrichment + GST + replacement metrics)
   const joiningData = useMemo(() => {
-    let list = safeJoinings.map((j) => enrichJoiningRecord(j, safeClients));
+    let list = safeJoinings.map((j) => enrichJoiningRecord(j, safeClients, new Date(), safeOpenings));
     if (filterClient) list = list.filter((j) => j.clientName === filterClient);
     if (search.trim()) {
       const q = search.toLowerCase();
@@ -274,7 +274,7 @@ export const ReportsView: React.FC<ReportsViewProps> = ({
       overdueCount: summary.overdueCount,
       replacementOwedCount: summary.replacementOwedCount
     };
-  }, [safeJoinings, safeClients, filterClient, search]);
+  }, [safeJoinings, safeClients, safeOpenings, filterClient, search]);
 
   // 3. RECRUITER DATA (shared active recruiter + scorecard selector)
   const recruiterData = useMemo(() => {

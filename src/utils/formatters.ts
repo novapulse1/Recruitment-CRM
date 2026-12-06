@@ -961,3 +961,136 @@ export function toHtmlDateISO(val: any): string {
   if (!dd || !mm || !yyyy) return '';
   return `${yyyy}-${mm}-${dd}`;
 }
+
+/**
+ * Normalizes Opening Priority into 'Urgent' | 'High' | 'Normal' | 'Low' (defaults to 'Normal').
+ */
+export function normalizeOpeningPriority(val: string | null | undefined): 'Urgent' | 'High' | 'Normal' | 'Low' {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'urgent') return 'Urgent';
+  if (s === 'high') return 'High';
+  if (s === 'low') return 'Low';
+  return 'Normal';
+}
+
+/**
+ * Parses legacy free-text Experience string into numeric min/max years when possible.
+ * Returns `unparseableText` when text cannot be cleanly mapped so callers can preserve it in Notes.
+ */
+export function parseExperienceRangeFromText(raw: string | null | undefined): {
+  min: number | null;
+  max: number | null;
+  unparseableText: string;
+} {
+  const s = String(raw || '').trim();
+  if (!s || s === '-') return { min: null, max: null, unparseableText: '' };
+
+  if (/^fresher(?:\s*\/\s*0\s*(?:yrs?|years?)?)?$/i.test(s)) {
+    return { min: 0, max: 0, unparseableText: '' };
+  }
+
+  const rangeMatch = /^(\d+(?:\.\d+)?)\s*(?:-|–|to)\s*(\d+(?:\.\d+)?)\s*(?:yrs?|years?)?$/i.exec(s);
+  if (rangeMatch) {
+    const a = Number(rangeMatch[1]);
+    const b = Number(rangeMatch[2]);
+    if (Number.isFinite(a) && Number.isFinite(b)) {
+      return { min: Math.min(a, b), max: Math.max(a, b), unparseableText: '' };
+    }
+  }
+
+  const plusMatch = /^(\d+(?:\.\d+)?)\s*\+?\s*(?:yrs?|years?)?$/i.exec(s);
+  if (plusMatch) {
+    const a = Number(plusMatch[1]);
+    if (Number.isFinite(a)) {
+      return { min: a, max: a, unparseableText: '' };
+    }
+  }
+
+  return { min: null, max: null, unparseableText: s };
+}
+
+/**
+ * Formats numeric experience range cleanly ("Fresher", "1–3 yrs", "2+ yrs").
+ */
+export function formatExperienceDisplay(params: {
+  experienceMin?: number | null;
+  experienceMax?: number | null;
+  'Experience Required'?: string;
+}): string {
+  const hasMin = typeof params.experienceMin === 'number' && Number.isFinite(params.experienceMin) && params.experienceMin >= 0;
+  const hasMax = typeof params.experienceMax === 'number' && Number.isFinite(params.experienceMax) && params.experienceMax >= 0;
+
+  if (hasMin && hasMax) {
+    const lo = Math.min(params.experienceMin!, params.experienceMax!);
+    const hi = Math.max(params.experienceMin!, params.experienceMax!);
+    if (lo === 0 && hi === 0) return 'Fresher';
+    if (lo === hi) return `${lo} ${lo === 1 ? 'yr' : 'yrs'}`;
+    return `${lo}–${hi} yrs`;
+  }
+  if (hasMin) {
+    return params.experienceMin === 0 ? 'Fresher (0+ yrs)' : `${params.experienceMin}+ yrs`;
+  }
+  if (hasMax) {
+    return params.experienceMax === 0 ? 'Fresher' : `Up to ${params.experienceMax} yrs`;
+  }
+  return String(params['Experience Required'] || '').trim();
+}
+
+/**
+ * Maps Opening replacement guarantee label ("None", "30 days", "60 days", "90 days") to days.
+ */
+export function parseReplacementGuaranteeDays(val: string | number | null | undefined): number | null {
+  if (val === null || val === undefined || val === '') return null;
+  if (typeof val === 'number') return Number.isFinite(val) && val >= 0 ? val : null;
+  const s = String(val).trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'none' || s === '0') return 0;
+  const m = /(\d+)/.exec(s);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Maps Opening payment terms label ("On joining", "15 days after joining", "30 days after joining", "Custom") to invoiceAfterDays.
+ */
+export function parsePaymentTermsDays(
+  terms: string | null | undefined,
+  customDays?: number | string | null
+): number | null {
+  const s = String(terms || '').trim().toLowerCase();
+  if (!s) return null;
+  if (s === 'on joining' || s === '0') return 0;
+  if (s.includes('15')) return 15;
+  if (s.includes('30')) return 30;
+  if (s === 'custom') {
+    const n = Number(customDays);
+    return Number.isFinite(n) && n >= 0 ? n : null;
+  }
+  const m = /(\d+)/.exec(s);
+  return m ? Number(m[1]) : null;
+}
+
+/**
+ * Returns true if an Open opening has a Target Close Date strictly before Today IST.
+ */
+export function isOpeningOverdue(
+  targetCloseDate: string | null | undefined,
+  status: string | null | undefined,
+  referenceNow: Date = new Date()
+): boolean {
+  if (normalizeOpeningStatus(status) !== 'open') return false;
+  const target = parseDateIST(targetCloseDate);
+  if (!target) return false;
+  const today = getTodayIST(referenceNow);
+  return getDaysDifference(target, today) > 0;
+}
+
+/**
+ * Extracts 1-2 uppercase avatar initials from a person or company name.
+ */
+export function getInitials(name: string | null | undefined): string {
+  const clean = String(name || '').trim();
+  if (!clean) return '?';
+  const words = clean.split(/\s+/).filter(Boolean);
+  if (words.length === 1) return words[0].slice(0, 2).toUpperCase();
+  return `${words[0].charAt(0)}${words[words.length - 1].charAt(0)}`.toUpperCase();
+}

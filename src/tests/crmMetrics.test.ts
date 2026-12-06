@@ -808,5 +808,61 @@ describe('CRM Domain Logic & Metrics (crmMetrics.ts)', () => {
       assert.strictEqual(clientStats[0].selectedCount, 1);
       assert.strictEqual(clientStats[0].joinedCount, 1);
     });
+
+    it('applies Opening Commercials (One Month Salary / Fixed / % CTC, Guarantee, Payment Terms) to Billing & Joinings', () => {
+      const opWithCommercials = normalizeOpeningRecord({
+        'Opening ID': 'OP-099',
+        'Position / Role': 'Accountant',
+        'Client Name': 'Mediseller',
+        clientId: 'CL-018',
+        salaryMin: 28000,
+        salaryMax: 32000,
+        feeType: 'One Month Salary',
+        replacementGuarantee: '60 days',
+        paymentTerms: '15 days after joining',
+        'Experience Required': 'Fluent Excel + Tally preferred',
+        'Skills Required': 'Tally, GST, Excel',
+        assignMode: 'all_hr'
+      });
+
+      assert.strictEqual(opWithCommercials.assignMode, 'all_hr');
+      assert.deepStrictEqual(opWithCommercials.skills, ['Tally', 'GST', 'Excel']);
+      assert.ok(opWithCommercials.notes?.includes('Fluent Excel + Tally preferred'));
+
+      const joining: JoiningRecord = {
+        candidateId: 'NP-CAN-002900',
+        candidateName: 'Ramesh',
+        clientId: 'CL-018',
+        clientName: 'Mediseller',
+        openingId: 'OP-099',
+        designation: 'Accountant',
+        assignedHR: 'Ayushi Thapa',
+        joiningDate: '2026-12-01',
+        annualCtc: 360000,
+        feeType: '',
+        feeValue: '',
+        daysCompleted: 0,
+        invoiceDueDate: '',
+        replacementEnds: '',
+        invoiceAmount: '',
+        employmentStatus: 'Active',
+        exitDate: '',
+        earlyExitDecision: '',
+        invoiceStatus: 'Invoiced',
+        invoiceNo: 'INV-099',
+        invoiceDate: '2026-12-02',
+        paymentReceivedOn: '',
+        replacementCandidateId: '',
+        billingStatus: '',
+        replacementStatus: '',
+        remarks: ''
+      };
+
+      const enriched = enrichJoiningRecord(joining, [], new Date(Date.UTC(2026, 11, 5, 6, 30, 0)), [opWithCommercials]);
+      assert.strictEqual(enriched.invoice.baseAmount, 30000);
+      assert.strictEqual(enriched.invoice.totalAmount, 35400);
+      assert.strictEqual(enriched.replacementEndStr, '30-Jan-2027');
+      assert.strictEqual(enriched.computedInvoiceDueDate, '16-Dec-2026');
+    });
   });
 });

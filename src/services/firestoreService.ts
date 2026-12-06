@@ -29,7 +29,8 @@ import {
   type QueryDocumentSnapshot,
   type DocumentData
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { db, storage } from './firebase';
+import { ref as storageRef, uploadBytes, getDownloadURL } from 'firebase/storage';
 import { ROLE_PERMISSIONS, PERMISSIONS } from './permissions';
 import {
   parseAnyTimestamp,
@@ -728,6 +729,42 @@ export async function updateCandidateInFirestore(
     'Action Type': 'DATA'
   });
 
+  // Auto-sync Joinings & Billing record when candidate marks Joined (carrying linked Opening ID & Client)
+  const becameJoined =
+    merged['Joining Status'] === 'Joined' ||
+    String(merged['Pipeline Stage'] || '').trim().toLowerCase() === 'joined';
+  if (becameJoined) {
+    try {
+      const joiningRef = doc(firestore, 'joinings', candidateId);
+      const joinSnap = await getDoc(joiningRef);
+      const linkedOpeningId = merged['Opening ID'] || merged.openingId || '';
+      if (!joinSnap.exists()) {
+        await setDoc(
+          joiningRef,
+          {
+            candidateId,
+            candidateName: merged['Candidate Name'] || '',
+            clientName: merged['Client Name'] || '',
+            ...(merged.clientId ? { clientId: merged.clientId } : {}),
+            ...(linkedOpeningId ? { openingId: linkedOpeningId } : {}),
+            designation: merged['Designation Applied'] || '',
+            assignedHR: merged['Assigned HR'] || '',
+            joiningDate: merged['Joining Date'] || formatDateIST(new Date()),
+            invoiceStatus: 'Not Raised',
+            employmentStatus: 'Active',
+            updatedAt: serverTimestamp(),
+            updatedBy: user.email
+          },
+          { merge: true }
+        );
+      } else if (linkedOpeningId && !joinSnap.data()?.openingId) {
+        await setDoc(joiningRef, { openingId: linkedOpeningId }, { merge: true });
+      }
+    } catch (joinSyncErr) {
+      console.warn('[updateCandidateInFirestore] Joining sync skipped non-critically:', joinSyncErr);
+    }
+  }
+
   return normalizeCandidateRecord(merged);
 }
 
@@ -1157,6 +1194,55 @@ export async function updateOpeningInFirestore(
 
   await setDoc(docRef, merged, { merge: true });
   return merged;
+}
+
+export async function uploadOpeningJdFile(
+  openingId: string,
+  file: File
+): Promise<{ name: string; size: number; mimeType: string; url?: string; dataUrl?: string }> {
+  const MAX_BYTES = 5 * 1024 * 1024;
+  if (!file) throw new Error('No file provided.');
+  if (file.size > MAX_BYTES) {
+    throw new Error('JD file must be 5 MB or smaller.');
+  }
+  const lower = file.name.toLowerCase();
+  if (!lower.endsWith('.pdf') && !lower.endsWith('.doc') && !lower.endsWith('.docx')) {
+    throw new Error('Only PDF, DOC, or DOCX files are supported.');
+  }
+
+  const safeName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
+  if (storage) {
+    try {
+      const targetRef = storageRef(storage, `opening_jds/${openingId || 'draft'}/${Date.now()}_${safeName}`);
+      await uploadBytes(targetRef, file);
+      const url = await getDownloadURL(targetRef);
+      return {
+        name: file.name,
+        size: file.size,
+        mimeType: file.type || 'application/octet-stream',
+        url
+      };
+    } catch (storageErr) {
+      console.warn('[uploadOpeningJdFile] Firebase Storage upload failed, trying small inline fallback:', storageErr);
+    }
+  }
+
+  if (file.size <= 650 * 1024) {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to read JD file.'));
+      reader.readAsDataURL(file);
+    });
+    return {
+      name: file.name,
+      size: file.size,
+      mimeType: file.type || 'application/octet-stream',
+      dataUrl
+    };
+  }
+
+  throw new Error('Firebase Storage is unavailable for files larger than 650 KB. Configure Firebase Storage rules or upload a smaller PDF/DOC.');
 }
 
 // ==================== CLIENTS ====================

@@ -17,7 +17,13 @@ import {
   formatOpeningSalaryDisplay,
   toTitleCaseRole,
   matchesFuzzySearch,
-  formatDateDDMMYYYY
+  formatDateDDMMYYYY,
+  parseExperienceRangeFromText,
+  formatExperienceDisplay,
+  parseReplacementGuaranteeDays,
+  parsePaymentTermsDays,
+  isOpeningOverdue,
+  getInitials
 } from '../utils/formatters.ts';
 
 describe('Formatters & Normalizers', () => {
@@ -185,6 +191,31 @@ describe('Formatters & Normalizers', () => {
     it('formats dates as Indian dd/mm/yyyy in Asia/Kolkata', () => {
       assert.strictEqual(formatDateDDMMYYYY('2026-12-04'), '04/12/2026');
       assert.strictEqual(formatDateDDMMYYYY('05-Dec-2026'), '05/12/2026');
+    });
+
+    it('parses and formats numeric Experience min/max including Fresher and unparseable text migration', () => {
+      assert.strictEqual(formatExperienceDisplay({ experienceMin: 0, experienceMax: 0 }), 'Fresher');
+      assert.strictEqual(formatExperienceDisplay({ experienceMin: 1, experienceMax: 3 }), '1–3 yrs');
+      const parsed = parseExperienceRangeFromText('2-4 years');
+      assert.strictEqual(parsed.min, 2);
+      assert.strictEqual(parsed.max, 4);
+      const unparseable = parseExperienceRangeFromText('Prior retail counter exposure preferred');
+      assert.strictEqual(unparseable.min, null);
+      assert.strictEqual(unparseable.unparseableText, 'Prior retail counter exposure preferred');
+    });
+
+    it('parses replacement guarantee days, payment terms, initials, and overdue target dates', () => {
+      assert.strictEqual(parseReplacementGuaranteeDays('None'), 0);
+      assert.strictEqual(parseReplacementGuaranteeDays('60 days'), 60);
+      assert.strictEqual(parsePaymentTermsDays('On joining'), 0);
+      assert.strictEqual(parsePaymentTermsDays('15 days after joining'), 15);
+      assert.strictEqual(parsePaymentTermsDays('Custom', 45), 45);
+      assert.strictEqual(getInitials('Ayushi Thapa'), 'AT');
+      assert.strictEqual(getInitials('Hasthkala'), 'HA');
+      const dec5 = new Date(Date.UTC(2026, 11, 5, 6, 30, 0));
+      assert.strictEqual(isOpeningOverdue('2026-12-01', 'open', dec5), true);
+      assert.strictEqual(isOpeningOverdue('2026-12-01', 'closed', dec5), false);
+      assert.strictEqual(isOpeningOverdue('2026-12-10', 'open', dec5), false);
     });
   });
 });

@@ -23,6 +23,7 @@ import {
   calcRate,
   calculateInterviewTimeBucket,
   formatDateIST,
+  formatExperienceDisplay,
   formatOpeningSalaryDisplay,
   formatRoleDisplay,
   getDaysDifference,
@@ -33,10 +34,14 @@ import {
   isSoftDeletedRecord,
   matchesMonthFilter,
   normalizeConnectStatus,
+  normalizeOpeningPriority,
   normalizeOpeningStatus,
   normalizePersonName,
   parseCurrency,
   parseDateIST,
+  parseExperienceRangeFromText,
+  parsePaymentTermsDays,
+  parseReplacementGuaranteeDays,
   parseSalaryRangeFromText,
   shouldAutoConnectCandidate
 } from './formatters.ts';
@@ -163,6 +168,8 @@ export function normalizeClientRecord(raw: any): Client {
     contactPerson: raw.contactPerson || raw['Contact Person (Primary)'] || raw['Contact Person'] || '',
     contactEmail: raw.contactEmail || raw['Contact Email'] || '',
     contactPhone: raw.contactPhone || raw['Contact Phone'] || raw['Mobile Number'] || '',
+    city: raw.city || raw['City'] || raw['Job Location (City)'] || '',
+    area: raw.area || raw['Area'] || raw['Area / Locality'] || '',
     industry: raw.industry || raw['Industry'] || 'General',
     payrollType: raw.payrollType || raw['Payroll Type'] || 'Novapulse'
   };
@@ -187,40 +194,82 @@ export function findMatchingClient(
 }
 
 /**
+ * Finds matching Opening for a JoiningRecord by explicit openingId or normalized Client + Role.
+ */
+export function findMatchingOpening(openings: Opening[] = [], joining: Partial<JoiningRecord>): Opening | undefined {
+  const safeOpenings = (openings || []).map(normalizeOpeningRecord);
+  const targetOpeningId = String(joining.openingId || (joining as any)['Opening ID'] || '').trim().toUpperCase();
+  if (targetOpeningId) {
+    const byId = safeOpenings.find((o) => String(o['Opening ID'] || '').trim().toUpperCase() === targetOpeningId);
+    if (byId) return byId;
+  }
+
+  const targetClient = String(joining.clientName || '').trim().toLowerCase();
+  const targetRole = normalizeRoleWithSynonyms(joining.designation || '').toLowerCase();
+  if (!targetClient || !targetRole) return undefined;
+
+  return safeOpenings.find((o) => {
+    const cMatch =
+      (joining.clientId && o.clientId && joining.clientId === o.clientId) ||
+      String(o['Client Name'] || '').trim().toLowerCase() === targetClient;
+    if (!cMatch) return false;
+    return normalizeRoleWithSynonyms(o['Position / Role'] || '').toLowerCase() === targetRole;
+  });
+}
+
+/**
  * Shared Invoice & GST calculation used across Dashboard, Reports, and Joinings & Billing.
+ * Prefers Opening Commercials when linked, then Client Master terms, then Joining record terms.
  * Never returns NaN.
  */
 export function calculateInvoice(
   joining: Partial<JoiningRecord>,
-  client?: Partial<Client> | null
+  client?: Partial<Client> | null,
+  opening?: Partial<Opening> | null
 ): InvoiceBreakdown {
   const normalizedClient = client ? normalizeClientRecord(client) : null;
+  const normalizedOpening = opening ? normalizeOpeningRecord(opening) : null;
+
+  const openingFeeVal = parseCurrency(normalizedOpening?.feeValue);
+  const openingHasOneMonth =
+    String(normalizedOpening?.feeType || '').toLowerCase().includes('one month') ||
+    String(joining?.feeType || '').toLowerCase().includes('one month');
+
   const clientFeeVal = parseCurrency(normalizedClient?.feeValue);
   const joiningFeeVal = parseCurrency(joining?.feeValue);
   const fallbackInvoiceAmt = parseCurrency(joining?.invoiceAmount);
 
-  // Prefer Client Master commercial terms if configured; fallback to joining fee model
-  const useClientTerms = clientFeeVal !== null && clientFeeVal > 0;
-  const feeType = (useClientTerms ? normalizedClient?.feeType : joining?.feeType) || 'Fixed';
-  const feeValue = useClientTerms ? clientFeeVal : joiningFeeVal;
+  const useOpeningTerms =
+    normalizedOpening !== null &&
+    (openingHasOneMonth || (openingFeeVal !== null && openingFeeVal > 0));
+  const useClientTerms = !useOpeningTerms && clientFeeVal !== null && clientFeeVal > 0;
+
+  const feeType =
+    (useOpeningTerms ? normalizedOpening?.feeType : useClientTerms ? normalizedClient?.feeType : joining?.feeType) ||
+    'Fixed';
+  const feeValue = useOpeningTerms ? openingFeeVal : useClientTerms ? clientFeeVal : joiningFeeVal;
   const gstPercent =
     parseCurrency(normalizedClient?.gstPercent) ??
     parseCurrency((joining as any)?.gstPercent) ??
     18;
 
-  const isPercentage = String(feeType).toLowerCase().includes('percent') || String(feeType).includes('%');
-  const feeModelLabel =
-    feeValue !== null && feeValue > 0
-      ? isPercentage
-        ? `${feeValue}% of CTC`
-        : `Fixed ₹ ${Math.round(feeValue).toLocaleString('en-IN')}`
-      : fallbackInvoiceAmt !== null && fallbackInvoiceAmt > 0
-      ? `Fixed ₹ ${Math.round(fallbackInvoiceAmt).toLocaleString('en-IN')}`
-      : 'Fee not set';
+  const feeLower = String(feeType).toLowerCase();
+  const isOneMonth = feeLower.includes('one month');
+  const isPercentage = !isOneMonth && (feeLower.includes('percent') || feeLower.includes('%'));
 
   let baseAmount: number | null = null;
 
-  if (feeValue !== null && feeValue > 0) {
+  if (isOneMonth) {
+    const annualCtc = parseCurrency(joining?.annualCtc);
+    const monthlySal =
+      parseCurrency(joining?.monthlySalary) ??
+      (annualCtc !== null && annualCtc > 0 ? Math.round(annualCtc / 12) : null) ??
+      parseCurrency(normalizedOpening?.salaryMax ?? normalizedOpening?.salaryMin) ??
+      feeValue;
+    if (monthlySal !== null && monthlySal > 0) {
+      baseAmount = Math.round(monthlySal);
+    }
+  } else if (feeValue !== null && feeValue > 0) {
     if (isPercentage) {
       const annualCtc = parseCurrency(joining?.annualCtc);
       if (annualCtc !== null && annualCtc > 0) {
@@ -230,9 +279,20 @@ export function calculateInvoice(
       baseAmount = Math.round(feeValue);
     }
   } else if (fallbackInvoiceAmt !== null && fallbackInvoiceAmt > 0) {
-    // Legacy record with only invoiceAmount stored (treat as base if no GST breakdown)
     baseAmount = Math.round(fallbackInvoiceAmt);
   }
+
+  const feeModelLabel = isOneMonth
+    ? baseAmount !== null
+      ? `One Month Salary (₹ ${baseAmount.toLocaleString('en-IN')})`
+      : 'One Month Salary'
+    : feeValue !== null && feeValue > 0
+    ? isPercentage
+      ? `${feeValue}% of CTC`
+      : `Fixed ₹ ${Math.round(feeValue).toLocaleString('en-IN')}`
+    : fallbackInvoiceAmt !== null && fallbackInvoiceAmt > 0
+    ? `Fixed ₹ ${Math.round(fallbackInvoiceAmt).toLocaleString('en-IN')}`
+    : 'Fee not set';
 
   if (baseAmount === null || !Number.isFinite(baseAmount) || baseAmount <= 0) {
     return {
@@ -306,10 +366,12 @@ export function normalizeInvoiceStatus(
 export function enrichJoiningRecord(
   joining: JoiningRecord,
   clients: Client[],
-  referenceNow: Date = new Date()
+  referenceNow: Date = new Date(),
+  openings: Opening[] = []
 ): EnrichedJoining {
   const client = findMatchingClient(clients, (joining as any).clientId, joining.clientName);
-  const invoice = calculateInvoice(joining, client);
+  const opening = findMatchingOpening(openings, joining);
+  const invoice = calculateInvoice(joining, client, opening);
 
   const currentToday = getTodayIST(referenceNow);
   const joiningDate = parseDateIST(joining.joiningDate);
@@ -333,16 +395,19 @@ export function enrichJoiningRecord(
     daysCompleted = Math.round(storedDays);
   }
 
-  // Replacement period: use client.replacementPeriodDays if configured, else 90 (or joining stored span)
+  // Replacement period: Opening replacementGuarantee -> client.replacementPeriodDays -> joining.replacementPeriodDays -> 90
+  const openingRepDays = parseReplacementGuaranteeDays(opening?.replacementGuarantee);
   const clientRepDays = parseCurrency(client?.replacementPeriodDays);
   const effectiveRepDays =
-    clientRepDays !== null && clientRepDays > 0
+    openingRepDays !== null
+      ? openingRepDays
+      : clientRepDays !== null && clientRepDays > 0
       ? clientRepDays
-      : parseCurrency((joining as any).replacementPeriodDays) || 90;
+      : parseCurrency((joining as any).replacementPeriodDays) ?? 90;
 
-  // If client does not specify replacementPeriodDays but joining.replacementEnds is present, honor stored end date
+  // If neither opening nor client sets replacement period and joining.replacementEnds is present, honor stored end date
   let repDaysForCalc = effectiveRepDays;
-  if ((clientRepDays === null || clientRepDays <= 0) && joiningDate && joining.replacementEnds) {
+  if (openingRepDays === null && (clientRepDays === null || clientRepDays <= 0) && joiningDate && joining.replacementEnds) {
     const storedEnd = parseDateIST(joining.replacementEnds);
     if (storedEnd) {
       const span = getDaysDifference(joiningDate, storedEnd);
@@ -358,10 +423,13 @@ export function enrichJoiningRecord(
     joining.exitDate
   );
 
-  // Invoice Due Date: joiningDate + client.invoiceAfterDays when configured; otherwise stored due date or +30
+  // Invoice Due Date: Opening paymentTerms -> client.invoiceAfterDays -> stored due date -> +30
+  const openingInvDays = parsePaymentTermsDays(opening?.paymentTerms, opening?.paymentTermsCustomDays);
   const clientInvDays = parseCurrency(client?.invoiceAfterDays);
   let dueDateObj: Date | null = null;
-  if (joiningDate && clientInvDays !== null && clientInvDays >= 0) {
+  if (joiningDate && openingInvDays !== null && openingInvDays >= 0) {
+    dueDateObj = addDaysIST(joiningDate, openingInvDays);
+  } else if (joiningDate && clientInvDays !== null && clientInvDays >= 0) {
     dueDateObj = addDaysIST(joiningDate, clientInvDays);
   } else if (joining.invoiceDueDate && joining.invoiceDueDate !== '-') {
     dueDateObj = parseDateIST(joining.invoiceDueDate);
@@ -1266,7 +1334,7 @@ export function computeDashboardAnalytics(input: DashboardAnalyticsInput) {
   const selected = allSelectedIds.size;
   const overallConversion = calcRate(cohortJoined, sourced, true);
 
-  const enrichedJoinings = filteredJoinings.map((j) => enrichJoiningRecord(j, clients, referenceNow));
+  const enrichedJoinings = filteredJoinings.map((j) => enrichJoiningRecord(j, clients, referenceNow, openings));
   const billingSummary = computeBillingSummary(enrichedJoinings);
 
   const selectedPendingCandidates = filteredCandidates.filter(
@@ -1641,10 +1709,41 @@ export function normalizeOpeningRecord(raw: any): Opening {
   const clientName = String(raw['Client Name'] || raw.clientName || '').trim();
   const clientId = String(raw.clientId || raw['Client ID'] || '').trim();
   const location = String(raw['Job Location (City)'] || raw.location || raw.city || '').trim();
+  const area = String(raw.area || raw['Area / Locality'] || raw['Area'] || '').trim();
   const officeAddress = String(raw['Office / Interview Address'] || raw.officeAddress || raw.address || '').trim();
-  const skills = String(raw['Skills Required'] || raw.skillsRequired || raw.skills || '').trim();
+
+  const rawSkillsArr = Array.isArray(raw.skills)
+    ? raw.skills.map((s: any) => String(s || '').trim()).filter(Boolean)
+    : [];
+  const rawSkillsStr = String(raw['Skills Required'] || raw.skillsRequired || '').trim();
+  const skillsArr =
+    rawSkillsArr.length > 0
+      ? rawSkillsArr
+      : rawSkillsStr
+      ? rawSkillsStr
+          .split(/,|;|\n/)
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+  const skills = skillsArr.length > 0 ? skillsArr.join(', ') : rawSkillsStr;
+
   const qualification = String(raw['Qualification'] || raw.qualification || '').trim();
-  const experience = String(raw['Experience Required'] || raw.experienceRequired || raw.experience || '').trim();
+  const rawExpStr = String(raw['Experience Required'] || raw.experienceRequired || raw.experience || '').trim();
+  const parsedExp = parseExperienceRangeFromText(rawExpStr);
+  const experienceMin =
+    typeof raw.experienceMin === 'number' && Number.isFinite(raw.experienceMin) && raw.experienceMin >= 0
+      ? raw.experienceMin
+      : parsedExp.min;
+  const experienceMax =
+    typeof raw.experienceMax === 'number' && Number.isFinite(raw.experienceMax) && raw.experienceMax >= 0
+      ? raw.experienceMax
+      : parsedExp.max;
+  const experience = formatExperienceDisplay({
+    experienceMin,
+    experienceMax,
+    'Experience Required': rawExpStr
+  });
+
   const rawSalaryText = String(raw['Salary Slab (₹ / month)'] ?? raw.salarySlab ?? raw.salary ?? '').trim();
   const cleanSalaryText =
     rawSalaryText && rawSalaryText !== '-' && rawSalaryText.toLowerCase() !== 'not disclosed' ? rawSalaryText : '';
@@ -1659,7 +1758,15 @@ export function normalizeOpeningRecord(raw: any): Opening {
       ? raw.salaryMax
       : parsedRange.max;
   const salaryNotes = String(raw.salaryNotes ?? raw['Other Details / Perks'] ?? raw.otherDetails ?? '').trim();
-  const notes = String(raw.notes ?? raw.Notes ?? '').trim();
+
+  // Migrate unparseable legacy Experience text into notes if not already present
+  let notes = String(raw.notes ?? raw.Notes ?? '').trim();
+  if (raw.experienceMin === undefined && raw.experienceMax === undefined && parsedExp.unparseableText) {
+    const noteLine = `[Migrated Experience Note]: ${parsedExp.unparseableText}`;
+    if (!notes.includes(parsedExp.unparseableText)) {
+      notes = notes ? `${notes}\n${noteLine}` : noteLine;
+    }
+  }
 
   const rawVacancies = raw['No. of Vacancies'] ?? raw.vacancies ?? raw.numberOfVacancies;
   const vacancies =
@@ -1673,6 +1780,15 @@ export function normalizeOpeningRecord(raw: any): Opening {
     'Salary Slab (₹ / month)': cleanSalaryText
   });
 
+  const assignMode: 'all_hr' | 'specific' | 'unassigned' =
+    raw.assignMode === 'all_hr'
+      ? 'all_hr'
+      : raw.assignMode === 'specific' && Array.isArray(raw.assignedRecruiters) && raw.assignedRecruiters.length > 0
+      ? 'specific'
+      : Array.isArray(raw.assignedRecruiters) && raw.assignedRecruiters.length > 0
+      ? 'specific'
+      : 'unassigned';
+
   return {
     ...raw,
     'Opening ID': openingId,
@@ -1680,14 +1796,33 @@ export function normalizeOpeningRecord(raw: any): Opening {
     'Position / Role': role,
     'Client Name': clientName,
     ...(clientId ? { clientId } : {}),
+    department: String(raw.department || '').trim(),
+    employmentType: String(raw.employmentType || '').trim(),
+    hiringType: String(raw.hiringType || '').trim(),
     'Job Location (City)': location,
+    area,
+    priority: normalizeOpeningPriority(raw.priority),
+    targetCloseDate: String(raw.targetCloseDate || '').trim(),
+    assignMode,
+    assignedRecruiters: Array.isArray(raw.assignedRecruiters) ? raw.assignedRecruiters : [],
     'Office / Interview Address': officeAddress,
     'Skills Required': skills,
+    skills: skillsArr,
     Qualification: qualification,
     'Experience Required': experience,
+    ...(experienceMin !== null ? { experienceMin } : {}),
+    ...(experienceMax !== null ? { experienceMax } : {}),
+    languagesRequired: Array.isArray(raw.languagesRequired) ? raw.languagesRequired : [],
+    noticePeriodAccepted: String(raw.noticePeriodAccepted || '').trim(),
+    mustHaves: Array.isArray(raw.mustHaves) ? raw.mustHaves : [],
     'Salary Slab (₹ / month)': formattedSalarySlab || cleanSalaryText,
     ...(salaryMin !== null ? { salaryMin } : {}),
     ...(salaryMax !== null ? { salaryMax } : {}),
+    salaryType: raw.salaryType === 'CTC' ? 'CTC' : raw.salaryType === 'In-hand' ? 'In-hand' : undefined,
+    hasIncentives: Boolean(raw.hasIncentives),
+    incentiveDetails: String(raw.incentiveDetails || '').trim(),
+    benefits: Array.isArray(raw.benefits) ? raw.benefits : [],
+    probationPeriod: String(raw.probationPeriod || '').trim(),
     salaryNotes,
     notes,
     'Other Details / Perks': salaryNotes,
@@ -1695,6 +1830,24 @@ export function normalizeOpeningRecord(raw: any): Opening {
     'Shift / Timings': String(raw['Shift / Timings'] || raw.shiftTimings || raw.shift || '').trim(),
     'Working Days': String(raw['Working Days'] || raw.workingDays || '').trim(),
     'Interview Mode / Process': String(raw['Interview Mode / Process'] || raw.interviewMode || '').trim(),
+    clientContactPerson: String(raw.clientContactPerson || '').trim(),
+    clientContactPhone: String(raw.clientContactPhone || '').trim(),
+    clientContactEmail: String(raw.clientContactEmail || '').trim(),
+    feeType: String(raw.feeType || '').trim(),
+    feeValue:
+      raw.feeValue !== undefined && raw.feeValue !== null && raw.feeValue !== '' && !isNaN(Number(raw.feeValue))
+        ? Number(raw.feeValue)
+        : null,
+    replacementGuarantee: String(raw.replacementGuarantee || '').trim(),
+    paymentTerms: String(raw.paymentTerms || '').trim(),
+    paymentTermsCustomDays:
+      raw.paymentTermsCustomDays !== undefined &&
+      raw.paymentTermsCustomDays !== null &&
+      !isNaN(Number(raw.paymentTermsCustomDays))
+        ? Number(raw.paymentTermsCustomDays)
+        : null,
+    jobDescription: String(raw.jobDescription || '').trim(),
+    jdFile: raw.jdFile || null,
     'Posted On': raw['Posted On'] || raw.postedOn || '',
     'Last Updated': raw['Last Updated'] || raw.lastUpdated || ''
   };

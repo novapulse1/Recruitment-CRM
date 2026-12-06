@@ -15,7 +15,7 @@ import {
   AlertCircle,
   Download
 } from 'lucide-react';
-import type { Client, JoiningRecord, User as AuthUser } from '../types';
+import type { Client, JoiningRecord, Opening, User as AuthUser } from '../types';
 import { api } from '../services/api';
 import { DateInputIN } from './DateInputIN';
 import { formatINR } from '../utils/formatters';
@@ -44,6 +44,7 @@ const BILLING_CSV_COLUMNS: CSVColumn<EnrichedJoining>[] = [
 interface JoiningsBillingViewProps {
   joinings: JoiningRecord[];
   clients?: Client[];
+  openings?: Opening[];
   currentUser: AuthUser;
   onSelectCandidate: (candidateId: string) => void;
   onRefresh: () => void;
@@ -52,6 +53,7 @@ interface JoiningsBillingViewProps {
 export const JoiningsBillingView: React.FC<JoiningsBillingViewProps> = ({
   joinings = [],
   clients = [],
+  openings = [],
   currentUser,
   onSelectCandidate,
   onRefresh
@@ -81,8 +83,8 @@ export const JoiningsBillingView: React.FC<JoiningsBillingViewProps> = ({
   }, [selectedJoining, saving]);
 
   const enrichedJoinings = useMemo(
-    () => (joinings || []).map((j) => enrichJoiningRecord(j, clients || [])),
-    [joinings, clients]
+    () => (joinings || []).map((j) => enrichJoiningRecord(j, clients || [], new Date(), openings || [])),
+    [joinings, clients, openings]
   );
 
   const summary = useMemo(

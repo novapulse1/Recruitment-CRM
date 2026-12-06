@@ -732,6 +732,8 @@ export const App: React.FC = () => {
                     candidates={candidates}
                     interviews={interviews}
                     joinings={joinings}
+                    hrs={hrs}
+                    users={rbacUsers}
                     currentUser={currentUser}
                     onLineUpCandidate={handleLineUpCandidate}
                     onSelectCandidate={(id) => setSelectedCandidateId(id)}
@@ -789,6 +791,7 @@ export const App: React.FC = () => {
                   <JoiningsBillingView
                     joinings={joinings}
                     clients={clients}
+                    openings={openings}
                     currentUser={currentUser}
                     onSelectCandidate={(id) => setSelectedCandidateId(id)}
                     onRefresh={() => loadAllData(true)}

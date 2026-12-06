@@ -103,6 +103,22 @@ export interface Candidate {
   [key: string]: any;
 }
 
+export interface AssignedRecruiterRef {
+  hrEmail: string;
+  hrName: string;
+  hrId?: string;
+}
+
+export interface OpeningJDFile {
+  name: string;
+  size: number;
+  mimeType: string;
+  url?: string;
+  dataUrl?: string;
+}
+
+export type OpeningPriority = 'Urgent' | 'High' | 'Normal' | 'Low';
+
 export interface Opening {
   _rowIndex?: number;
   'Opening ID': string;
@@ -111,20 +127,49 @@ export interface Opening {
   'Position / Role': string;
   'Client Name': string;
   clientId?: string;
+  department?: string;
+  employmentType?: 'Full-time' | 'Part-time' | 'Contract' | 'Internship' | string;
+  hiringType?: 'New Position' | 'Replacement' | string;
   'Job Location (City)': string;
+  area?: string;
+  priority?: OpeningPriority | string;
+  targetCloseDate?: string;
+  assignMode?: 'all_hr' | 'specific' | 'unassigned';
+  assignedRecruiters?: AssignedRecruiterRef[];
   'Office / Interview Address': string;
   'Skills Required': string;
+  skills?: string[];
   'Qualification': string;
   'Experience Required': string;
+  experienceMin?: number | null;
+  experienceMax?: number | null;
+  languagesRequired?: string[];
+  noticePeriodAccepted?: string;
+  mustHaves?: string[];
   'Salary Slab (₹ / month)': string;
   salaryMin?: number | null;
   salaryMax?: number | null;
+  salaryType?: 'In-hand' | 'CTC' | string;
+  hasIncentives?: boolean;
+  incentiveDetails?: string;
+  benefits?: string[];
+  probationPeriod?: string;
   salaryNotes?: string;
-  notes?: string;
   'No. of Vacancies': string | number;
   'Shift / Timings': string;
   'Working Days': string;
   'Interview Mode / Process': string;
+  clientContactPerson?: string;
+  clientContactPhone?: string;
+  clientContactEmail?: string;
+  feeType?: '% of CTC' | 'Fixed Amount' | 'One Month Salary' | string;
+  feeValue?: number | null;
+  replacementGuarantee?: string;
+  paymentTerms?: string;
+  paymentTermsCustomDays?: number | null;
+  jobDescription?: string;
+  jdFile?: OpeningJDFile | null;
+  notes?: string;
   'Other Details / Perks': string;
   'Last Updated': string;
 }
@@ -134,6 +179,8 @@ export interface Client {
   clientId: string;
   clientName: string;
   status: string;
+  city?: string;
+  area?: string;
   feeType: string;
   feeValue: string;
   invoiceAfterDays: string | number;
@@ -164,14 +211,18 @@ export interface JoiningRecord {
   _rowIndex?: number;
   candidateId: string;
   clientId?: string;
+  openingId?: string;
   candidateName: string;
   clientName: string;
   designation: string;
   assignedHR: string;
   joiningDate: string;
   annualCtc: string | number;
+  monthlySalary?: string | number;
   feeType: string;
   feeValue: string | number;
+  replacementPeriodDays?: string | number;
+  invoiceAfterDays?: string | number;
   daysCompleted: number;
   invoiceDueDate: string;
   replacementEnds: string;

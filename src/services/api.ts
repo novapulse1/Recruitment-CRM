@@ -708,6 +708,10 @@ class ApiClient {
     return { success: true, opening: created };
   }
 
+  async uploadOpeningJdFile(openingId: string, file: File) {
+    return await firestoreService.uploadOpeningJdFile(openingId, file);
+  }
+
   async getClients() {
     const clients = await firestoreService.getClientsFromFirestore();
     return { clients };
